@@ -1,11 +1,10 @@
--- ============================================================================
--- AmirBTC Assistant — Complete SQLite Schema for Telegram Serverless (Phase 1)
--- Version: 1.0.0-phase1-sqlite | Checksum: ccaa991e18094c01
--- Tables: 56 (52 Application + 4 Internal Platform) | Indexes: 115 | Triggers: 15
--- ============================================================================
+-- scripts/sqlite-schema.sql
+-- AmirBTC Phase 1.1 Hardened SQLite Schema (1.1.0-phase1.1-hardened, checksum: fd1b082b5029de4c)
+-- 56 Tables | 116 Explicit Indexes | 18 Triggers | Baseline Seed Data
 
--- SECTION 1: TABLES (56)
-
+-- ============================================================================
+-- 1. TABLES (56)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS _immutable_guard (
   id INTEGER PRIMARY KEY DEFAULT 1,
   ledger_immutable INTEGER NOT NULL DEFAULT 0,
@@ -730,7 +729,8 @@ CREATE TABLE IF NOT EXISTS token_transactions (
   source TEXT NOT NULL DEFAULT 'system',
   metadata TEXT DEFAULT '{}',
   updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
-  CHECK (amount != 0)
+  CHECK (amount != 0),
+  CHECK (status IN ('pending', 'completed', 'failed', 'cancelled'))
 );
 
 CREATE TABLE IF NOT EXISTS token_transactions_archive (
@@ -825,8 +825,9 @@ CREATE TABLE IF NOT EXISTS wheel_spins (
   spin_date TEXT NOT NULL DEFAULT (date('now'))
 );
 
--- SECTION 2: INDEXES & UNIQUE CONSTRAINTS (115)
-
+-- ============================================================================
+-- 2. EXPLICIT INDEXES (116)
+-- ============================================================================
 CREATE INDEX IF NOT EXISTS idx_s2s_nonces_expires ON _s2s_nonces (expires_at);
 CREATE INDEX IF NOT EXISTS idx_users_last_active ON users (last_active_at);
 CREATE INDEX IF NOT EXISTS idx_users_created_at ON users (created_at);
@@ -907,6 +908,7 @@ CREATE INDEX IF NOT EXISTS idx_token_tx_type ON token_transactions (user_id, tx_
 CREATE INDEX IF NOT EXISTS idx_token_tx_status ON token_transactions (user_id, status);
 CREATE INDEX IF NOT EXISTS idx_token_transactions_user_created ON token_transactions (user_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_token_tx_user_type_ref ON token_transactions (user_id, tx_type, ref_id) WHERE ref_id IS NOT NULL AND status = 'completed';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_token_tx_ref_id ON token_transactions (ref_id) WHERE ref_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tt_archive_tombstone ON token_transactions_archive (account_tombstone_id);
 CREATE INDEX IF NOT EXISTS idx_tt_archive_type ON token_transactions_archive (tx_type);
 CREATE INDEX IF NOT EXISTS idx_tt_archive_archived_at ON token_transactions_archive (archived_at);
@@ -943,56 +945,91 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_cosmetic_ownership_user_cosmetic ON user_co
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cosmetic_active_per_user ON user_cosmetic_ownership (user_id) WHERE is_active = 1;
 CREATE INDEX IF NOT EXISTS idx_cosmetic_ownership_user ON user_cosmetic_ownership (user_id);
 
--- SECTION 3: ATOMIC WALLET, LEDGER IMMUTABILITY & TIMESTAMP TRIGGERS (15)
+-- ============================================================================
+-- 3. TRIGGERS (18)
+-- ============================================================================
+CREATE TRIGGER IF NOT EXISTS trg_immutable_guard_no_update
+BEFORE UPDATE ON _immutable_guard
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE_GUARD_PROTECTED: UPDATE on _immutable_guard is forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_immutable_guard_no_delete
+BEFORE DELETE ON _immutable_guard
+BEGIN
+  SELECT RAISE(ABORT, 'IMMUTABLE_GUARD_PROTECTED: DELETE on _immutable_guard is forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_token_tx_only_completed
+BEFORE INSERT ON token_transactions
+WHEN NEW.status != 'completed'
+BEGIN
+  SELECT RAISE(ABORT, 'LEDGER_SETTLEMENT_REQUIRED: non-completed transactions cannot enter token_transactions');
+END;
 
 CREATE TRIGGER IF NOT EXISTS trg_token_tx_after_insert
 AFTER INSERT ON token_transactions
+WHEN NEW.status = 'completed'
 BEGIN
-  UPDATE _immutable_guard SET ledger_trigger_depth = ledger_trigger_depth + 1 WHERE id = 1;
-  INSERT OR IGNORE INTO token_balances (user_id, balance, seq, last_tx_id, created_at, updated_at)
-  VALUES (NEW.user_id, 0, 0, 0, unixepoch(), unixepoch());
+  INSERT INTO token_balances (user_id, balance, seq, last_tx_id, created_at, updated_at)
+  SELECT NEW.user_id,
+         0,
+         (SELECT COUNT(*) - 1 FROM token_transactions WHERE user_id = NEW.user_id AND status = 'completed'),
+         COALESCE((SELECT MAX(id) FROM token_transactions WHERE user_id = NEW.user_id AND status = 'completed' AND id < NEW.id), 0),
+         unixepoch(),
+         unixepoch()
+  WHERE NOT EXISTS (SELECT 1 FROM token_balances WHERE user_id = NEW.user_id);
   UPDATE token_balances
   SET balance = balance + NEW.amount,
       seq = seq + 1,
       last_tx_id = NEW.id,
       updated_at = unixepoch()
   WHERE user_id = NEW.user_id;
-  UPDATE _immutable_guard SET ledger_trigger_depth = ledger_trigger_depth - 1 WHERE id = 1;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_token_tx_no_update
 BEFORE UPDATE ON token_transactions
 BEGIN
-  UPDATE _immutable_guard SET ledger_immutable = 1 WHERE id = 1;
+  SELECT RAISE(ABORT, 'ledger_immutable = 0: UPDATE on token_transactions is forbidden');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_token_tx_no_delete
 BEFORE DELETE ON token_transactions
 BEGIN
-  UPDATE _immutable_guard SET ledger_immutable = 1 WHERE id = 1;
+  SELECT RAISE(ABORT, 'ledger_immutable = 0: DELETE on token_transactions is forbidden');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_token_balances_no_direct_insert
 BEFORE INSERT ON token_balances
+WHEN NOT (
+  NEW.balance = 0
+  AND NOT EXISTS (SELECT 1 FROM token_balances WHERE user_id = NEW.user_id)
+  AND (SELECT COUNT(*) FROM token_transactions WHERE user_id = NEW.user_id AND status = 'completed') = NEW.seq + 1
+  AND COALESCE((SELECT SUM(amount) FROM token_transactions WHERE user_id = NEW.user_id AND status = 'completed'), 0) != 0
+)
 BEGIN
-  UPDATE _immutable_guard
-  SET balance_direct_write_forbidden = CASE WHEN ledger_trigger_depth > 0 THEN 0 ELSE 1 END
-  WHERE id = 1;
+  SELECT RAISE(ABORT, 'balance_direct_write_forbidden = 0: direct INSERT on token_balances is forbidden');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_token_balances_no_direct_update
 BEFORE UPDATE ON token_balances
+WHEN NOT (
+  NEW.seq = OLD.seq + 1
+  AND NEW.balance = COALESCE((SELECT SUM(amount) FROM token_transactions WHERE user_id = NEW.user_id AND status = 'completed'), 0)
+  AND NEW.seq = (SELECT COUNT(*) FROM token_transactions WHERE user_id = NEW.user_id AND status = 'completed')
+  AND NEW.last_tx_id = COALESCE((SELECT MAX(id) FROM token_transactions WHERE user_id = NEW.user_id AND status = 'completed'), 0)
+)
 BEGIN
-  UPDATE _immutable_guard
-  SET balance_direct_write_forbidden = CASE WHEN ledger_trigger_depth > 0 THEN 0 ELSE 1 END
-  WHERE id = 1;
+  SELECT RAISE(ABORT, 'balance_direct_write_forbidden = 0: direct UPDATE on token_balances is forbidden');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_token_balances_no_nonzero_delete
 BEFORE DELETE ON token_balances
 WHEN OLD.balance != 0
+  OR COALESCE((SELECT SUM(amount) FROM token_transactions WHERE user_id = OLD.user_id AND status = 'completed'), 0) != 0
+  OR NOT EXISTS (SELECT 1 FROM deleted_users WHERE telegram_id = OLD.user_id)
 BEGIN
-  UPDATE _immutable_guard SET balance_direct_write_forbidden = 1 WHERE id = 1;
+  SELECT RAISE(ABORT, 'balance_direct_write_forbidden = 0: direct DELETE on token_balances is forbidden');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_users_updated_at
@@ -1058,11 +1095,20 @@ BEGIN
   UPDATE membership_rules SET updated_at = unixepoch() WHERE "id" = NEW."id";
 END;
 
--- SECTION 4: REQUIRED DEFAULT & SINGLETON SEED DATA
+-- ============================================================================
+-- 4. BASELINE SEED DATA
+-- ============================================================================
 INSERT OR IGNORE INTO _immutable_guard (id, ledger_immutable, balance_direct_write_forbidden, ledger_trigger_depth) VALUES (1, 0, 0, 0);
 INSERT OR IGNORE INTO alert_config (alert_type, is_enabled, free_per_day, cost_per_extra, premium_free_per_day) VALUES ('price_target', 1, 3, 5, 10), ('percent_change', 1, 2, 5, 10);
 INSERT OR IGNORE INTO wheel_config (id, is_enabled, daily_spin_enabled, premium_spin_enabled, campaign_spin_enabled, segment_count, version, theme, max_spins_per_user, max_reward_per_day) VALUES (1, 1, 1, 1, 1, 8, '1.0.0', 'default', 3, 1000);
 INSERT OR IGNORE INTO reward_emergency_controls (id, disable_wheel, disable_referral_rewards, disable_mission_rewards, disable_campaigns, disable_reward_engine) VALUES (1, 0, 0, 0, 0, 0);
 INSERT OR IGNORE INTO membership_requirements (id, version, label, exchange_name, exchange_register_url, uid_label, reward_level, status) VALUES ('req_default_v1', 1, 'VIP Exchange Requirement', 'BingX', 'https://bingx.com', 'UID', 'PREMIUM', 'ACTIVE');
+INSERT OR IGNORE INTO membership_rules (id, version, title, body_markdown, summary, title_en, body_markdown_en, summary_en, status, effective_at) VALUES ('rule_default_v1', 1, 'قوانین عضویت VIP', 'رعایت قوانین کانال و ثبت UID معتبر الزامی است.', 'قوانین پایه VIP', 'VIP Membership Rules', 'Valid exchange UID and community compliance required.', 'Core VIP Rules', 'ACTIVE', unixepoch());
+INSERT OR IGNORE INTO profile_cosmetics (id, cosmetic_key, title, description, rarity, type, token_cost, premium_required, active) VALUES ('cos_starter_aura', 'starter_neon_aura', 'Neon Trader Aura', 'Default starter aura', 'common', 'aura', 50, 0, 1), ('cos_vip_frame', 'vip_emerald_frame', 'Emerald VIP Frame', 'Exclusive VIP avatar frame', 'epic', 'frame', 250, 1, 1);
+INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active) SELECT 'tokens', 10, '10 AB', 40, 1 WHERE NOT EXISTS (SELECT 1 FROM wheel_rewards);
+INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active) SELECT 'tokens', 25, '25 AB', 30, 1 WHERE (SELECT COUNT(*) FROM wheel_rewards) = 1;
+INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active) SELECT 'tokens', 50, '50 AB', 20, 1 WHERE (SELECT COUNT(*) FROM wheel_rewards) = 2;
+INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active) SELECT 'tokens', 100, '100 AB Jackpot', 10, 1 WHERE (SELECT COUNT(*) FROM wheel_rewards) = 3;
+INSERT OR IGNORE INTO notification_templates (key, category, title_fa, title_en, body_fa, body_en, priority, channel, is_active) VALUES ('welcome', 'system', 'خوش آمدید', 'Welcome to AmirBTC', 'به دستیار هوشمند AmirBTC خوش آمدید.', 'Welcome to AmirBTC Assistant.', 'medium', 'mini_app', 1), ('price_alert', 'market', 'هشدار قیمت', 'Price Alert Triggered', 'قیمت به هدف تعیین‌شده رسید.', 'Target price reached.', 'high', 'telegram', 1);
 INSERT OR IGNORE INTO referral_reward_tiers (invite_count, token_amount, bonus_spins, is_enabled, sort_order) VALUES (1, 50, 0, 1, 1), (3, 150, 1, 1, 2), (5, 300, 2, 1, 3), (10, 750, 5, 1, 4);
-INSERT OR IGNORE INTO _schema_migrations (version, name, checksum, status) VALUES ('1.0.0-phase1-sqlite', 'phase1_complete_sqlite_schema', 'verified', 'applied');
+INSERT INTO _schema_migrations (version, name, checksum, status, applied_at, rolled_back_at) VALUES ('1.1.0-phase1.1-hardened', 'phase1_complete_sqlite_schema', 'fd1b082b5029de4c', 'applied', unixepoch(), NULL) ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum, status = 'applied', applied_at = unixepoch(), rolled_back_at = NULL;

@@ -710,11 +710,13 @@ export const tokenTransactions = table("token_transactions", {
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({
   nonZeroAmountChk: check("chk_token_tx_non_zero", sql`${t.amount} != 0`),
+  statusChk: check("chk_token_tx_status", sql`${t.status} IN ('pending', 'completed', 'failed', 'cancelled')`),
   userCreatedIdx: index("idx_token_tx_user_created").on(t.userId, t.createdAt),
   typeIdx: index("idx_token_tx_type").on(t.userId, t.txType),
   statusIdx: index("idx_token_tx_status").on(t.userId, t.status),
   userTransactionsCreatedIdx: index("idx_token_transactions_user_created").on(t.userId, t.createdAt),
   uqUserTypeRefIdx: uniqueIndex("idx_token_tx_user_type_ref").on(t.userId, t.txType, t.refId).where(sql`ref_id IS NOT NULL AND status = 'completed'`),
+  uqGlobalRefIdx: uniqueIndex("uq_token_tx_ref_id").on(t.refId).where(sql`ref_id IS NOT NULL`),
 }));
 
 // 34. token_transactions_archive

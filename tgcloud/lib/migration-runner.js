@@ -4,8 +4,8 @@
 //
 // Supports an optional `prefix` (e.g. "" for production/main schema or "p1test_" for isolated lab testing).
 
-export const SCHEMA_VERSION = "1.0.0-phase1-sqlite";
-export const SCHEMA_CHECKSUM = "ccaa991e18094c01";
+export const SCHEMA_VERSION = "1.1.0-phase1.1-hardened";
+export const SCHEMA_CHECKSUM = "fd1b082b5029de4c";
 
 export const TABLE_DEFINITIONS = Object.freeze([
   {
@@ -202,7 +202,7 @@ export const TABLE_DEFINITIONS = Object.freeze([
   },
   {
     "table": "token_transactions",
-    "sql": "CREATE TABLE token_transactions (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  amount INTEGER NOT NULL,\n  tx_type TEXT NOT NULL,\n  description TEXT,\n  ref_id TEXT,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  status TEXT NOT NULL DEFAULT 'completed',\n  source TEXT NOT NULL DEFAULT 'system',\n  metadata TEXT DEFAULT '{}',\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  CHECK (amount != 0)\n)"
+    "sql": "CREATE TABLE token_transactions (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  amount INTEGER NOT NULL,\n  tx_type TEXT NOT NULL,\n  description TEXT,\n  ref_id TEXT,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  status TEXT NOT NULL DEFAULT 'completed',\n  source TEXT NOT NULL DEFAULT 'system',\n  metadata TEXT DEFAULT '{}',\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  CHECK (amount != 0),\n  CHECK (status IN ('pending', 'completed', 'failed', 'cancelled'))\n)"
   },
   {
     "table": "token_transactions_archive",
@@ -1071,6 +1071,16 @@ export const INDEX_DEFINITIONS = Object.freeze([
     "sql": "CREATE UNIQUE INDEX IF NOT EXISTS idx_token_tx_user_type_ref ON token_transactions (user_id, tx_type, ref_id) WHERE ref_id IS NOT NULL AND status = 'completed'"
   },
   {
+    "table": "token_transactions",
+    "name": "uq_token_tx_ref_id",
+    "unique": true,
+    "cols": [
+      "ref_id"
+    ],
+    "whereClause": "ref_id IS NOT NULL",
+    "sql": "CREATE UNIQUE INDEX IF NOT EXISTS uq_token_tx_ref_id ON token_transactions (ref_id) WHERE ref_id IS NOT NULL"
+  },
+  {
     "table": "token_transactions_archive",
     "name": "idx_tt_archive_tombstone",
     "unique": false,
@@ -1444,40 +1454,58 @@ export const INDEX_DEFINITIONS = Object.freeze([
 
 export const TRIGGER_TEMPLATES = Object.freeze([
   {
+    "name": "trg_immutable_guard_no_update",
+    "table": "_immutable_guard",
+    "category": "guard_self_protection",
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_immutable_guard_no_update\nBEFORE UPDATE ON {{P}}_immutable_guard\nBEGIN\n  SELECT RAISE(ABORT, 'IMMUTABLE_GUARD_PROTECTED: UPDATE on _immutable_guard is forbidden');\nEND"
+  },
+  {
+    "name": "trg_immutable_guard_no_delete",
+    "table": "_immutable_guard",
+    "category": "guard_self_protection",
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_immutable_guard_no_delete\nBEFORE DELETE ON {{P}}_immutable_guard\nBEGIN\n  SELECT RAISE(ABORT, 'IMMUTABLE_GUARD_PROTECTED: DELETE on _immutable_guard is forbidden');\nEND"
+  },
+  {
+    "name": "trg_token_tx_only_completed",
+    "table": "token_transactions",
+    "category": "ledger_settlement_enforcement",
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_tx_only_completed\nBEFORE INSERT ON {{P}}token_transactions\nWHEN NEW.status != 'completed'\nBEGIN\n  SELECT RAISE(ABORT, 'LEDGER_SETTLEMENT_REQUIRED: non-completed transactions cannot enter token_transactions');\nEND"
+  },
+  {
     "name": "trg_token_tx_after_insert",
     "table": "token_transactions",
     "category": "wallet_atomic_ledger",
-    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_tx_after_insert\nAFTER INSERT ON {{P}}token_transactions\nBEGIN\n  UPDATE {{P}}_immutable_guard SET ledger_trigger_depth = ledger_trigger_depth + 1 WHERE id = 1;\n  INSERT OR IGNORE INTO {{P}}token_balances (user_id, balance, seq, last_tx_id, created_at, updated_at)\n  VALUES (NEW.user_id, 0, 0, 0, unixepoch(), unixepoch());\n  UPDATE {{P}}token_balances\n  SET balance = balance + NEW.amount,\n      seq = seq + 1,\n      last_tx_id = NEW.id,\n      updated_at = unixepoch()\n  WHERE user_id = NEW.user_id;\n  UPDATE {{P}}_immutable_guard SET ledger_trigger_depth = ledger_trigger_depth - 1 WHERE id = 1;\nEND"
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_tx_after_insert\nAFTER INSERT ON {{P}}token_transactions\nWHEN NEW.status = 'completed'\nBEGIN\n  INSERT INTO {{P}}token_balances (user_id, balance, seq, last_tx_id, created_at, updated_at)\n  SELECT NEW.user_id,\n         0,\n         (SELECT COUNT(*) - 1 FROM {{P}}token_transactions WHERE user_id = NEW.user_id AND status = 'completed'),\n         COALESCE((SELECT MAX(id) FROM {{P}}token_transactions WHERE user_id = NEW.user_id AND status = 'completed' AND id < NEW.id), 0),\n         unixepoch(),\n         unixepoch()\n  WHERE NOT EXISTS (SELECT 1 FROM {{P}}token_balances WHERE user_id = NEW.user_id);\n  UPDATE {{P}}token_balances\n  SET balance = balance + NEW.amount,\n      seq = seq + 1,\n      last_tx_id = NEW.id,\n      updated_at = unixepoch()\n  WHERE user_id = NEW.user_id;\nEND"
   },
   {
     "name": "trg_token_tx_no_update",
     "table": "token_transactions",
     "category": "ledger_immutability",
-    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_tx_no_update\nBEFORE UPDATE ON {{P}}token_transactions\nBEGIN\n  UPDATE {{P}}_immutable_guard SET ledger_immutable = 1 WHERE id = 1;\nEND"
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_tx_no_update\nBEFORE UPDATE ON {{P}}token_transactions\nBEGIN\n  SELECT RAISE(ABORT, 'ledger_immutable = 0: UPDATE on token_transactions is forbidden');\nEND"
   },
   {
     "name": "trg_token_tx_no_delete",
     "table": "token_transactions",
     "category": "ledger_immutability",
-    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_tx_no_delete\nBEFORE DELETE ON {{P}}token_transactions\nBEGIN\n  UPDATE {{P}}_immutable_guard SET ledger_immutable = 1 WHERE id = 1;\nEND"
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_tx_no_delete\nBEFORE DELETE ON {{P}}token_transactions\nBEGIN\n  SELECT RAISE(ABORT, 'ledger_immutable = 0: DELETE on token_transactions is forbidden');\nEND"
   },
   {
     "name": "trg_token_balances_no_direct_insert",
     "table": "token_balances",
     "category": "wallet_direct_write_guard",
-    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_balances_no_direct_insert\nBEFORE INSERT ON {{P}}token_balances\nBEGIN\n  UPDATE {{P}}_immutable_guard\n  SET balance_direct_write_forbidden = CASE WHEN ledger_trigger_depth > 0 THEN 0 ELSE 1 END\n  WHERE id = 1;\nEND"
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_balances_no_direct_insert\nBEFORE INSERT ON {{P}}token_balances\nWHEN NOT (\n  NEW.balance = 0\n  AND NOT EXISTS (SELECT 1 FROM {{P}}token_balances WHERE user_id = NEW.user_id)\n  AND (SELECT COUNT(*) FROM {{P}}token_transactions WHERE user_id = NEW.user_id AND status = 'completed') = NEW.seq + 1\n  AND COALESCE((SELECT SUM(amount) FROM {{P}}token_transactions WHERE user_id = NEW.user_id AND status = 'completed'), 0) != 0\n)\nBEGIN\n  SELECT RAISE(ABORT, 'balance_direct_write_forbidden = 0: direct INSERT on token_balances is forbidden');\nEND"
   },
   {
     "name": "trg_token_balances_no_direct_update",
     "table": "token_balances",
     "category": "wallet_direct_write_guard",
-    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_balances_no_direct_update\nBEFORE UPDATE ON {{P}}token_balances\nBEGIN\n  UPDATE {{P}}_immutable_guard\n  SET balance_direct_write_forbidden = CASE WHEN ledger_trigger_depth > 0 THEN 0 ELSE 1 END\n  WHERE id = 1;\nEND"
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_balances_no_direct_update\nBEFORE UPDATE ON {{P}}token_balances\nWHEN NOT (\n  NEW.seq = OLD.seq + 1\n  AND NEW.balance = COALESCE((SELECT SUM(amount) FROM {{P}}token_transactions WHERE user_id = NEW.user_id AND status = 'completed'), 0)\n  AND NEW.seq = (SELECT COUNT(*) FROM {{P}}token_transactions WHERE user_id = NEW.user_id AND status = 'completed')\n  AND NEW.last_tx_id = COALESCE((SELECT MAX(id) FROM {{P}}token_transactions WHERE user_id = NEW.user_id AND status = 'completed'), 0)\n)\nBEGIN\n  SELECT RAISE(ABORT, 'balance_direct_write_forbidden = 0: direct UPDATE on token_balances is forbidden');\nEND"
   },
   {
     "name": "trg_token_balances_no_nonzero_delete",
     "table": "token_balances",
     "category": "wallet_direct_write_guard",
-    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_balances_no_nonzero_delete\nBEFORE DELETE ON {{P}}token_balances\nWHEN OLD.balance != 0\nBEGIN\n  UPDATE {{P}}_immutable_guard SET balance_direct_write_forbidden = 1 WHERE id = 1;\nEND"
+    "sqlTemplate": "CREATE TRIGGER IF NOT EXISTS {{P}}trg_token_balances_no_nonzero_delete\nBEFORE DELETE ON {{P}}token_balances\nWHEN OLD.balance != 0\n  OR COALESCE((SELECT SUM(amount) FROM {{P}}token_transactions WHERE user_id = OLD.user_id AND status = 'completed'), 0) != 0\n  OR NOT EXISTS (SELECT 1 FROM {{P}}deleted_users WHERE telegram_id = OLD.user_id)\nBEGIN\n  SELECT RAISE(ABORT, 'balance_direct_write_forbidden = 0: direct DELETE on token_balances is forbidden');\nEND"
   },
   {
     "name": "trg_users_updated_at",
@@ -1535,12 +1563,6 @@ export const TRIGGER_TEMPLATES = Object.freeze([
   }
 ]);
 
-/**
- * Safely executes DDL statements on Telegram Serverless SQLite.
- * Handles the platform quirk where `DROP ... IF EXISTS` on a non-existent object compiles to
- * a read-only SQLite VDBE program (`sqlite3_stmt_readonly() == 1`) and causes `db.run()` to throw
- * `Error: Write query looks like a read one`.
- */
 export async function safeExecDDL(db, sqlStmt) {
   try {
     return await db.run(sqlStmt);
@@ -1572,10 +1594,11 @@ export function renderCreateTriggerSQL(triggerDef, prefix = "") {
 }
 
 /**
- * Installs or refreshes the singleton `_immutable_guard` row and all 15 SQLite triggers.
+ * Installs or refreshes the singleton `_immutable_guard` row and all 18 SQLite triggers.
  */
 export async function ensureTriggers(db, options = {}) {
   const p = options.prefix || "";
+
   await db.run(
     `INSERT OR IGNORE INTO ${p}_immutable_guard
      (id, ledger_immutable, balance_direct_write_forbidden, ledger_trigger_depth)
@@ -1593,8 +1616,10 @@ export async function ensureTriggers(db, options = {}) {
 }
 
 /**
- * Seeds required singleton configuration rows (`_immutable_guard`, `alert_config`, `wheel_config`,
- * `reward_emergency_controls`, `membership_requirements`, `referral_reward_tiers`, `_schema_migrations`).
+ * Seeds required singleton & baseline catalog rows (`_immutable_guard`, `alert_config`,
+ * `wheel_config`, `wheel_rewards`, `profile_cosmetics`, `membership_rules`,
+ * `notification_templates`, `reward_emergency_controls`, `membership_requirements`,
+ * `referral_reward_tiers`).
  */
 export async function seedDefaults(db, options = {}) {
   const p = options.prefix || "";
@@ -1629,6 +1654,40 @@ export async function seedDefaults(db, options = {}) {
      VALUES ('req_default_v1', 1, 'VIP Exchange Requirement', 'BingX', 'https://bingx.com', 'UID', 'PREMIUM', 'ACTIVE')`
   );
 
+  await db.run(
+    `INSERT OR IGNORE INTO ${p}membership_rules
+     (id, version, title, body_markdown, summary, title_en, body_markdown_en, summary_en, status, effective_at)
+     VALUES ('rule_default_v1', 1, 'قوانین عضویت VIP', 'رعایت قوانین کانال و ثبت UID معتبر الزامی است.', 'قوانین پایه VIP', 'VIP Membership Rules', 'Valid exchange UID and community compliance required.', 'Core VIP Rules', 'ACTIVE', unixepoch())`
+  );
+
+  await db.run(
+    `INSERT OR IGNORE INTO ${p}profile_cosmetics
+     (id, cosmetic_key, title, description, rarity, type, token_cost, premium_required, active)
+     VALUES
+       ('cos_starter_aura', 'starter_neon_aura', 'Neon Trader Aura', 'Default starter aura', 'common', 'aura', 50, 0, 1),
+       ('cos_vip_frame', 'vip_emerald_frame', 'Emerald VIP Frame', 'Exclusive VIP avatar frame', 'epic', 'frame', 250, 1, 1)`
+  );
+
+  const existingWheelRewards = await db.get(`SELECT COUNT(*) AS cnt FROM ${p}wheel_rewards`);
+  if (!existingWheelRewards || Number(existingWheelRewards.cnt) === 0) {
+    await db.run(
+      `INSERT INTO ${p}wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active)
+       VALUES
+         ('tokens', 10, '10 AB', 40, 1),
+         ('tokens', 25, '25 AB', 30, 1),
+         ('tokens', 50, '50 AB', 20, 1),
+         ('tokens', 100, '100 AB Jackpot', 10, 1)`
+    );
+  }
+
+  await db.run(
+    `INSERT OR IGNORE INTO ${p}notification_templates
+     (key, category, title_fa, title_en, body_fa, body_en, priority, channel, is_active)
+     VALUES
+       ('welcome', 'system', 'خوش آمدید', 'Welcome to AmirBTC', 'به دستیار هوشمند AmirBTC خوش آمدید.', 'Welcome to AmirBTC Assistant.', 'medium', 'mini_app', 1),
+       ('price_alert', 'market', 'هشدار قیمت', 'Price Alert Triggered', 'قیمت به هدف تعیین‌شده رسید.', 'Target price reached.', 'high', 'telegram', 1)`
+  );
+
   const defaultTiers = [
     [1, 50, 0, 1],
     [3, 150, 1, 2],
@@ -1643,24 +1702,38 @@ export async function seedDefaults(db, options = {}) {
       { ":inv": invCount, ":tok": tokAmt, ":sp": spins, ":ord": sortOrd }
     );
   }
-
-  await db.run(
-    `INSERT INTO ${p}_schema_migrations (version, name, checksum, status, applied_at, rolled_back_at)
-     VALUES (:ver, 'phase1_complete_sqlite_schema', :chk, 'applied', unixepoch(), NULL)
-     ON CONFLICT(version) DO UPDATE SET
-       checksum = :chk,
-       status = 'applied',
-       applied_at = unixepoch(),
-       rolled_back_at = NULL`,
-    { ":ver": SCHEMA_VERSION, ":chk": SCHEMA_CHECKSUM }
-  );
 }
 
+/**
+ * Repeatable, interruption-safe Migration Up:
+ * 1. Creates `_schema_migrations` first and records `status = "applying"`.
+ * 2. Applies all 56 tables, 116 explicit indexes, and 18 triggers idempotently.
+ * 3. Seeds baseline configuration rows.
+ * 4. Verifies schema integrity via `verifySchema` before marking `status = "applied"`.
+ */
 export async function migrateUp(db, options = {}) {
   const p = options.prefix || "";
 
+  const migrationsTableDef = TABLE_DEFINITIONS.find((t) => t.table === "_schema_migrations");
+  if (migrationsTableDef) {
+    await safeExecDDL(db, renderCreateTableSQL(migrationsTableDef, p));
+    await db.run(
+      `INSERT INTO ${p}_schema_migrations (version, name, checksum, status, applied_at, rolled_back_at)
+       VALUES (:ver, 'phase1_complete_sqlite_schema', :chk, 'applying', unixepoch(), NULL)
+       ON CONFLICT(version) DO UPDATE SET
+         checksum = :chk,
+         status = 'applying',
+         applied_at = unixepoch()`,
+      { ":ver": SCHEMA_VERSION, ":chk": SCHEMA_CHECKSUM }
+    );
+  }
+
   for (const tbl of TABLE_DEFINITIONS) {
     await safeExecDDL(db, renderCreateTableSQL(tbl, p));
+  }
+
+  if (options.simulateInterruptAfterTables) {
+    throw new Error("MIGRATION_INTERRUPTED_AFTER_TABLES");
   }
 
   for (const idx of INDEX_DEFINITIONS) {
@@ -1670,10 +1743,25 @@ export async function migrateUp(db, options = {}) {
   await ensureTriggers(db, options);
   await seedDefaults(db, options);
 
+  const check = await verifySchema(db, options);
+  if (!check.ok) {
+    throw new Error(`MIGRATION_VERIFICATION_FAILED: Missing objects after migrateUp: ${JSON.stringify(check)}`);
+  }
+
+  await db.run(
+    `UPDATE ${p}_schema_migrations
+     SET status = 'applied',
+         applied_at = unixepoch(),
+         rolled_back_at = NULL
+     WHERE version = :ver`,
+    { ":ver": SCHEMA_VERSION }
+  );
+
   return {
     ok: true,
     version: SCHEMA_VERSION,
     checksum: SCHEMA_CHECKSUM,
+    status: "applied",
     tablesCreated: TABLE_DEFINITIONS.length,
     indexesCreated: INDEX_DEFINITIONS.length,
     triggersCreated: TRIGGER_TEMPLATES.length,
@@ -1681,13 +1769,27 @@ export async function migrateUp(db, options = {}) {
 }
 
 /**
- * Executes complete Phase 1 Down Rollback:
- * - Drops all 15 triggers
- * - Drops all 115 explicit indexes
- * - Drops all 56 tables in reverse order
+ * Protected Phase 1 Down Rollback:
+ * - Requires explicit confirmation (`confirm: "CONFIRM_DESTRUCTIVE_ROLLBACK"` or `confirmRollback: true`).
+ * - Refuses to drop unprefixed tables (`prefix === ""`) unless `allowUnprefixed: true` is explicitly set.
  */
 export async function migrateDown(db, options = {}) {
   const p = options.prefix || "";
+  const confirmed =
+    options.confirm === "CONFIRM_DESTRUCTIVE_ROLLBACK" ||
+    options.confirmRollback === true;
+
+  if (!confirmed) {
+    throw new Error(
+      "MIGRATE_DOWN_CONFIRMATION_REQUIRED: Pass confirm: 'CONFIRM_DESTRUCTIVE_ROLLBACK' to execute destructive rollback"
+    );
+  }
+
+  if (p === "" && options.allowUnprefixed !== true) {
+    throw new Error(
+      "MIGRATE_DOWN_UNPREFIXED_FORBIDDEN: Refusing to drop unprefixed tables without allowUnprefixed: true"
+    );
+  }
 
   for (const trg of [...TRIGGER_TEMPLATES].reverse()) {
     await safeExecDDL(db, `DROP TRIGGER IF EXISTS ${p}${trg.name}`);
@@ -1711,7 +1813,7 @@ export async function migrateDown(db, options = {}) {
 }
 
 /**
- * Audits `sqlite_master` to verify that all 56 tables, 115 indexes, and 15 triggers exist.
+ * Audits `sqlite_master` to verify that all 56 tables, 116 explicit indexes, and 18 triggers exist.
  */
 export async function verifySchema(db, options = {}) {
   const p = options.prefix || "";

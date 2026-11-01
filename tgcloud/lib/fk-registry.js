@@ -1,6 +1,7 @@
 // tgcloud/lib/fk-registry.js
-// Complete declarative registry of Foreign Key and relational integrity rules for AmirBTC SQLite schema.
-// Enforced via software cascades (cascades.js) and verified via orphan detection (orphan-detector.js).
+// Declarative Foreign Key Registry for AmirBTC on Telegram Serverless SQLite.
+// Because Telegram Serverless runs with PRAGMA foreign_keys = OFF, all 36 relational
+// integrity rules (explicit and implicit in PostgreSQL) are enforced in software and triggers.
 
 export const FK_ON_DELETE = Object.freeze({
   CASCADE: "CASCADE",
@@ -10,33 +11,8 @@ export const FK_ON_DELETE = Object.freeze({
   LEDGER_IMMUTABLE_ARCHIVE: "LEDGER_IMMUTABLE_ARCHIVE",
 });
 
-/**
- * Complete registry of 33 relational integrity constraints:
- * - Includes all 21 explicit REFERENCES constraints from scripts/00-migrate.sql
- * - Plus 12 logical foreign key links across wallet, alerts, wheel, membership, missions, and rewards.
- */
 export const FOREIGN_KEY_REGISTRY = Object.freeze([
-  // --- 1. Ad Campaigns & Reward Library ---
-  {
-    name: "fk_referral_tiers_reward_library",
-    childTable: "referral_reward_tiers",
-    childColumn: "reward_library_id",
-    parentTable: "reward_library",
-    parentColumn: "id",
-    nullable: true,
-    onDelete: FK_ON_DELETE.SET_NULL,
-    explicitInPg: true,
-  },
-  {
-    name: "fk_mission_rewards_reward_library",
-    childTable: "mission_rewards",
-    childColumn: "reward_library_id",
-    parentTable: "reward_library",
-    parentColumn: "id",
-    nullable: true,
-    onDelete: FK_ON_DELETE.SET_NULL,
-    explicitInPg: true,
-  },
+  // --- 1. Ad Campaigns & Placements ---
   {
     name: "fk_ad_channels_campaign",
     childTable: "ad_channels",
@@ -251,6 +227,26 @@ export const FOREIGN_KEY_REGISTRY = Object.freeze([
     onDelete: FK_ON_DELETE.CASCADE,
     explicitInPg: false,
   },
+  {
+    name: "fk_referral_tiers_reward_library",
+    childTable: "referral_reward_tiers",
+    childColumn: "reward_library_id",
+    parentTable: "reward_library",
+    parentColumn: "id",
+    nullable: true,
+    onDelete: FK_ON_DELETE.SET_NULL,
+    explicitInPg: true,
+  },
+  {
+    name: "fk_mission_rewards_reward_library",
+    childTable: "mission_rewards",
+    childColumn: "reward_library_id",
+    parentTable: "reward_library",
+    parentColumn: "id",
+    nullable: true,
+    onDelete: FK_ON_DELETE.SET_NULL,
+    explicitInPg: true,
+  },
 
   // --- 8. Alerts, Watchlist, Notifications, Analyses & Calendar ---
   {
@@ -313,6 +309,16 @@ export const FOREIGN_KEY_REGISTRY = Object.freeze([
     onDelete: FK_ON_DELETE.CASCADE,
     explicitInPg: false,
   },
+  {
+    name: "fk_analyses_author",
+    childTable: "analyses",
+    childColumn: "author_id",
+    parentTable: "users",
+    parentColumn: "telegram_id",
+    nullable: true,
+    onDelete: FK_ON_DELETE.SET_NULL,
+    explicitInPg: true,
+  },
 
   // --- 9. VIP Membership Tables ---
   {
@@ -356,6 +362,16 @@ export const FOREIGN_KEY_REGISTRY = Object.freeze([
     explicitInPg: false,
   },
   {
+    name: "fk_membership_requests_reviewer",
+    childTable: "membership_requests",
+    childColumn: "reviewed_by",
+    parentTable: "users",
+    parentColumn: "telegram_id",
+    nullable: true,
+    onDelete: FK_ON_DELETE.SET_NULL,
+    explicitInPg: false,
+  },
+  {
     name: "fk_membership_rule_acceptances_user",
     childTable: "membership_rule_acceptances",
     childColumn: "telegram_id",
@@ -363,6 +379,16 @@ export const FOREIGN_KEY_REGISTRY = Object.freeze([
     parentColumn: "telegram_id",
     nullable: false,
     onDelete: FK_ON_DELETE.CASCADE,
+    explicitInPg: false,
+  },
+  {
+    name: "fk_membership_rule_acceptances_request",
+    childTable: "membership_rule_acceptances",
+    childColumn: "request_id",
+    parentTable: "membership_requests",
+    parentColumn: "id",
+    nullable: true,
+    onDelete: FK_ON_DELETE.SET_NULL,
     explicitInPg: false,
   },
 ]);

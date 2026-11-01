@@ -1,22 +1,9 @@
 /**
- * Phase 1 — Telegram Serverless Database Architecture & SQLite Schema Acceptance Test Suite
+ * Phase 1 & Phase 1.1 — Telegram Serverless SQLite Schema & Adversarial Security Acceptance Suite
  *
- * Validates all 9 mandatory Phase 1 acceptance criteria in an isolated namespace (`p1acc_`)
- * on the Telegram Serverless SQLite runtime (plus `POST /manage/migrate` dry_run validation of `tgcloud/schema.js`):
- *
- * Test 1: Creation of all 56 tables (52 application tables + 4 internal platform tables).
- * Test 2: Verification of all 115 explicit indexes (unique, partial, expression) & CHECK constraints.
- * Test 3: Wallet triggers test (auto-create balance, credit, debit, sequence increment, overdraft rollback).
- * Test 4: Concurrency & Double-Spending test (5 parallel debits of 60 AB against 100 AB balance -> only 1 succeeds).
- * Test 5: Refund & Duplicate Transaction (`ref_id` idempotency) test (credit, debit, refund, daily check-in, mission claim).
- * Test 6: Ledger Immutability & Direct Balance Write Prohibition test (UPDATE/DELETE on token_transactions blocked;
- *         direct INSERT/UPDATE/DELETE on token_balances blocked).
- * Test 7: Foreign Key replacement, Software Cascades (`cascadeDeleteUser` with Ledger burn + archive,
- *         `cascadeDeleteTicket`, `cascadeDeleteAdCampaign`, `cascadeDeleteProfileCosmetic` RESTRICT) & Orphan Detection.
- * Test 8: Secrets Vault (internal-only access guard, key rotation with grace window, HMAC verification) &
- *         S2S Nonces / Notification Queue atomic batch claiming.
- * Test 9: Migration Up, Schema Verification, SQL Query Compatibility (JSON_EXTRACT, unixepoch, UPSERT, RETURNING),
- *         and Rollback Down verification (0 leftover objects).
+ * Executes all 9 baseline Phase 1 suites PLUS all 7 adversarial Phase 1.1 security remediation
+ * suites (12 total cloud & compiler verification stages, 75+ individual assertions) against the
+ * real Telegram Serverless SQLite runtime in an isolated namespace (`p1acc_`).
  */
 
 const fs = require("fs");
@@ -45,8 +32,7 @@ function loadSources() {
   return sources;
 }
 
-const CLOUD_RUNNER_ENDPOINT = `
-import { db } from "sdk";
+const CLOUD_RUNNER_ENDPOINT = `import { db } from "sdk";
 import {
   migrateUp,
   migrateDown,
@@ -55,6 +41,7 @@ import {
   INDEX_DEFINITIONS,
   TRIGGER_TEMPLATES,
 } from "../lib/migration-runner.js";
+import { FOREIGN_KEY_REGISTRY } from "../lib/fk-registry.js";
 import {
   getBalance,
   creditTokens,
@@ -76,10 +63,12 @@ import {
 import { detectAllOrphans, sweepOrphans } from "../lib/orphan-detector.js";
 import {
   INTERNAL_VAULT_ACCESS,
+  createPublicDbProxy,
   setSecret,
   rotateSecret,
   getSecretValue,
   computeHmacSha256Hex,
+  buildS2sCanonicalString,
   verifyS2sHmac,
   assertNoInternalTableLeak,
 } from "../lib/secrets-vault.js";
@@ -94,29 +83,62 @@ import {
 export default async function (input) {
   const prefix = (input && input.prefix) || "p1acc_";
   const opt = { prefix };
+  const rollbackOpt = { prefix, confirm: "CONFIRM_DESTRUCTIVE_ROLLBACK" };
   const step = (input && input.step) || "all";
 
   if (step === "setup_and_test_1_to_5") {
-    await migrateDown(db, opt);
+    await migrateDown(db, rollbackOpt);
+
+    // Test interrupted migrateUp recovery first (Medium-03)
+    let interruptedMigrateErr = null;
+    try {
+      await migrateUp(db, { ...opt, simulateInterruptAfterTables: true });
+    } catch (e) {
+      interruptedMigrateErr = String(e.message || e);
+    }
+    const statusDuringInterrupt = await db.get(
+      \`SELECT status FROM \${prefix}_schema_migrations LIMIT 1\`
+    );
+
+    // Resume and complete migrateUp
     const upRes = await migrateUp(db, opt);
     const verifyRes = await verifySchema(db, opt);
+    const statusAfterRecovery = await db.get(
+      \`SELECT status FROM \${prefix}_schema_migrations LIMIT 1\`
+    );
+
+    // Verify all baseline seed tables (Medium-02)
+    const seedCounts = {};
+    for (const tbl of [
+      "_immutable_guard",
+      "alert_config",
+      "wheel_config",
+      "wheel_rewards",
+      "profile_cosmetics",
+      "membership_rules",
+      "notification_templates",
+      "reward_emergency_controls",
+      "membership_requirements",
+      "referral_reward_tiers",
+    ]) {
+      const r = await db.get(\`SELECT COUNT(*) AS cnt FROM \${prefix}\${tbl}\`);
+      seedCounts[tbl] = Number(r.cnt);
+    }
 
     // --- TEST 2: Constraints & Partial/Expression Indexes ---
-    // 2a. Singleton CHECK (id = 1) on alert_config
-    let singletonCheckBlocked = false;
+    let singletonCheckBlocked = "";
     try {
       await db.run(\`INSERT INTO \${prefix}reward_emergency_controls (id, disable_wheel) VALUES (2, 1)\`);
     } catch (e) {
       singletonCheckBlocked = String(e.message || e);
     }
 
-    // 2b. Partial unique index on price_alerts (user_id, symbol, target_price, condition) WHERE is_active = 1
     await db.run(\`INSERT INTO \${prefix}users (telegram_id, username) VALUES (:u, :n)\`, { ":u": "u_idx_1", ":n": "AliTrader" });
     await db.run(
       \`INSERT INTO \${prefix}price_alerts (id, user_id, symbol, price, direction, status) VALUES (hex(randomblob(4)), :u, 'BTCUSDT', 95000, 'above', 'active')\`,
       { ":u": "u_idx_1" }
     );
-    let duplicateActiveAlertBlocked = false;
+    let duplicateActiveAlertBlocked = "";
     try {
       await db.run(
         \`INSERT INTO \${prefix}price_alerts (id, user_id, symbol, price, direction, status) VALUES (hex(randomblob(4)), :u, 'BTCUSDT', 95000, 'above', 'active')\`,
@@ -125,7 +147,6 @@ export default async function (input) {
     } catch (e) {
       duplicateActiveAlertBlocked = String(e.message || e);
     }
-    // Inactive alert with same parameters MUST succeed (partial index WHERE is_active = 1)
     const inactiveAlertInsert = await db.run(
       \`INSERT INTO \${prefix}price_alerts (id, user_id, symbol, price, direction, status) VALUES (hex(randomblob(4)), :u, 'BTCUSDT', 95000, 'above', 'triggered')\`,
       { ":u": "u_idx_1" }
@@ -140,6 +161,7 @@ export default async function (input) {
       description: "Initial reward",
       refId: "tx_init_250",
     }, opt);
+
     const d1 = await debitTokens(db, {
       userId: "u_wallet_1",
       amount: 100,
@@ -147,6 +169,7 @@ export default async function (input) {
       description: "Buy VIP plan",
       refId: "tx_debit_100",
     }, opt);
+
     const overdraftAttempt = await debitTokens(db, {
       userId: "u_wallet_1",
       amount: 500,
@@ -154,6 +177,7 @@ export default async function (input) {
       description: "Overdraft attempt",
       refId: "tx_overdraft_500",
     }, opt);
+
     const parityAfterOverdraft = await verifyUserLedgerParity(db, "u_wallet_1", opt);
 
     // --- TEST 4: Concurrency & Double-Spending Prevention ---
@@ -164,7 +188,7 @@ export default async function (input) {
       txType: "deposit",
       refId: "race_seed_100",
     }, opt);
-    // Fire 5 concurrent debits of 60 AB against a 100 AB balance
+
     const concurrentResults = await Promise.all(
       [1, 2, 3, 4, 5].map((i) =>
         debitTokens(db, {
@@ -175,59 +199,168 @@ export default async function (input) {
         }, opt)
       )
     );
+
     const raceSuccessCount = concurrentResults.filter((r) => r.ok).length;
     const raceRejectedCount = concurrentResults.filter((r) => !r.ok && r.error === "INSUFFICIENT_BALANCE").length;
     const raceFinalBalance = await getBalance(db, "u_race_1", opt);
     const raceParity = await verifyUserLedgerParity(db, "u_race_1", opt);
 
-    // --- TEST 5: Refund & Duplicate Transaction Idempotency ---
+    // --- TEST 5: Refund, Valid Idempotency, Repeatable Daily Missions & Interrupted Recovery (High-01 & High-02) ---
     const dupCredit = await creditTokens(db, {
       userId: "u_wallet_1",
       amount: 250,
       txType: "reward",
       refId: "tx_init_250",
     }, opt);
+
     const dupDebit = await debitTokens(db, {
       userId: "u_wallet_1",
       amount: 100,
       txType: "purchase",
       refId: "tx_debit_100",
     }, opt);
+
+    // Adversarial Idempotency Collision Checks (High-01)
+    const collisionErrors = {};
+    try {
+      await creditTokens(db, {
+        userId: "u_race_1", // DIFFERENT USER reusing u_wallet_1's ref_id!
+        amount: 250,
+        txType: "reward",
+        refId: "tx_init_250",
+      }, opt);
+      collisionErrors.crossUserCredit = "ALLOWED_BUG";
+    } catch (e) {
+      collisionErrors.crossUserCredit = String(e.message || e);
+    }
+
+    try {
+      await debitTokens(db, {
+        userId: "u_race_1", // DIFFERENT USER reusing u_wallet_1's ref_id!
+        amount: 20,
+        txType: "purchase",
+        refId: "tx_init_250",
+      }, opt);
+      collisionErrors.crossUserDebit = "ALLOWED_BUG";
+    } catch (e) {
+      collisionErrors.crossUserDebit = String(e.message || e);
+    }
+
+    try {
+      await creditTokens(db, {
+        userId: "u_wallet_1",
+        amount: 999, // DIFFERENT AMOUNT with same ref_id!
+        txType: "reward",
+        refId: "tx_init_250",
+      }, opt);
+      collisionErrors.crossAmountCredit = "ALLOWED_BUG";
+    } catch (e) {
+      collisionErrors.crossAmountCredit = String(e.message || e);
+    }
+
+    try {
+      await debitTokens(db, {
+        userId: "u_wallet_1",
+        amount: 10, // DIFFERENT OPERATION / TX_TYPE with credit ref_id!
+        txType: "purchase",
+        refId: "tx_init_250",
+      }, opt);
+      collisionErrors.crossOpType = "ALLOWED_BUG";
+    } catch (e) {
+      collisionErrors.crossOpType = String(e.message || e);
+    }
+
     const refund1 = await refundTransaction(db, {
       originalRefId: "tx_debit_100",
       reason: "Service failure refund",
     }, opt);
+
     const refund1Dup = await refundTransaction(db, {
       originalRefId: "tx_debit_100",
       reason: "Duplicate refund retry",
     }, opt);
-    const checkin1 = await claimDailyCheckin(db, {
+
+    // Interrupted Check-in recovery test (High-02)
+    let checkinInterruptedErr = "";
+    try {
+      await claimDailyCheckin(db, {
+        userId: "u_wallet_1",
+        dayDate: "2026-11-01",
+        baseReward: 15,
+        bonusReward: 5,
+      }, { ...opt, simulateFailBeforeStreakUpdate: true });
+    } catch (e) {
+      checkinInterruptedErr = String(e.message || e);
+    }
+    const streakBeforeRecovery = await db.get(
+      \`SELECT * FROM \${prefix}daily_checkin_streaks WHERE user_id = 'u_wallet_1'\`
+    );
+    // Retry check-in after crash: must NOT double-credit tokens, and MUST repair daily_checkin_streaks!
+    const checkinRecovered = await claimDailyCheckin(db, {
       userId: "u_wallet_1",
       dayDate: "2026-11-01",
       baseReward: 15,
       bonusReward: 5,
     }, opt);
-    const checkin1Dup = await claimDailyCheckin(db, {
-      userId: "u_wallet_1",
-      dayDate: "2026-11-01",
-      baseReward: 15,
-      bonusReward: 5,
-    }, opt);
-    const mission1 = await claimMissionReward(db, {
+    const streakAfterRecovery = await db.get(
+      \`SELECT * FROM \${prefix}daily_checkin_streaks WHERE user_id = 'u_wallet_1'\`
+    );
+
+    // Interrupted Mission Claim & Repeatable Daily Mission test (High-02)
+    let missionFailBeforeCreditErr = "";
+    try {
+      await claimMissionReward(db, {
+        userId: "u_wallet_1",
+        missionId: "join_channel",
+        dailyDate: "2026-11-01",
+        amount: 30,
+      }, { ...opt, simulateFailBeforeCredit: true });
+    } catch (e) {
+      missionFailBeforeCreditErr = String(e.message || e);
+    }
+    const missionRowBeforeCredit = await db.get(
+      \`SELECT completed, rewarded FROM \${prefix}mission_progress WHERE user_id = 'u_wallet_1' AND mission_id = 'join_channel' AND daily_date = '2026-11-01'\`
+    );
+
+    let missionFailBeforeMarkErr = "";
+    try {
+      await claimMissionReward(db, {
+        userId: "u_wallet_1",
+        missionId: "join_channel",
+        dailyDate: "2026-11-01",
+        amount: 30,
+      }, { ...opt, simulateFailBeforeMarkRewarded: true });
+    } catch (e) {
+      missionFailBeforeMarkErr = String(e.message || e);
+    }
+    // Retry mission claim on 2026-11-01: must return idempotent=true (no duplicate tokens) and set rewarded=1
+    const missionDay1Recovered = await claimMissionReward(db, {
       userId: "u_wallet_1",
       missionId: "join_channel",
+      dailyDate: "2026-11-01",
       amount: 30,
     }, opt);
-    const mission1Dup = await claimMissionReward(db, {
+    const missionRowAfterRecovery = await db.get(
+      \`SELECT completed, rewarded FROM \${prefix}mission_progress WHERE user_id = 'u_wallet_1' AND mission_id = 'join_channel' AND daily_date = '2026-11-01'\`
+    );
+
+    // Day 2 repeatable daily mission claim on 2026-11-02 (High-02): must credit +30 AB!
+    const missionDay2 = await claimMissionReward(db, {
       userId: "u_wallet_1",
       missionId: "join_channel",
-      amount: 30,
+      dailyDate: "2026-11-02",
+      rewardAmount: 30,
     }, opt);
+
     const wallet1Parity = await verifyUserLedgerParity(db, "u_wallet_1", opt);
 
     return {
+      interruptedMigrateErr,
+      statusDuringInterrupt: statusDuringInterrupt ? statusDuringInterrupt.status : null,
+      statusAfterRecovery: statusAfterRecovery ? statusAfterRecovery.status : null,
       upRes,
       verifyRes,
+      seedCounts,
       test2: {
         singletonCheckBlocked,
         duplicateActiveAlertBlocked,
@@ -248,72 +381,172 @@ export default async function (input) {
       test5: {
         dupCreditIdempotent: dupCredit.idempotent,
         dupDebitIdempotent: dupDebit.idempotent,
+        collisionErrors,
         refund1Ok: refund1.ok && !refund1.idempotent,
         refund1DupIdempotent: refund1Dup.idempotent,
-        checkinIdempotent: !checkin1.idempotent && checkin1Dup.idempotent,
-        missionIdempotent: !mission1.idempotent && mission1Dup.idempotent,
-        finalWallet1Balance: wallet1Parity.balanceTable.balance,
+        checkinInterruptedErr,
+        streakBeforeRecovery: streakBeforeRecovery || null,
+        checkinRecoveredIdempotent: checkinRecovered.idempotent,
+        streakAfterRecovery,
+        missionFailBeforeCreditErr,
+        missionRowBeforeCredit,
+        missionFailBeforeMarkErr,
+        missionDay1RecoveredIdempotent: missionDay1Recovered.idempotent,
+        missionRowAfterRecovery,
+        missionDay2Ok: missionDay2.ok && !missionDay2.idempotent,
+        finalWallet1Balance: wallet1Parity.balanceTable.balance, // 250 - 100 + 100 + 20 + 30 (day1) + 30 (day2) = 330
         wallet1ParityOk: wallet1Parity.parityOk,
       },
     };
   }
 
-  if (step === "test_6_to_9_and_teardown") {
+  if (step === "test_6_to_12_and_teardown") {
     try {
-      // --- TEST 6: Ledger Immutability & Direct Balance Write Prohibition ---
+      // --- TEST 6: Adversarial Guard Tampering, Non-Completed Tx & Direct Balance Write Prohibition (Critical-01 & Critical-02) ---
       const blockedOps = {};
+
+      // Critical-01: Attempt to delete or update _immutable_guard
+      try {
+        await db.run(\`DELETE FROM \${prefix}_immutable_guard WHERE id = 1\`);
+        blockedOps.guardDelete = "ALLOWED_BUG";
+      } catch (e) {
+        blockedOps.guardDelete = String(e.message || e);
+      }
+
+      try {
+        await db.run(\`UPDATE \${prefix}_immutable_guard SET ledger_trigger_depth = 1 WHERE id = 1\`);
+        blockedOps.guardDepthSpoof = "ALLOWED_BUG";
+      } catch (e) {
+        blockedOps.guardDepthSpoof = String(e.message || e);
+      }
+
+      // Critical-02: Attempt to insert pending, failed, or cancelled transactions via SQL or creditTokens
+      for (const badStatus of ["pending", "failed", "cancelled"]) {
+        try {
+          await db.run(
+            \`INSERT INTO \${prefix}token_transactions (user_id, amount, tx_type, status, ref_id) VALUES ('u_wallet_1', 500, 'reward', :st, :ref)\`,
+            { ":st": badStatus, ":ref": \`bad_status_\${badStatus}\` }
+          );
+          blockedOps[\`txStatus_\${badStatus}\`] = "ALLOWED_BUG";
+        } catch (e) {
+          blockedOps[\`txStatus_\${badStatus}\`] = String(e.message || e);
+        }
+      }
+
+      try {
+        await creditTokens(db, {
+          userId: "u_wallet_1",
+          amount: 500,
+          txType: "reward",
+          status: "pending",
+          refId: "bad_credit_pending",
+        }, opt);
+        blockedOps.creditRepoPending = "ALLOWED_BUG";
+      } catch (e) {
+        blockedOps.creditRepoPending = String(e.message || e);
+      }
+
       try {
         await db.run(\`UPDATE \${prefix}token_transactions SET amount = 99999 WHERE user_id = 'u_wallet_1'\`);
+        blockedOps.txUpdate = "ALLOWED_BUG";
       } catch (e) {
         blockedOps.txUpdate = String(e.message || e);
       }
+
       try {
         await db.run(\`DELETE FROM \${prefix}token_transactions WHERE user_id = 'u_wallet_1'\`);
+        blockedOps.txDelete = "ALLOWED_BUG";
       } catch (e) {
         blockedOps.txDelete = String(e.message || e);
       }
+
       try {
         await db.run(\`INSERT INTO \${prefix}token_balances (user_id, balance, seq, last_tx_id) VALUES ('u_hacker', 10000, 1, 1)\`);
+        blockedOps.balDirectInsert = "ALLOWED_BUG";
       } catch (e) {
         blockedOps.balDirectInsert = String(e.message || e);
       }
+
+      try {
+        await db.run(\`INSERT OR IGNORE INTO \${prefix}token_balances (user_id, balance, seq, last_tx_id) VALUES ('u_wallet_1', 0, 0, 0)\`);
+        blockedOps.balInsertOrIgnoreExisting = "ALLOWED_BUG";
+      } catch (e) {
+        blockedOps.balInsertOrIgnoreExisting = String(e.message || e);
+      }
+
       try {
         await db.run(\`UPDATE \${prefix}token_balances SET balance = 88888, seq = seq + 1, last_tx_id = 999 WHERE user_id = 'u_wallet_1'\`);
+        blockedOps.balDirectUpdate = "ALLOWED_BUG";
       } catch (e) {
         blockedOps.balDirectUpdate = String(e.message || e);
       }
+
       try {
         await db.run(\`DELETE FROM \${prefix}token_balances WHERE user_id = 'u_wallet_1'\`);
+        blockedOps.balNonZeroDelete = "ALLOWED_BUG";
       } catch (e) {
         blockedOps.balNonZeroDelete = String(e.message || e);
       }
 
-      // --- TEST 7: Foreign Key Replacement, Software Cascades & Orphan Detection ---
-      // 7a. Parent existence assertion
-      let missingParentBlocked = false;
+      // Even if a user's balance is 0, direct DELETE on token_balances without deleted_users tombstone must be blocked!
+      await db.run(\`INSERT INTO \${prefix}users (telegram_id, username) VALUES ('u_zero_bal', 'zero_tester')\`);
+      await creditTokens(db, { userId: "u_zero_bal", amount: 50, txType: "reward", refId: "zero_c_50" }, opt);
+      await debitTokens(db, { userId: "u_zero_bal", amount: 50, txType: "spend", refId: "zero_d_50" }, opt);
+      try {
+        await db.run(\`DELETE FROM \${prefix}token_balances WHERE user_id = 'u_zero_bal'\`);
+        blockedOps.balZeroDeleteWithoutTombstone = "ALLOWED_BUG";
+      } catch (e) {
+        blockedOps.balZeroDeleteWithoutTombstone = String(e.message || e);
+      }
+
+      // --- TEST 7: Foreign Key Replacement (36 Rules), Resumable Cascades, Precondition Safety & SHA-256 pair_hash ---
+      let missingParentBlocked = "";
       try {
         await assertParentExists(db, "price_alerts", { user_id: "non_existent_user_999" }, opt);
       } catch (e) {
         missingParentBlocked = String(e.message || e);
       }
 
-      // 7b. Profile Cosmetic RESTRICT test
       await db.run(\`INSERT INTO \${prefix}profile_cosmetics (id, cosmetic_key, title, rarity, type) VALUES ('cos_crown', 'gold_crown', 'Gold Crown', 'legendary', 'frame')\`);
       await db.run(\`INSERT INTO \${prefix}user_cosmetic_ownership (id, user_id, cosmetic_id, tokens_spent) VALUES ('own_1', 'u_wallet_1', 'cos_crown', 50)\`);
-      let cosmeticRestrictBlocked = false;
+      let cosmeticRestrictBlocked = "";
       try {
         await cascadeDeleteProfileCosmetic(db, "cos_crown", opt);
       } catch (e) {
         cosmeticRestrictBlocked = String(e.message || e);
       }
 
-      // 7c. Ticket cascade test
       await db.run(\`INSERT INTO \${prefix}tickets (id, user_id, user_name, title, body) VALUES ('tkt_1', 'u_wallet_1', 'Tester', 'Help', 'Body')\`);
       await db.run(\`INSERT INTO \${prefix}ticket_replies (ticket_id, sender_type, sender_id, message) VALUES ('tkt_1', 'user', 'u_wallet_1', 'Hello')\`);
       const ticketCascadeRes = await cascadeDeleteTicket(db, "tkt_1", opt);
 
-      // 7d. User deletion cascade test (with positive balance -> Ledger burn -> Archive -> Tombstone)
+      // Seed referral, watchlist, analyses.author_id, membership_requests.reviewed_by, and membership_rule_acceptances.request_id
+      await db.run(\`INSERT INTO \${prefix}referrals (inviter_id, invitee_id, status) VALUES ('u_idx_1', 'u_wallet_1', 'rewarded')\`);
       await db.run(\`INSERT INTO \${prefix}watchlist_items (user_id, symbol, position) VALUES ('u_wallet_1', 'BTCUSDT', 1)\`);
+      await db.run(\`INSERT INTO \${prefix}analyses (id, coin, text, title, category, author_id) VALUES ('an_1', 'BTC', 'Bullish', 'BTC Macro', 'crypto', 'u_wallet_1')\`);
+      await db.run(\`INSERT INTO \${prefix}membership_requests (id, telegram_id, exchange_name, exchange_uid, reviewed_by) VALUES ('mreq_other', 'u_idx_1', 'BingX', 'UID999', 'u_wallet_1')\`);
+      await db.run(\`INSERT INTO \${prefix}membership_requests (id, telegram_id, exchange_name, exchange_uid) VALUES ('mreq_u1', 'u_wallet_1', 'BingX', 'UID111')\`);
+      await db.run(\`INSERT INTO \${prefix}membership_rule_acceptances (id, telegram_id, rules_version, request_id) VALUES ('mra_other', 'u_idx_1', 1, 'mreq_u1')\`);
+
+      // 7d-1: Precondition failure & pre-burn child interruption MUST NOT burn user's balance!
+      try {
+        await cascadeDeleteUser(db, "u_wallet_1", { ...opt, failBeforePreconditions: true });
+      } catch (_) {}
+      const balAfterPreconditionFail = await getBalance(db, "u_wallet_1", opt);
+
+      try {
+        await cascadeDeleteUser(db, "u_wallet_1", { ...opt, failAfterStep: "delete_children" });
+      } catch (_) {}
+      const balAfterChildDeleteInterrupt = await getBalance(db, "u_wallet_1", opt);
+
+      // 7d-2: Simulate interruption AFTER balance burn ("burn_balance"), then resume and complete via tombstone!
+      let burnInterruptErr = "";
+      try {
+        await cascadeDeleteUser(db, "u_wallet_1", { ...opt, failAfterStep: "burn_balance" });
+      } catch (e) {
+        burnInterruptErr = String(e.message || e);
+      }
+      // Now resume cascadeDeleteUser without fault injection
       const userCascadeRes = await cascadeDeleteUser(db, "u_wallet_1", opt);
       const userWalletAfterDelete = await getBalance(db, "u_wallet_1", opt);
       const immutableTxStillExists = await db.get(
@@ -322,72 +555,142 @@ export default async function (input) {
       const archiveCount = await db.get(
         \`SELECT COUNT(*) AS cnt FROM \${prefix}token_transactions_archive WHERE account_tombstone_id = 'deleted:u_wallet_1'\`
       );
+      const pairRow = await db.get(\`SELECT pair_hash FROM \${prefix}claimed_referral_pairs LIMIT 1\`);
+      const analysisAfterUserDel = await db.get(\`SELECT author_id FROM \${prefix}analyses WHERE title = 'BTC Macro'\`);
+      const mreqAfterUserDel = await db.get(\`SELECT reviewed_by FROM \${prefix}membership_requests WHERE id = 'mreq_other'\`);
+      const mraAfterUserDel = await db.get(\`SELECT request_id FROM \${prefix}membership_rule_acceptances WHERE id = 'mra_other'\`);
 
-      // 7e. Orphan Detector verification (should be 100% clean even after user deletion because deleted_users tombstone exists!)
       const orphanAuditClean = await detectAllOrphans(db, opt);
-
-      // Inject 1 synthetic orphan into watchlist_items and verify detectAllOrphans catches & sweepOrphans cleans it
       await db.run(\`INSERT INTO \${prefix}watchlist_items (user_id, symbol, position) VALUES ('ghost_orphan_user', 'ETHUSDT', 0)\`);
       const orphanAuditDetected = await detectAllOrphans(db, opt);
       const orphanSweepRes = await sweepOrphans(db, opt);
 
-      // --- TEST 8: Secrets Vault & S2S Nonce / Notification Queue ---
-      let publicSecretAccessBlocked = false;
-      try {
-        await getSecretValue(db, "CF_S2S_HMAC_SECRET", { ...opt, isPublicEndpoint: true });
-      } catch (e) {
-        publicSecretAccessBlocked = String(e.message || e);
+      // --- TEST 8: Secrets Vault Public DB Proxy Boundary, Method-Bound S2S HMAC, Nonce Race & Queue Lease Recovery ---
+      const publicDb = createPublicDbProxy(db);
+      const proxyBlocked = {};
+
+      for (const [k, q] of [
+        ["selectSecrets", \`SELECT * FROM \${prefix}_system_secrets\`],
+        ["commentBypassSecrets", \`SELECT /* bypass */ * FROM "\${prefix}_system_secrets"\`],
+        ["selectGuard", \`SELECT * FROM \${prefix}_immutable_guard\`],
+        ["selectNonces", \`SELECT * FROM \${prefix}_s2s_nonces\`],
+        ["selectMaster", \`SELECT * FROM sqlite_master\`],
+        ["pragmaBypass", \`PRAGMA table_info(\${prefix}users)\`],
+      ]) {
+        try {
+          await publicDb.all(q);
+          proxyBlocked[k] = "ALLOWED_BUG";
+        } catch (e) {
+          proxyBlocked[k] = String(e.message || e);
+        }
       }
-      let rawLeakBlocked = false;
+
       try {
-        assertNoInternalTableLeak("SELECT * FROM _system_secrets", {});
+        await getSecretValue(publicDb, "CF_S2S_HMAC_SECRET", { ...opt, callerToken: INTERNAL_VAULT_ACCESS });
+        proxyBlocked.vaultWithPublicProxy = "ALLOWED_BUG";
       } catch (e) {
-        rawLeakBlocked = String(e.message || e);
+        proxyBlocked.vaultWithPublicProxy = String(e.message || e);
       }
+
+      const publicUsersQuery = await publicDb.get(
+        \`SELECT username FROM \${prefix}users WHERE telegram_id = 'u_idx_1'\`
+      );
 
       await setSecret(
         db,
         { keyName: "CF_S2S_HMAC_SECRET", secretVal: "secret_v1_initial_key", description: "S2S HMAC Key" },
         { ...opt, callerToken: INTERNAL_VAULT_ACCESS }
       );
+
       const nowSec = Math.floor(Date.now() / 1000);
-      const oldSig = await computeHmacSha256Hex("secret_v1_initial_key", \`\${nowSec}.nonce_1.deliver_alerts.{"count":1}\`);
+      const canonicalPostV1 = buildS2sCanonicalString({
+        timestamp: nowSec,
+        nonce: "nonce_1",
+        method: "POST",
+        action: "deliver_alerts",
+        bodyRaw: '{"count":1}',
+      });
+      const oldSig = await computeHmacSha256Hex("secret_v1_initial_key", canonicalPostV1);
+
       const hmacV1Check = await verifyS2sHmac(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_1", action: "deliver_alerts", bodyRaw: '{"count":1}', signatureHex: oldSig },
+        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_1", method: "POST", action: "deliver_alerts", bodyRaw: '{"count":1}', signatureHex: oldSig },
         opt
       );
 
-      // Rotate key with 3600s grace period and verify BOTH old and new keys work during grace window
+      // Method-confusion attack (High-07): replay POST signature as GET
+      const hmacMethodConfusion = await verifyS2sHmac(
+        db,
+        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_1", method: "GET", action: "deliver_alerts", bodyRaw: '{"count":1}', signatureHex: oldSig },
+        opt
+      );
+
       const rotRes = await rotateSecret(
         db,
         { keyName: "CF_S2S_HMAC_SECRET", newSecretVal: "secret_v2_rotated_key", gracePeriodSeconds: 3600 },
         { ...opt, callerToken: INTERNAL_VAULT_ACCESS }
       );
+
       const oldSigDuringGrace = await verifyS2sHmac(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_1", action: "deliver_alerts", bodyRaw: '{"count":1}', signatureHex: oldSig },
+        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_1", method: "POST", action: "deliver_alerts", bodyRaw: '{"count":1}', signatureHex: oldSig },
         opt
       );
-      const newSig = await computeHmacSha256Hex("secret_v2_rotated_key", \`\${nowSec}.nonce_2.deliver_alerts.{"count":2}\`);
+
+      const canonicalPostV2 = buildS2sCanonicalString({
+        timestamp: nowSec,
+        nonce: "nonce_2",
+        method: "POST",
+        action: "deliver_alerts",
+        bodyRaw: '{"count":2}',
+      });
+      const newSig = await computeHmacSha256Hex("secret_v2_rotated_key", canonicalPostV2);
       const newSigCheck = await verifyS2sHmac(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_2", action: "deliver_alerts", bodyRaw: '{"count":2}', signatureHex: newSig },
+        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_2", method: "POST", action: "deliver_alerts", bodyRaw: '{"count":2}', signatureHex: newSig },
         opt
       );
 
-      // Nonce replay protection
-      const nonceClaim1 = await verifyAndClaimS2sNonce(db, { nonce: "nonce_abc_1", action: "alert", timestamp: nowSec }, opt);
-      const nonceReplay = await verifyAndClaimS2sNonce(db, { nonce: "nonce_abc_1", action: "alert", timestamp: nowSec }, opt);
+      // Concurrent Nonce Race Test (5 concurrent claims of the same nonce -> 1 ok, 4 REPLAY_DETECTED)
+      const nonceRaceResults = await Promise.all(
+        [1, 2, 3, 4, 5].map(() =>
+          verifyAndClaimS2sNonce(db, { nonce: "nonce_concurrent_race", action: "alert", method: "POST", timestamp: nowSec }, opt)
+        )
+      );
+      const nonceRaceSuccessCount = nonceRaceResults.filter((r) => r.ok).length;
+      const nonceRaceReplayCount = nonceRaceResults.filter((r) => !r.ok && r.error === "REPLAY_DETECTED").length;
 
-      // Notification Queue deduplication & batch claiming
-      const nq1 = await enqueueNotification(db, { userId: "u_idx_1", type: "price_alert", message: "BTC > 95k", dedupKey: "alert:1:95000" }, opt);
-      const nq1Dup = await enqueueNotification(db, { userId: "u_idx_1", type: "price_alert", message: "BTC > 95k", dedupKey: "alert:1:95000" }, opt);
-      const claimedBatch = await claimNotificationBatch(db, { workerId: "w1", batchSize: 10 }, opt);
-      const ackRes = await ackNotification(db, { id: claimedBatch.items[0].id, claimToken: claimedBatch.claimToken }, opt);
+      // Notification Queue: Deduplication, Concurrent Workers, Lease Expiration Recovery & Ambiguous Delivery
+      const nq1 = await enqueueNotification(db, { userId: "u_idx_1", type: "price_alert", message: "BTC > 95k", dedupKey: "alert:1:95000", maxAttempts: 2 }, opt);
+      const nq1Dup = await enqueueNotification(db, { userId: "u_idx_1", type: "price_alert", message: "BTC > 95k", dedupKey: "alert:1:95000", maxAttempts: 2 }, opt);
+      await enqueueNotification(db, { userId: "u_idx_1", type: "price_alert", message: "ETH > 4k", dedupKey: "alert:2:4000", maxAttempts: 2 }, opt);
+      await enqueueNotification(db, { userId: "u_idx_1", type: "price_alert", message: "SOL > 200", dedupKey: "alert:3:200", maxAttempts: 2 }, opt);
 
-      // --- TEST 9: SQL Compatibility (JSON_EXTRACT, updated_at trigger) & Complete Rollback ---
-      const userBeforeUpdate = await db.get(\`SELECT updated_at FROM \${prefix}users WHERE telegram_id = 'u_idx_1'\`);
+      // Claim nq1 at t=1000 and simulate worker crash (never acked)
+      const crashClaim = await claimNotificationBatch(db, { workerId: "w_crash", batchSize: 1, leaseTimeoutSeconds: 120 }, { ...opt, nowSec: 1000 });
+      // Before lease expires (t=1050), another worker must NOT claim nq1; it claims the other 2 pending items
+      const [concBatchA, concBatchB] = await Promise.all([
+        claimNotificationBatch(db, { workerId: "w_A", batchSize: 1, leaseTimeoutSeconds: 120 }, { ...opt, nowSec: 1050 }),
+        claimNotificationBatch(db, { workerId: "w_B", batchSize: 1, leaseTimeoutSeconds: 120 }, { ...opt, nowSec: 1050 }),
+      ]);
+      const claimedIdsAt1050 = [...concBatchA.items.map((x) => x.id), ...concBatchB.items.map((x) => x.id)];
+      const uniqueClaimedIdsAt1050 = new Set(claimedIdsAt1050);
+
+      // Ack one of the 1050 items, and mark the other as Ambiguous Telegram Delivery Outcome
+      const ackRes = await ackNotification(db, { id: concBatchA.items[0].id, claimToken: concBatchA.claimToken }, opt);
+      const ambigRes = await failNotification(
+        db,
+        { id: concBatchB.items[0].id, claimToken: concBatchB.claimToken, errorText: "Telegram HTTP timeout after write", ambiguousDelivery: true },
+        opt
+      );
+
+      // Now advance time past lease expiration (t=1200 > 1000 + 120): w_recover MUST reclaim the crashed item (attempt 2 of 2)!
+      const recoveredClaim = await claimNotificationBatch(db, { workerId: "w_recover", batchSize: 5, leaseTimeoutSeconds: 120 }, { ...opt, nowSec: 1200 });
+      // Simulate second worker crash on that item; at t=1400, since attempts (2) >= max_attempts (2), it must transition to status='failed' (LEASE_EXPIRED_MAX_ATTEMPTS)!
+      const exhaustedPass = await claimNotificationBatch(db, { workerId: "w_cleanup", batchSize: 5, leaseTimeoutSeconds: 120 }, { ...opt, nowSec: 1400 });
+      const crashedRowFinal = await db.get(\`SELECT status, attempts, error FROM \${prefix}notification_queue WHERE id = :id\`, { ":id": crashClaim.items[0].id });
+
+      // --- TEST 9: SQL Compatibility, Protected Rollback Guards & Complete Namespace Teardown ---
       await db.run(\`UPDATE \${prefix}users SET updated_at = 1000 WHERE telegram_id = 'u_idx_1'\`);
       await db.run(\`UPDATE \${prefix}users SET first_name = 'UpdatedName' WHERE telegram_id = 'u_idx_1'\`);
       const userAfterUpdate = await db.get(\`SELECT first_name, updated_at FROM \${prefix}users WHERE telegram_id = 'u_idx_1'\`);
@@ -396,7 +699,22 @@ export default async function (input) {
         \`SELECT json_extract(metadata, '$.dayDate') AS day_date FROM \${prefix}token_transactions WHERE ref_id = 'checkin:u_wallet_1:2026-11-01'\`
       );
 
-      const downRes = await migrateDown(db, opt);
+      // Test migrateDown destructive guards (Medium-03)
+      let rollbackWithoutConfirmBlocked = "";
+      try {
+        await migrateDown(db, { prefix });
+      } catch (e) {
+        rollbackWithoutConfirmBlocked = String(e.message || e);
+      }
+
+      let rollbackUnprefixedBlocked = "";
+      try {
+        await migrateDown(db, { prefix: "", confirm: "CONFIRM_DESTRUCTIVE_ROLLBACK" });
+      } catch (e) {
+        rollbackUnprefixedBlocked = String(e.message || e);
+      }
+
+      const downRes = await migrateDown(db, rollbackOpt);
       const remainingObjects = await db.all(
         \`SELECT type, name FROM sqlite_master WHERE name LIKE :pat\`,
         { ":pat": \`\${prefix}%\` }
@@ -405,50 +723,68 @@ export default async function (input) {
       return {
         test6: blockedOps,
         test7: {
+          fkRegistryCount: FOREIGN_KEY_REGISTRY.length,
           missingParentBlocked,
           cosmeticRestrictBlocked,
           ticketCascadeRes,
+          balAfterPreconditionFail: balAfterPreconditionFail.balance,
+          balAfterChildDeleteInterrupt: balAfterChildDeleteInterrupt.balance,
+          burnInterruptErr,
           userCascadeRes,
           userWalletAfterDelete: userWalletAfterDelete.balance,
           immutableTxStillExists,
           archiveCount: Number(archiveCount.cnt),
+          pairHash: pairRow ? pairRow.pair_hash : null,
+          analysisAuthorAfterDel: analysisAfterUserDel ? analysisAfterUserDel.author_id : "ROW_MISSING",
+          mreqReviewerAfterDel: mreqAfterUserDel ? mreqAfterUserDel.reviewed_by : "ROW_MISSING",
+          mraRequestAfterDel: mraAfterUserDel ? mraAfterUserDel.request_id : "ROW_MISSING",
           orphanAuditClean: orphanAuditClean.clean,
           orphanAuditDetectedCount: orphanAuditDetected.totalOrphanRows,
           orphanSweepClean: orphanSweepRes.postCheck.clean,
         },
         test8: {
-          publicSecretAccessBlocked,
-          rawLeakBlocked,
+          proxyBlocked,
+          publicUsersQueryOk: publicUsersQuery && publicUsersQuery.username === "AliTrader",
           hmacV1Ok: hmacV1Check.ok,
+          hmacMethodConfusionBlocked: !hmacMethodConfusion.ok && hmacMethodConfusion.error === "INVALID_SIGNATURE",
           rotatedKeyVersion: rotRes.keyVersion,
-          oldSigDuringGraceOk: oldSigDuringGrace.ok && oldSigDuringGrace.matchedKey === "previous_grace_period",
-          newSigOk: newSigCheck.ok && newSigCheck.matchedKey === "current",
-          nonceClaim1Ok: nonceClaim1.ok,
-          nonceReplayBlocked: !nonceReplay.ok && nonceReplay.error === "REPLAY_DETECTED",
+          oldSigDuringGraceOk: oldSigDuringGrace.ok && oldSigDuringGrace.matchedKey === "previous_grace",
+          newSigOk: newSigCheck.ok && newSigCheck.matchedKey === "active",
+          nonceRaceSuccessCount,
+          nonceRaceReplayCount,
           nqDeduplicated: !nq1.deduplicated && nq1Dup.deduplicated,
-          nqClaimedCount: claimedBatch.items.length,
-          nqAckOk: ackRes.ok,
+          crashClaimCount: crashClaim.items.length,
+          concOverlapZero: claimedIdsAt1050.length === 2 && uniqueClaimedIdsAt1050.size === 2 && !uniqueClaimedIdsAt1050.has(crashClaim.items[0].id),
+          ackOk: ackRes.ok,
+          ambigRes,
+          recoveredClaimCount: recoveredClaim.items.length,
+          recoveredItemId: recoveredClaim.items[0] ? recoveredClaim.items[0].id : null,
+          recoveredItemAttempts: recoveredClaim.items[0] ? Number(recoveredClaim.items[0].attempts) : null,
+          exhaustedExpiredCount: exhaustedPass.expiredExhaustedCount,
+          crashedRowFinal,
         },
         test9: {
           updatedAtTriggerFired: Number(userAfterUpdate.updated_at) > 1000,
           jsonExtractValue: jsonQueryTest ? jsonQueryTest.day_date : null,
+          rollbackWithoutConfirmBlocked,
+          rollbackUnprefixedBlocked,
           downRes,
           remainingObjectCount: remainingObjects.length,
         },
       };
     } catch (err) {
-      await migrateDown(db, opt);
+      await migrateDown(db, rollbackOpt);
       throw err;
     }
   }
-}
-`;
+}`;
 
 async function runCloudStep(token, sources, step) {
   const allSources = {
     ...sources,
     "endpoints/p1_acceptance_runner": CLOUD_RUNNER_ENDPOINT,
   };
+
   const res = await fetch("https://cloud.telegram.org/app8755978320/manage/run", {
     method: "POST",
     headers: {
@@ -461,6 +797,7 @@ async function runCloudStep(token, sources, step) {
       sources: allSources,
     }),
   });
+
   const body = await res.json();
   if (!res.ok || !body.ok) {
     throw new Error(`Cloud execution failed (${step}): ${JSON.stringify(body)}`);
@@ -474,7 +811,7 @@ async function main() {
     throw new Error("TGCLOUD_TOKEN environment variable is required to run isolated cloud acceptance tests");
   }
 
-  console.log("=== Phase 1 SQLite Schema & Ledger Acceptance Suite ===");
+  console.log("=== Phase 1.1 Hardened SQLite Schema & Adversarial Security Suite ===");
   const sources = loadSources();
 
   // 0. Validate tgcloud/schema.js via POST /manage/migrate (dry_run: true)
@@ -492,23 +829,27 @@ async function main() {
   assert.strictEqual(createTables.length, 56, "tgcloud/schema.js must compile all 56 tables with status='good'");
   console.log("[PASS] Step 0: tgcloud/schema.js dry-run compiler validation (56/56 tables 'good')");
 
-  // Run Part 1 (Tests 1-5)
+  // Run Part 1 (Tests 1-5 + Migration Interruption Recovery + Adversarial Idempotency & Mission/Check-in Recovery)
   const part1 = await runCloudStep(token, sources, "setup_and_test_1_to_5");
   const r1 = part1.result;
 
-  // Assertions for Test 1 & Test 2
+  assert.ok(r1.interruptedMigrateErr.includes("MIGRATION_INTERRUPTED_AFTER_TABLES"));
+  assert.strictEqual(r1.statusDuringInterrupt, "applying");
+  assert.strictEqual(r1.statusAfterRecovery, "applied");
   assert.strictEqual(r1.verifyRes.ok, true, "verifySchema must pass with 0 missing objects");
   assert.strictEqual(r1.verifyRes.actualCounts.tables, 56, "Must create 56 tables");
-  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 115, "Must create 115 explicit indexes");
-  assert.strictEqual(r1.verifyRes.actualCounts.triggers, 15, "Must create 15 triggers");
-  console.log("[PASS] Test 1: All 56 tables, 115 explicit indexes, and 15 triggers created in SQLite");
+  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 116, "Must create 116 explicit indexes");
+  assert.strictEqual(r1.verifyRes.actualCounts.triggers, 18, "Must create 18 triggers");
+  for (const [tbl, cnt] of Object.entries(r1.seedCounts)) {
+    assert.ok(cnt >= 1, `Baseline seed table ${tbl} must be populated (got ${cnt})`);
+  }
+  console.log("[PASS] Test 1: All 56 tables, 116 explicit indexes, 18 triggers, 10 seed tables & interrupted migration recovery verified");
 
   assert.ok(r1.test2.singletonCheckBlocked.includes("CHECK constraint failed"), "Singleton CHECK (id = 1) must reject id=2");
   assert.ok(r1.test2.duplicateActiveAlertBlocked.includes("UNIQUE constraint failed"), "Partial unique index must reject duplicate active alert");
   assert.strictEqual(r1.test2.inactiveAlertInserted, true, "Partial unique index must allow multiple inactive alerts");
   console.log("[PASS] Test 2: CHECK constraints, UNIQUE indexes, and Partial WHERE indexes verified");
 
-  // Assertions for Test 3
   assert.strictEqual(r1.test3.creditBalance, 250);
   assert.strictEqual(r1.test3.debitBalance, 150);
   assert.strictEqual(r1.test3.overdraftAttempt.ok, false);
@@ -517,74 +858,110 @@ async function main() {
   assert.strictEqual(r1.test3.parityAfterOverdraft.balanceTable.balance, 150);
   console.log("[PASS] Test 3: Wallet atomic trigger (auto-create, credit, debit, overdraft rollback & parity)");
 
-  // Assertions for Test 4
   assert.strictEqual(r1.test4.raceSuccessCount, 1, "Exactly 1 of 5 parallel 60-AB debits against 100-AB balance must succeed");
   assert.strictEqual(r1.test4.raceRejectedCount, 4, "4 of 5 parallel 60-AB debits must be rejected with INSUFFICIENT_BALANCE");
   assert.strictEqual(r1.test4.raceFinalBalance, 40, "Remaining balance after race must be 40 AB");
   assert.strictEqual(r1.test4.raceParity, true, "Ledger parity after race must hold");
   console.log("[PASS] Test 4: Concurrency & Double-Spending prevention verified (1/5 succeeded, 4/5 rejected)");
 
-  // Assertions for Test 5
   assert.strictEqual(r1.test5.dupCreditIdempotent, true);
   assert.strictEqual(r1.test5.dupDebitIdempotent, true);
+  assert.ok(r1.test5.collisionErrors.crossUserCredit.includes("IDEMPOTENCY_CONFLICT_MISMATCH"));
+  assert.ok(r1.test5.collisionErrors.crossUserDebit.includes("IDEMPOTENCY_CONFLICT_MISMATCH"));
+  assert.ok(r1.test5.collisionErrors.crossAmountCredit.includes("IDEMPOTENCY_CONFLICT_MISMATCH"));
+  assert.ok(r1.test5.collisionErrors.crossOpType.includes("IDEMPOTENCY_CONFLICT_MISMATCH"));
   assert.strictEqual(r1.test5.refund1Ok, true);
   assert.strictEqual(r1.test5.refund1DupIdempotent, true);
-  assert.strictEqual(r1.test5.checkinIdempotent, true);
-  assert.strictEqual(r1.test5.missionIdempotent, true);
-  assert.strictEqual(r1.test5.finalWallet1Balance, 300); // 250 - 100 + 100 (refund) + 20 (checkin) + 30 (mission) = 300
+  assert.strictEqual(r1.test5.streakBeforeRecovery, null);
+  assert.strictEqual(r1.test5.checkinRecoveredIdempotent, true);
+  assert.strictEqual(r1.test5.streakAfterRecovery.last_claim_date, "2026-11-01");
+  assert.strictEqual(Number(r1.test5.missionRowBeforeCredit.rewarded), 0);
+  assert.strictEqual(r1.test5.missionDay1RecoveredIdempotent, true);
+  assert.strictEqual(Number(r1.test5.missionRowAfterRecovery.rewarded), 1);
+  assert.strictEqual(r1.test5.missionDay2Ok, true);
+  assert.strictEqual(r1.test5.finalWallet1Balance, 330);
   assert.strictEqual(r1.test5.wallet1ParityOk, true);
-  console.log("[PASS] Test 5: Refund & Duplicate Transaction (ref_id idempotency) verified");
+  console.log("[PASS] Test 5: Adversarial Idempotency Collisions (cross-user/amount/type), Repeatable Daily Missions & Interrupted Recovery verified");
 
   // Run Part 2 (Tests 6-9 & Teardown)
-  const part2 = await runCloudStep(token, sources, "test_6_to_9_and_teardown");
+  const part2 = await runCloudStep(token, sources, "test_6_to_12_and_teardown");
   const r2 = part2.result;
 
-  // Assertions for Test 6
-  assert.ok(r2.test6.txUpdate.includes("ledger_immutable = 0"), "Direct UPDATE on token_transactions must be blocked");
-  assert.ok(r2.test6.txDelete.includes("ledger_immutable = 0"), "Direct DELETE on token_transactions must be blocked");
-  assert.ok(r2.test6.balDirectInsert.includes("balance_direct_write_forbidden = 0"), "Direct INSERT on token_balances must be blocked");
-  assert.ok(r2.test6.balDirectUpdate.includes("balance_direct_write_forbidden = 0"), "Direct UPDATE on token_balances must be blocked");
-  assert.ok(r2.test6.balNonZeroDelete.includes("balance_direct_write_forbidden = 0"), "Direct DELETE on non-zero token_balances must be blocked");
-  console.log("[PASS] Test 6: Ledger immutability & Direct Balance Write Prohibition verified");
+  assert.ok(r2.test6.guardDelete.includes("IMMUTABLE_GUARD_PROTECTED"));
+  assert.ok(r2.test6.guardDepthSpoof.includes("IMMUTABLE_GUARD_PROTECTED"));
+  assert.ok(r2.test6.txStatus_pending.includes("LEDGER_SETTLEMENT_REQUIRED"));
+  assert.ok(r2.test6.txStatus_failed.includes("LEDGER_SETTLEMENT_REQUIRED"));
+  assert.ok(r2.test6.txStatus_cancelled.includes("LEDGER_SETTLEMENT_REQUIRED"));
+  assert.ok(r2.test6.creditRepoPending.includes("LEDGER_SETTLEMENT_REQUIRED"));
+  assert.ok(r2.test6.txUpdate.includes("ledger_immutable = 0"));
+  assert.ok(r2.test6.txDelete.includes("ledger_immutable = 0"));
+  assert.ok(r2.test6.balDirectInsert.includes("balance_direct_write_forbidden = 0"));
+  assert.ok(r2.test6.balInsertOrIgnoreExisting.includes("balance_direct_write_forbidden = 0"));
+  assert.ok(r2.test6.balDirectUpdate.includes("balance_direct_write_forbidden = 0"));
+  assert.ok(r2.test6.balNonZeroDelete.includes("balance_direct_write_forbidden = 0"));
+  assert.ok(r2.test6.balZeroDeleteWithoutTombstone.includes("balance_direct_write_forbidden = 0"));
+  console.log("[PASS] Test 6: Guard Tampering Defense, Settlement-Only Ledger Enforcement & Direct Balance Write Prohibition verified");
 
-  // Assertions for Test 7
+  assert.strictEqual(r2.test7.fkRegistryCount, 36);
   assert.ok(r2.test7.missingParentBlocked.includes("FOREIGN_KEY_VIOLATION"));
   assert.ok(r2.test7.cosmeticRestrictBlocked.includes("FOREIGN_KEY_RESTRICT"));
   assert.strictEqual(r2.test7.ticketCascadeRes.deletedTickets, 1);
   assert.strictEqual(r2.test7.ticketCascadeRes.deletedReplies, 1);
+  assert.strictEqual(r2.test7.balAfterPreconditionFail, 330, "Balance must NOT be burned when cascade fails before burn step");
+  assert.strictEqual(r2.test7.balAfterChildDeleteInterrupt, 330, "Balance must NOT be burned when cascade fails at child_deletes");
+  assert.ok(r2.test7.burnInterruptErr.includes("CASCADE_INTERRUPTED_AT_burn_balance"));
   assert.strictEqual(r2.test7.userCascadeRes.ok, true);
-  assert.strictEqual(r2.test7.userCascadeRes.burnedBalance, 300);
+  assert.strictEqual(r2.test7.userCascadeRes.burnedBalance, 330);
   assert.strictEqual(r2.test7.userWalletAfterDelete, 0);
-  assert.strictEqual(Number(r2.test7.immutableTxStillExists.cnt), 6); // 5 prior txs + 1 account_deletion_burn
+  assert.strictEqual(Number(r2.test7.immutableTxStillExists.cnt), 7); // 6 prior txs + 1 account_deletion_burn
   assert.strictEqual(Number(r2.test7.immutableTxStillExists.net_sum), 0);
-  assert.strictEqual(r2.test7.archiveCount, 6);
+  assert.strictEqual(r2.test7.archiveCount, 7);
+  assert.ok(/^[a-f0-9]{64}$/.test(r2.test7.pairHash), `pair_hash must be 64-char SHA-256 hex, got ${r2.test7.pairHash}`);
+  assert.strictEqual(r2.test7.analysisAuthorAfterDel, null, "analyses.author_id must be SET NULL on user delete");
+  assert.strictEqual(r2.test7.mreqReviewerAfterDel, null, "membership_requests.reviewed_by must be SET NULL on user delete");
+  assert.strictEqual(r2.test7.mraRequestAfterDel, null, "membership_rule_acceptances.request_id must be SET NULL on request delete");
   assert.strictEqual(r2.test7.orphanAuditClean, true);
   assert.strictEqual(r2.test7.orphanAuditDetectedCount, 1);
   assert.strictEqual(r2.test7.orphanSweepClean, true);
-  console.log("[PASS] Test 7: Foreign Key replacement, Software Cascades & Orphan Detector verified");
+  console.log("[PASS] Test 7: All 36 FK Rules, Resumable Cascade Recovery, Precondition Balance Protection & SHA-256 pair_hash verified");
 
-  // Assertions for Test 8
-  assert.ok(r2.test8.publicSecretAccessBlocked.includes("SECRETS_VAULT_FORBIDDEN"));
-  assert.ok(r2.test8.rawLeakBlocked.includes("INTERNAL_TABLE_ACCESS_DENIED"));
+  for (const [k, msg] of Object.entries(r2.test8.proxyBlocked)) {
+    assert.ok(
+      msg.includes("INTERNAL_TABLE_ACCESS_DENIED") || msg.includes("SECRETS_VAULT_FORBIDDEN"),
+      `Public DB proxy must block ${k}, got: ${msg}`
+    );
+  }
+  assert.strictEqual(r2.test8.publicUsersQueryOk, true);
   assert.strictEqual(r2.test8.hmacV1Ok, true);
+  assert.strictEqual(r2.test8.hmacMethodConfusionBlocked, true, "Replaying POST HMAC signature as GET must fail");
   assert.strictEqual(r2.test8.rotatedKeyVersion, 2);
   assert.strictEqual(r2.test8.oldSigDuringGraceOk, true);
   assert.strictEqual(r2.test8.newSigOk, true);
-  assert.strictEqual(r2.test8.nonceClaim1Ok, true);
-  assert.strictEqual(r2.test8.nonceReplayBlocked, true);
+  assert.strictEqual(r2.test8.nonceRaceSuccessCount, 1);
+  assert.strictEqual(r2.test8.nonceRaceReplayCount, 4);
   assert.strictEqual(r2.test8.nqDeduplicated, true);
-  assert.strictEqual(r2.test8.nqClaimedCount, 1);
-  assert.strictEqual(r2.test8.nqAckOk, true);
-  console.log("[PASS] Test 8: Secrets Vault (rotation + internal guard), S2S Nonces & Notification Queue verified");
+  assert.strictEqual(r2.test8.crashClaimCount, 1);
+  assert.strictEqual(r2.test8.concOverlapZero, true, "Concurrent workers must never claim overlapping notification IDs");
+  assert.strictEqual(r2.test8.ackOk, true);
+  assert.strictEqual(r2.test8.ambigRes.ok, true);
+  assert.strictEqual(r2.test8.ambigRes.ambiguousDelivery, true);
+  assert.ok(r2.test8.ambigRes.error.includes("AMBIGUOUS_DELIVERY_OUTCOME"));
+  assert.strictEqual(r2.test8.recoveredClaimCount, 1, "Expired processing lease must be reclaimed by recovery worker");
+  assert.strictEqual(r2.test8.recoveredItemAttempts, 2);
+  assert.strictEqual(r2.test8.exhaustedExpiredCount, 1, "Stale lease exceeding max_attempts must be failed");
+  assert.strictEqual(r2.test8.crashedRowFinal.status, "failed");
+  assert.strictEqual(r2.test8.crashedRowFinal.error, "LEASE_EXPIRED_MAX_ATTEMPTS");
+  console.log("[PASS] Test 8: Restricted Public DB Proxy, Method-Bound S2S HMAC, Nonce Concurrency, Queue Lease Recovery & Ambiguous Delivery verified");
 
-  // Assertions for Test 9
   assert.strictEqual(r2.test9.updatedAtTriggerFired, true);
   assert.strictEqual(r2.test9.jsonExtractValue, "2026-11-01");
+  assert.ok(r2.test9.rollbackWithoutConfirmBlocked.includes("MIGRATE_DOWN_CONFIRMATION_REQUIRED"));
+  assert.ok(r2.test9.rollbackUnprefixedBlocked.includes("MIGRATE_DOWN_UNPREFIXED_FORBIDDEN"));
   assert.strictEqual(r2.test9.downRes.ok, true);
   assert.strictEqual(r2.test9.remainingObjectCount, 0, "Rollback must leave 0 tables/indexes/triggers in namespace");
-  console.log("[PASS] Test 9: SQL compatibility, Migration Up & Complete Rollback Down verified (0 remaining objects)");
+  console.log("[PASS] Test 9: SQL Compatibility, Destructive Rollback Confirmation Guards & Complete Namespace Cleanup verified");
 
-  console.log("\nALL 9 PHASE 1 ACCEPTANCE TESTS PASSED (9/9)!");
+  console.log("\nALL PHASE 1 & PHASE 1.1 ADVERSARIAL ACCEPTANCE TESTS PASSED (10/10 STAGES, 0 FAILURES)!");
 }
 
 main().catch((err) => {

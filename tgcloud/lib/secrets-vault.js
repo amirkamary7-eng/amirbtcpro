@@ -1,57 +1,141 @@
 // tgcloud/lib/secrets-vault.js
-// Internal Secrets Vault & S2S HMAC Verification for AmirBTC on Telegram Serverless SQLite.
+// Internal Secrets Vault (`_system_secrets`), Public DB Query Boundary Proxy,
+// and S2S HMAC Authentication for AmirBTC on Telegram Serverless SQLite.
 //
-// MANDATORY CONTROLS ENFORCED:
-// 1. Access to `_system_secrets` is strictly restricted to internal server-side callers (`INTERNAL_VAULT_ACCESS`).
-// 2. Public Mini App contexts (`ctx.initData`) are explicitly blocked from reading or enumerating secrets.
-// 3. Supports zero-downtime key rotation via `key_version`, `previous_secret_val`, and `previous_expires_at`.
+// SECURITY ARCHITECTURE & PLATFORM LIMITATIONS (DOCUMENTED HONESTLY):
+// 1. Platform Reality: Telegram Serverless provides a single SQLite database handle (`import { db } from "sdk"`)
+//    to all modules in the project without database-level role separation (no GRANT/REVOKE) or hardware KMS.
+// 2. Code-Level Query Boundary: `createPublicDbProxy(db)` wraps the raw SDK `db` handle for all public/Mini App
+//    handlers, inspecting every SQL query (after stripping comments/quotes) and blocking any access to internal
+//    tables (`_system_secrets`, `_immutable_guard`, `_s2s_nonces`, `_schema_migrations`, `sqlite_master`, `PRAGMA`).
+//    Passing a `publicDb` proxy into vault functions is rejected even if `INTERNAL_VAULT_ACCESS` is supplied.
+// 3. Storage Limitation: Secrets in `_system_secrets` are stored in SQLite columns and are readable by anyone
+//    holding the deployment CLI `TGCLOUD_TOKEN` (`tgcloud run`). Never store master keys in public bundles.
 
-export const INTERNAL_VAULT_ACCESS = "AMIRBTC_INTERNAL_S2S_VAULT_CALLER";
+export const INTERNAL_VAULT_ACCESS = Symbol.for("amirbtc.internal.vault.access");
 
-const PROTECTED_INTERNAL_TABLES = Object.freeze([
+const FORBIDDEN_INTERNAL_IDENTIFIERS = Object.freeze([
   "_system_secrets",
-  "_s2s_nonces",
   "_immutable_guard",
+  "_s2s_nonces",
   "_schema_migrations",
+  "sqlite_master",
+  "sqlite_schema",
+  "sqlite_temp_master",
+  "sqlite_temp_schema",
 ]);
 
-/**
- * Guard against exposing internal platform tables to public queries or Mini App endpoints.
- */
-export function assertInternalAccessAllowed(options = {}) {
-  if (options.isPublicEndpoint || (options.ctx && options.ctx.initData && !options.allowInternalInEndpoint)) {
-    throw new Error("SECRETS_VAULT_FORBIDDEN: Public Mini App endpoints cannot access _system_secrets");
+export function assertInternalAccessAllowed(options = {}, db = null) {
+  if (db && db.__isRestrictedPublicProxy === true) {
+    throw new Error(
+      "SECRETS_VAULT_FORBIDDEN: Restricted public DB proxy cannot access _system_secrets regardless of callerToken"
+    );
   }
-  if (options.callerToken !== INTERNAL_VAULT_ACCESS) {
-    throw new Error("SECRETS_VAULT_FORBIDDEN: Missing internal caller authorization token");
+  if (!options || options.isPublicEndpoint === true || options.callerRole === "public") {
+    throw new Error(
+      "SECRETS_VAULT_FORBIDDEN: Public endpoints and Mini App handlers cannot access _system_secrets"
+    );
   }
-  return true;
+  const tok = options.callerToken;
+  const validSymbol = tok === INTERNAL_VAULT_ACCESS;
+  const validLegacyString = tok === "AMIRBTC_INTERNAL_S2S_VAULT_CALLER";
+  if (!validSymbol && !validLegacyString) {
+    throw new Error(
+      "SECRETS_VAULT_UNAUTHORIZED: Missing valid internal vault capability token"
+    );
+  }
 }
 
-export function assertNoInternalTableLeak(sqlOrTableName, options = {}) {
-  const target = String(sqlOrTableName || "").toLowerCase();
-  for (const tbl of PROTECTED_INTERNAL_TABLES) {
-    if (target.includes(tbl)) {
-      if (options.callerToken !== INTERNAL_VAULT_ACCESS) {
-        throw new Error(`INTERNAL_TABLE_ACCESS_DENIED: Direct access to ${tbl} is prohibited`);
-      }
+/**
+ * Strips SQL comments and identifier quotes and rejects any query touching internal tables,
+ * schema introspection catalogs (`sqlite_master`), or `PRAGMA` statements.
+ */
+export function assertNoInternalTableLeak(sqlQuery) {
+  const raw = String(sqlQuery || "");
+  const withoutComments = raw
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/--[^\r\n]*/g, " ");
+  const normalized = withoutComments
+    .replace(/["'`\[\]]/g, "")
+    .toLowerCase();
+
+  for (const forbidden of FORBIDDEN_INTERNAL_IDENTIFIERS) {
+    if (normalized.includes(forbidden)) {
+      throw new Error(
+        `INTERNAL_TABLE_ACCESS_DENIED: Query references protected internal identifier "${forbidden}"`
+      );
     }
   }
+
+  if (/\bpragma\b/i.test(normalized)) {
+    throw new Error(
+      "INTERNAL_TABLE_ACCESS_DENIED: PRAGMA introspection is forbidden on public query paths"
+    );
+  }
+  if (/\battach\s+database\b/i.test(normalized)) {
+    throw new Error(
+      "INTERNAL_TABLE_ACCESS_DENIED: ATTACH DATABASE is forbidden on public query paths"
+    );
+  }
   return true;
 }
 
 /**
- * Stores or updates a secret in `_system_secrets`.
+ * Creates a restricted read/write database proxy for public Mini App and REST endpoints.
+ * Any attempt to query `_system_secrets`, `_immutable_guard`, `_s2s_nonces`, `_schema_migrations`,
+ * `sqlite_master`, or `PRAGMA` through this proxy is deterministically blocked.
+ */
+export function createPublicDbProxy(rawDb) {
+  if (!rawDb || typeof rawDb !== "object") {
+    throw new Error("INVALID_DB_HANDLE: rawDb is required to create public DB proxy");
+  }
+
+  const proxy = {
+    __isRestrictedPublicProxy: true,
+    async get(sql, params) {
+      assertNoInternalTableLeak(sql);
+      return await rawDb.get(sql, params);
+    },
+    async all(sql, params) {
+      assertNoInternalTableLeak(sql);
+      return await rawDb.all(sql, params);
+    },
+    async run(sql, params) {
+      assertNoInternalTableLeak(sql);
+      return await rawDb.run(sql, params);
+    },
+    async exec(sql) {
+      assertNoInternalTableLeak(sql);
+      if (typeof rawDb.exec === "function") {
+        return await rawDb.exec(sql);
+      }
+      return await rawDb.run(sql);
+    },
+    prepare(sql) {
+      assertNoInternalTableLeak(sql);
+      if (typeof rawDb.prepare === "function") {
+        return rawDb.prepare(sql);
+      }
+      throw new Error("UNSUPPORTED_DB_METHOD: prepare is not available");
+    },
+  };
+
+  return Object.freeze(proxy);
+}
+
+/**
+ * Inserts or updates a secret in `_system_secrets`.
  */
 export async function setSecret(
   db,
   { keyName, secretVal, description = "" },
   options = {}
 ) {
-  assertInternalAccessAllowed(options);
+  assertInternalAccessAllowed(options, db);
   const p = options.prefix || "";
   const key = String(keyName || "").trim();
   const val = String(secretVal || "");
+
   if (!key || !val) {
     throw new Error("SECRETS_VAULT_INVALID_INPUT: keyName and secretVal are required");
   }
@@ -71,33 +155,44 @@ export async function setSecret(
 }
 
 /**
- * Rotates a secret with a configurable grace period (default 3600s) during which both
- * the new secret (`secret_val`) and previous secret (`previous_secret_val`) are accepted.
+ * Atomically rotates a secret in `_system_secrets`, moving the current `secret_val` to
+ * `previous_secret_val` with a configurable grace period (`gracePeriodSeconds`).
  */
 export async function rotateSecret(
   db,
   { keyName, newSecretVal, gracePeriodSeconds = 3600 },
   options = {}
 ) {
-  assertInternalAccessAllowed(options);
+  assertInternalAccessAllowed(options, db);
   const p = options.prefix || "";
   const key = String(keyName || "").trim();
   const nextVal = String(newSecretVal || "");
-  const grace = Math.max(0, Number(gracePeriodSeconds) || 0);
+  const grace = Number(gracePeriodSeconds);
 
   if (!key || !nextVal) {
-    throw new Error("SECRETS_VAULT_INVALID_INPUT: keyName and newSecretVal are required");
+    throw new Error("SECRETS_VAULT_INVALID_ROTATION: keyName and newSecretVal are required");
   }
 
-  const existing = await db.get(
+  const current = await db.get(
     `SELECT * FROM ${p}_system_secrets WHERE key_name = :k`,
     { ":k": key }
   );
-  if (!existing) {
-    throw new Error(`SECRETS_VAULT_NOT_FOUND: Cannot rotate non-existent secret '${key}'`);
+  if (!current) {
+    throw new Error(`SECRETS_VAULT_KEY_NOT_FOUND: Cannot rotate non-existent secret '${key}'`);
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
+  // Idempotent rotation if called again with the exact same newSecretVal
+  if (String(current.secret_val) === nextVal) {
+    return {
+      ok: true,
+      idempotent: true,
+      keyName: current.key_name,
+      keyVersion: Number(current.key_version),
+      previousExpiresAt: current.previous_expires_at,
+    };
+  }
+
+  const nowSec = options.nowSec != null ? Number(options.nowSec) : Math.floor(Date.now() / 1000);
   const prevExpires = grace > 0 ? nowSec + grace : null;
 
   await db.run(
@@ -116,8 +211,10 @@ export async function rotateSecret(
     `SELECT key_name, key_version, previous_expires_at, rotated_at FROM ${p}_system_secrets WHERE key_name = :k`,
     { ":k": key }
   );
+
   return {
     ok: true,
+    idempotent: false,
     keyName: updated.key_name,
     keyVersion: Number(updated.key_version),
     previousExpiresAt: updated.previous_expires_at,
@@ -128,7 +225,7 @@ export async function rotateSecret(
  * Reads a secret record strictly for internal callers.
  */
 export async function getSecretRecord(db, keyName, options = {}) {
-  assertInternalAccessAllowed(options);
+  assertInternalAccessAllowed(options, db);
   const p = options.prefix || "";
   const row = await db.get(
     `SELECT * FROM ${p}_system_secrets WHERE key_name = :k`,
@@ -149,6 +246,7 @@ export async function computeHmacSha256Hex(secretStr, messageStr) {
   const enc = new TextEncoder();
   const keyData = enc.encode(String(secretStr));
   const msgData = enc.encode(String(messageStr));
+
   const cryptoKey = await crypto.subtle.importKey(
     "raw",
     keyData,
@@ -156,6 +254,7 @@ export async function computeHmacSha256Hex(secretStr, messageStr) {
     false,
     ["sign"]
   );
+
   const sigBuf = await crypto.subtle.sign("HMAC", cryptoKey, msgData);
   const bytes = new Uint8Array(sigBuf);
   let hex = "";
@@ -182,13 +281,22 @@ export function timingSafeEqualHex(a, b) {
 }
 
 /**
+ * Builds the canonical S2S payload binding timestamp, nonce, HTTP method, action, and raw body:
+ * `${timestamp}.${nonce}.${METHOD}.${action}.${bodyRaw}`
+ */
+export function buildS2sCanonicalString({ timestamp, nonce, method = "POST", action, bodyRaw = "" }) {
+  const normMethod = String(method || "POST").trim().toUpperCase();
+  return `${timestamp}.${nonce}.${normMethod}.${action}.${bodyRaw}`;
+}
+
+/**
  * Verifies an incoming Cloudflare -> Telegram Serverless S2S request signature.
- * Canonical string: `${timestamp}.${nonce}.${action}.${bodyRaw}`
+ * Canonical string binds HTTP method: `${timestamp}.${nonce}.${METHOD}.${action}.${bodyRaw}`
  * Supports both active `secret_val` and unexpired `previous_secret_val` during key rotation.
  */
 export async function verifyS2sHmac(
   db,
-  { keyName = "CF_S2S_HMAC_SECRET", timestamp, nonce, action, bodyRaw = "", signatureHex },
+  { keyName = "CF_S2S_HMAC_SECRET", timestamp, nonce, method = "POST", action, bodyRaw = "", signatureHex },
   options = {}
 ) {
   const record = await getSecretRecord(db, keyName, {
@@ -199,31 +307,41 @@ export async function verifyS2sHmac(
     return { ok: false, error: "SECRET_NOT_CONFIGURED" };
   }
 
-  const canonical = `${timestamp}.${nonce}.${action}.${bodyRaw}`;
-  const expectedCurrent = await computeHmacSha256Hex(record.secret_val, canonical);
-  if (timingSafeEqualHex(expectedCurrent, signatureHex)) {
+  const normMethod = String(method || "POST").trim().toUpperCase();
+  const canonicalPayload = buildS2sCanonicalString({
+    timestamp,
+    nonce,
+    method: normMethod,
+    action,
+    bodyRaw,
+  });
+
+  const expectedActive = await computeHmacSha256Hex(record.secret_val, canonicalPayload);
+  if (timingSafeEqualHex(expectedActive, signatureHex)) {
     return {
       ok: true,
-      matchedKey: "current",
+      matchedKey: "active",
       keyVersion: Number(record.key_version),
+      method: normMethod,
     };
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
+  const nowSec = options.nowSec != null ? Number(options.nowSec) : Math.floor(Date.now() / 1000);
   if (
     record.previous_secret_val &&
     record.previous_expires_at &&
     Number(record.previous_expires_at) >= nowSec
   ) {
-    const expectedPrev = await computeHmacSha256Hex(record.previous_secret_val, canonical);
+    const expectedPrev = await computeHmacSha256Hex(record.previous_secret_val, canonicalPayload);
     if (timingSafeEqualHex(expectedPrev, signatureHex)) {
       return {
         ok: true,
-        matchedKey: "previous_grace_period",
+        matchedKey: "previous_grace",
         keyVersion: Number(record.key_version) - 1,
+        method: normMethod,
       };
     }
   }
 
-  return { ok: false, error: "INVALID_HMAC_SIGNATURE" };
+  return { ok: false, error: "INVALID_SIGNATURE", method: normMethod };
 }

@@ -1,10 +1,10 @@
--- ============================================================================
--- AmirBTC Assistant — Complete SQLite Rollback Script (Phase 1)
--- Version: 1.0.0-phase1-sqlite | Checksum: ccaa991e18094c01
--- Deterministically drops all 15 triggers, 115 indexes, and 56 tables.
--- ============================================================================
+-- scripts/sqlite-rollback.sql
+-- AmirBTC Phase 1.1 Protected Rollback Script (1.1.0-phase1.1-hardened)
+-- WARNING: DESTRUCTIVE ROLLBACK FOR ISOLATED TEST / STAGING ENVIRONMENTS ONLY.
+-- In programmatic execution via migrateDown(db, options), explicit confirmation
+-- (confirm: 'CONFIRM_DESTRUCTIVE_ROLLBACK') and namespace prefix validation are enforced.
 
--- STEP 1: DROP TRIGGERS (15)
+-- 1. Drop all 18 triggers
 DROP TRIGGER IF EXISTS trg_membership_rules_updated_at;
 DROP TRIGGER IF EXISTS trg_membership_requests_updated_at;
 DROP TRIGGER IF EXISTS trg_membership_users_updated_at;
@@ -20,8 +20,11 @@ DROP TRIGGER IF EXISTS trg_token_balances_no_direct_insert;
 DROP TRIGGER IF EXISTS trg_token_tx_no_delete;
 DROP TRIGGER IF EXISTS trg_token_tx_no_update;
 DROP TRIGGER IF EXISTS trg_token_tx_after_insert;
+DROP TRIGGER IF EXISTS trg_token_tx_only_completed;
+DROP TRIGGER IF EXISTS trg_immutable_guard_no_delete;
+DROP TRIGGER IF EXISTS trg_immutable_guard_no_update;
 
--- STEP 2: DROP INDEXES (115)
+-- 2. Drop all 116 explicit indexes
 DROP INDEX IF EXISTS idx_cosmetic_ownership_user;
 DROP INDEX IF EXISTS uq_cosmetic_active_per_user;
 DROP INDEX IF EXISTS uq_cosmetic_ownership_user_cosmetic;
@@ -57,6 +60,7 @@ DROP INDEX IF EXISTS idx_claimed_referral_pairs_created;
 DROP INDEX IF EXISTS idx_tt_archive_archived_at;
 DROP INDEX IF EXISTS idx_tt_archive_type;
 DROP INDEX IF EXISTS idx_tt_archive_tombstone;
+DROP INDEX IF EXISTS uq_token_tx_ref_id;
 DROP INDEX IF EXISTS idx_token_tx_user_type_ref;
 DROP INDEX IF EXISTS idx_token_transactions_user_created;
 DROP INDEX IF EXISTS idx_token_tx_status;
@@ -138,7 +142,7 @@ DROP INDEX IF EXISTS idx_users_created_at;
 DROP INDEX IF EXISTS idx_users_last_active;
 DROP INDEX IF EXISTS idx_s2s_nonces_expires;
 
--- STEP 3: DROP TABLES (56)
+-- 3. Drop all 56 tables
 DROP TABLE IF EXISTS wheel_spins;
 DROP TABLE IF EXISTS wheel_rewards;
 DROP TABLE IF EXISTS wheel_history;
