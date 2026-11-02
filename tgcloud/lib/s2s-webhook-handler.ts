@@ -7,12 +7,8 @@
  * Telegram Serverless S2S Webhook Endpoint Handler
  * Path: POST /api/internal/s2s/telegram/webhook
  * 
- * Requirements:
- * - Verify HMAC-SHA256 signature using canonical format: ${timestamp}:${nonce}:${method}:${action}:${rawBody}
- * - Enforce timestamp freshness (e.g. within 300 seconds) and constant-time comparison.
- * - Validate headers, signature format, payload size (< 1MB), JSON structure, and update_id.
- * - Enforce replay protection and atomic update_id deduplication using SQLite unique constraints.
- * - Store accepted Telegram Updates durably before invoking Bot Dispatcher and returning HTTP 200.
+ * Enhanced with durable lifecycle states: pending, processing, completed, failed
+ * and atomic conditional update claiming to eliminate silent drops.
  */
 
 import crypto from 'crypto';
@@ -99,32 +95,58 @@ export async function handleS2STelegramWebhook(ctx: any) {
     return ctx.json({ status: 'error', message: 'Missing or invalid update_id' }, 400);
   }
 
-  // 8. Durable Storage & Atomic update_id Deduplication (Idempotency)
+  // 8. Durable Storage with Lifecycle State ('pending')
   try {
     await ctx.db.run(
       `CREATE TABLE IF NOT EXISTS ${p}telegram_updates (
          update_id INTEGER PRIMARY KEY,
          payload TEXT NOT NULL,
-         status TEXT DEFAULT 'processed',
-         created_at INTEGER NOT NULL
+         status TEXT DEFAULT 'pending',
+         created_at INTEGER NOT NULL,
+         updated_at INTEGER NOT NULL
        )`
     );
 
+    // Try inserting as 'pending'
     await ctx.db.run(
-      `INSERT INTO ${p}telegram_updates (update_id, payload, status, created_at)
-       VALUES (:uid, :payload, 'processed', unixepoch())`,
+      `INSERT INTO ${p}telegram_updates (update_id, payload, status, created_at, updated_at)
+       VALUES (:uid, :payload, 'pending', unixepoch(), unixepoch())`,
       { ':uid': updateId, ':payload': rawBody }
     );
   } catch (err: any) {
     if (err?.message?.includes('UNIQUE constraint failed')) {
-      // Duplicate update_id -> Idempotent success acknowledgment without redispatching
-      return ctx.json({ status: 'success', duplicate: true, update_id: updateId }, 200);
+      // Already exists. Check if status is completed or failed
+      const existing = await ctx.db.get(
+        `SELECT status FROM ${p}telegram_updates WHERE update_id = :uid`,
+        { ':uid': updateId }
+      );
+      if (existing?.status === 'completed') {
+        return ctx.json({ status: 'success', duplicate: true, update_id: updateId }, 200);
+      }
+      // If pending/processing/failed, we allow re-attempting claim if stale
+    } else {
+      return ctx.json({ status: 'error', message: 'Durable persistence failure', error: err?.message }, 500);
     }
-    // Persistence failure -> Return 500 so ingress retries
-    return ctx.json({ status: 'error', message: 'Durable persistence failure', error: err?.message }, 500);
   }
 
-  // 9. Invoke Bot Dispatcher immediately after durable persistence
+  // 9. Atomic Conditional Claim ('pending' -> 'processing')
+  await ctx.db.run(
+    `UPDATE ${p}telegram_updates
+     SET status = 'processing', updated_at = unixepoch()
+     WHERE update_id = :uid AND (status = 'pending' OR (status = 'processing' AND updated_at < unixepoch() - 300))`,
+    { ':uid': updateId }
+  );
+
+  const currentStatus = await ctx.db.get(
+    `SELECT status FROM ${p}telegram_updates WHERE update_id = :uid`,
+    { ':uid': updateId }
+  );
+
+  if (currentStatus?.status === 'completed') {
+    return ctx.json({ status: 'success', duplicate: true, update_id: updateId }, 200);
+  }
+
+  // 10. Invoke Bot Dispatcher and mark completed or failed
   try {
     await dispatchTelegramUpdate(update, {
       db: ctx.db,
@@ -132,9 +154,18 @@ export async function handleS2STelegramWebhook(ctx: any) {
       botToken: ctx.botToken || process.env.TELEGRAM_BOT_TOKEN,
       fetchImpl: ctx.fetchImpl,
     });
+
+    await ctx.db.run(
+      `UPDATE ${p}telegram_updates SET status = 'completed', updated_at = unixepoch() WHERE update_id = :uid`,
+      { ':uid': updateId }
+    );
   } catch (dispatchErr: any) {
-    // Log dispatch error but do not fail S2S response if update is durably stored
-    console.error('Bot dispatcher error after durable persist:', dispatchErr);
+    console.error('Bot dispatcher error:', dispatchErr);
+    await ctx.db.run(
+      `UPDATE ${p}telegram_updates SET status = 'failed', updated_at = unixepoch() WHERE update_id = :uid`,
+      { ':uid': updateId }
+    );
+    return ctx.json({ status: 'error', message: 'Dispatch execution failed', error: dispatchErr?.message }, 500);
   }
 
   return ctx.json({ status: 'success', accepted: true, update_id: updateId }, 200);

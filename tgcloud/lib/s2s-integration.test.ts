@@ -39,7 +39,7 @@ class MockContext {
 
 class MockDB {
   nonces = new Set<string>();
-  updates = new Map<number, string>();
+  updates = new Map<number, { payload: string; status: string; updated_at: number }>();
   users = new Map<string, any>();
   secrets = new Map<string, string>([['s2s_signing_secret', 'test_secret_key']]);
   failPersistence = false;
@@ -47,6 +47,10 @@ class MockDB {
   async get(sql: string, params?: any) {
     if (sql.includes('_system_secrets')) {
       return { secret_value: this.secrets.get('s2s_signing_secret') };
+    }
+    if (sql.includes('telegram_updates') && sql.includes('SELECT status')) {
+      const row = this.updates.get(params?.[':uid']);
+      return row ? { status: row.status } : null;
     }
     return null;
   }
@@ -65,11 +69,30 @@ class MockDB {
         throw new Error('Database disk full / write error');
       }
       const uid = params?.[':uid'];
-      if (this.updates.has(uid)) {
-        throw new Error('UNIQUE constraint failed: telegram_updates.update_id');
+      if (sql.includes('INSERT INTO')) {
+        if (this.updates.has(uid)) {
+          throw new Error('UNIQUE constraint failed: telegram_updates.update_id');
+        }
+        this.updates.set(uid, {
+          payload: params?.[':payload'],
+          status: params?.[':status'] || 'pending',
+          updated_at: Math.floor(Date.now() / 1000),
+        });
+        return;
       }
-      this.updates.set(uid, params?.[':payload']);
-      return;
+      if (sql.includes('UPDATE')) {
+        const row = this.updates.get(uid);
+        if (row) {
+          if (sql.includes("status = 'processing'")) {
+            row.status = 'processing';
+          } else if (sql.includes("status = 'completed'")) {
+            row.status = 'completed';
+          } else if (sql.includes("status = 'failed'")) {
+            row.status = 'failed';
+          }
+        }
+        return;
+      }
     }
     if (sql.includes('users')) {
       const uid = params?.[':uid'];
@@ -185,7 +208,6 @@ async function runTests() {
     await handleS2STelegramWebhook(ctx2);
     assert.strictEqual(ctx2.responseStatus, 200);
     assert.strictEqual(ctx2.responseBody.duplicate, true);
-    // API call count should NOT increase because duplicate update_id is caught before dispatch
     assert.strictEqual(apiCallCount, 1);
     console.log('[PASS] Test 2: Duplicate update_id -> No Second Dispatch');
   }
