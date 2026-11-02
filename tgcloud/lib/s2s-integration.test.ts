@@ -39,7 +39,7 @@ class MockContext {
 
 class MockDB {
   nonces = new Set<string>();
-  updates = new Map<number, { payload: string; status: string; updated_at: number }>();
+  updates = new Map<number, { payload: string; status: string; locked_by: string | null; updated_at: number }>();
   users = new Map<string, any>();
   secrets = new Map<string, string>([['s2s_signing_secret', 'test_secret_key']]);
   failPersistence = false;
@@ -50,7 +50,7 @@ class MockDB {
     }
     if (sql.includes('telegram_updates') && sql.includes('SELECT status')) {
       const row = this.updates.get(params?.[':uid']);
-      return row ? { status: row.status } : null;
+      return row ? { status: row.status, locked_by: row.locked_by } : null;
     }
     return null;
   }
@@ -62,7 +62,7 @@ class MockDB {
         throw new Error('UNIQUE constraint failed: _s2s_nonces.nonce');
       }
       this.nonces.add(nonce);
-      return;
+      return { changes: 1 };
     }
     if (sql.includes('telegram_updates')) {
       if (this.failPersistence) {
@@ -75,30 +75,49 @@ class MockDB {
         }
         this.updates.set(uid, {
           payload: params?.[':payload'],
-          status: params?.[':status'] || 'pending',
+          status: 'pending',
+          locked_by: null,
           updated_at: Math.floor(Date.now() / 1000),
         });
-        return;
+        return { changes: 1 };
       }
       if (sql.includes('UPDATE')) {
         const row = this.updates.get(uid);
-        if (row) {
-          if (sql.includes("status = 'processing'")) {
+        if (!row) return { changes: 0 };
+
+        const token = params?.[':token'];
+        if (sql.includes("status = 'processing'")) {
+          if (row.status === 'pending' || row.status === 'failed' || (row.status === 'processing' && row.updated_at < Math.floor(Date.now() / 1000) - 300)) {
             row.status = 'processing';
-          } else if (sql.includes("status = 'completed'")) {
-            row.status = 'completed';
-          } else if (sql.includes("status = 'failed'")) {
-            row.status = 'failed';
+            row.locked_by = token || null;
+            row.updated_at = Math.floor(Date.now() / 1000);
+            return { changes: 1 };
           }
+          return { changes: 0 };
         }
-        return;
+        if (sql.includes("status = 'completed'")) {
+          if (!token || row.locked_by === token) {
+            row.status = 'completed';
+            return { changes: 1 };
+          }
+          return { changes: 0 };
+        }
+        if (sql.includes("status = 'failed'")) {
+          if (!token || row.locked_by === token) {
+            row.status = 'failed';
+            return { changes: 1 };
+          }
+          return { changes: 0 };
+        }
+        return { changes: 0 };
       }
     }
     if (sql.includes('users')) {
       const uid = params?.[':uid'];
       this.users.set(uid, { user_id: uid, first_name: params?.[':fn'] });
-      return;
+      return { changes: 1 };
     }
+    return { changes: 0 };
   }
 }
 

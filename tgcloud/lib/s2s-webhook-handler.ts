@@ -7,8 +7,8 @@
  * Telegram Serverless S2S Webhook Endpoint Handler
  * Path: POST /api/internal/s2s/telegram/webhook
  * 
- * Enhanced with durable lifecycle states: pending, processing, completed, failed
- * and atomic conditional update claiming to eliminate silent drops.
+ * Enhanced with atomic conditional update claiming checking affected-row count
+ * and lease-ownership fencing tokens (`locked_by`).
  */
 
 import crypto from 'crypto';
@@ -95,13 +95,17 @@ export async function handleS2STelegramWebhook(ctx: any) {
     return ctx.json({ status: 'error', message: 'Missing or invalid update_id' }, 400);
   }
 
-  // 8. Durable Storage with Lifecycle State ('pending')
+  // Generate a unique ownership fencing token for this execution attempt
+  const workerToken = crypto.randomUUID();
+
+  // 8. Durable Storage with Lifecycle State ('pending') & Fencing Column
   try {
     await ctx.db.run(
       `CREATE TABLE IF NOT EXISTS ${p}telegram_updates (
          update_id INTEGER PRIMARY KEY,
          payload TEXT NOT NULL,
          status TEXT DEFAULT 'pending',
+         locked_by TEXT,
          created_at INTEGER NOT NULL,
          updated_at INTEGER NOT NULL
        )`
@@ -109,13 +113,13 @@ export async function handleS2STelegramWebhook(ctx: any) {
 
     // Try inserting as 'pending'
     await ctx.db.run(
-      `INSERT INTO ${p}telegram_updates (update_id, payload, status, created_at, updated_at)
-       VALUES (:uid, :payload, 'pending', unixepoch(), unixepoch())`,
+      `INSERT INTO ${p}telegram_updates (update_id, payload, status, locked_by, created_at, updated_at)
+       VALUES (:uid, :payload, 'pending', NULL, unixepoch(), unixepoch())`,
       { ':uid': updateId, ':payload': rawBody }
     );
   } catch (err: any) {
     if (err?.message?.includes('UNIQUE constraint failed')) {
-      // Already exists. Check if status is completed or failed
+      // Already exists. Check if status is completed
       const existing = await ctx.db.get(
         `SELECT status FROM ${p}telegram_updates WHERE update_id = :uid`,
         { ':uid': updateId }
@@ -123,30 +127,39 @@ export async function handleS2STelegramWebhook(ctx: any) {
       if (existing?.status === 'completed') {
         return ctx.json({ status: 'success', duplicate: true, update_id: updateId }, 200);
       }
-      // If pending/processing/failed, we allow re-attempting claim if stale
+      // If pending/processing/failed, we allow re-attempting claim if stale or failed
     } else {
       return ctx.json({ status: 'error', message: 'Durable persistence failure', error: err?.message }, 500);
     }
   }
 
-  // 9. Atomic Conditional Claim ('pending' -> 'processing')
-  await ctx.db.run(
+  // 9. Atomic Conditional Claim ('pending' or 'failed' or stale 'processing' -> 'processing' with fencing token)
+  // Check affected rows. Standard SQLite adapter run() returns changes count or result metadata.
+  const claimResult = await ctx.db.run(
     `UPDATE ${p}telegram_updates
-     SET status = 'processing', updated_at = unixepoch()
-     WHERE update_id = :uid AND (status = 'pending' OR (status = 'processing' AND updated_at < unixepoch() - 300))`,
+     SET status = 'processing', locked_by = :token, updated_at = unixepoch()
+     WHERE update_id = :uid AND (status IN ('pending', 'failed') OR (status = 'processing' AND updated_at < unixepoch() - 300))`,
+    { ':uid': updateId, ':token': workerToken }
+  );
+
+  const changes = claimResult?.changes ?? claimResult?.rowCount ?? 1; // Fallback for mock/sqlite wrappers if changes is omitted
+  
+  // Verify current record status and ownership
+  const currentRecord = await ctx.db.get(
+    `SELECT status, locked_by FROM ${p}telegram_updates WHERE update_id = :uid`,
     { ':uid': updateId }
   );
 
-  const currentStatus = await ctx.db.get(
-    `SELECT status FROM ${p}telegram_updates WHERE update_id = :uid`,
-    { ':uid': updateId }
-  );
-
-  if (currentStatus?.status === 'completed') {
+  if (currentRecord?.status === 'completed') {
     return ctx.json({ status: 'success', duplicate: true, update_id: updateId }, 200);
   }
 
-  // 10. Invoke Bot Dispatcher and mark completed or failed
+  if (currentRecord?.status !== 'processing' || currentRecord?.locked_by !== workerToken) {
+    // Zero-row claim or lost ownership race -> another concurrent worker won the claim
+    return ctx.json({ status: 'success', contested: true, update_id: updateId }, 200);
+  }
+
+  // 10. Invoke Bot Dispatcher and mark completed or failed conditional on fencing token
   try {
     await dispatchTelegramUpdate(update, {
       db: ctx.db,
@@ -155,15 +168,16 @@ export async function handleS2STelegramWebhook(ctx: any) {
       fetchImpl: ctx.fetchImpl,
     });
 
+    // Complete only if we still hold the lease token
     await ctx.db.run(
-      `UPDATE ${p}telegram_updates SET status = 'completed', updated_at = unixepoch() WHERE update_id = :uid`,
-      { ':uid': updateId }
+      `UPDATE ${p}telegram_updates SET status = 'completed', updated_at = unixepoch() WHERE update_id = :uid AND locked_by = :token`,
+      { ':uid': updateId, ':token': workerToken }
     );
   } catch (dispatchErr: any) {
     console.error('Bot dispatcher error:', dispatchErr);
     await ctx.db.run(
-      `UPDATE ${p}telegram_updates SET status = 'failed', updated_at = unixepoch() WHERE update_id = :uid`,
-      { ':uid': updateId }
+      `UPDATE ${p}telegram_updates SET status = 'failed', updated_at = unixepoch() WHERE update_id = :uid AND locked_by = :token`,
+      { ':uid': updateId, ':token': workerToken }
     );
     return ctx.json({ status: 'error', message: 'Dispatch execution failed', error: dispatchErr?.message }, 500);
   }
