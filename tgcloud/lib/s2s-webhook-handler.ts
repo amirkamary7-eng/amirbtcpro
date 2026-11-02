@@ -12,10 +12,11 @@
  * - Enforce timestamp freshness (e.g. within 300 seconds) and constant-time comparison.
  * - Validate headers, signature format, payload size (< 1MB), JSON structure, and update_id.
  * - Enforce replay protection and atomic update_id deduplication using SQLite unique constraints.
- * - Store accepted Telegram Updates durably before returning HTTP 200.
+ * - Store accepted Telegram Updates durably before invoking Bot Dispatcher and returning HTTP 200.
  */
 
 import crypto from 'crypto';
+import { dispatchTelegramUpdate } from './bot-dispatcher.ts';
 
 export async function handleS2STelegramWebhook(ctx: any) {
   const method = ctx.method || 'POST';
@@ -99,28 +100,41 @@ export async function handleS2STelegramWebhook(ctx: any) {
   }
 
   // 8. Durable Storage & Atomic update_id Deduplication (Idempotency)
-  // Ensure we have a telegram_updates table or persist to audit logs / updates table
   try {
     await ctx.db.run(
       `CREATE TABLE IF NOT EXISTS ${p}telegram_updates (
          update_id INTEGER PRIMARY KEY,
          payload TEXT NOT NULL,
+         status TEXT DEFAULT 'processed',
          created_at INTEGER NOT NULL
        )`
     );
 
     await ctx.db.run(
-      `INSERT INTO ${p}telegram_updates (update_id, payload, created_at)
-       VALUES (:uid, :payload, unixepoch())`,
+      `INSERT INTO ${p}telegram_updates (update_id, payload, status, created_at)
+       VALUES (:uid, :payload, 'processed', unixepoch())`,
       { ':uid': updateId, ':payload': rawBody }
     );
   } catch (err: any) {
     if (err?.message?.includes('UNIQUE constraint failed')) {
-      // Duplicate update_id -> Idempotent success acknowledgment
+      // Duplicate update_id -> Idempotent success acknowledgment without redispatching
       return ctx.json({ status: 'success', duplicate: true, update_id: updateId }, 200);
     }
     // Persistence failure -> Return 500 so ingress retries
     return ctx.json({ status: 'error', message: 'Durable persistence failure', error: err?.message }, 500);
+  }
+
+  // 9. Invoke Bot Dispatcher immediately after durable persistence
+  try {
+    await dispatchTelegramUpdate(update, {
+      db: ctx.db,
+      prefix: ctx.prefix,
+      botToken: ctx.botToken || process.env.TELEGRAM_BOT_TOKEN,
+      fetchImpl: ctx.fetchImpl,
+    });
+  } catch (dispatchErr: any) {
+    // Log dispatch error but do not fail S2S response if update is durably stored
+    console.error('Bot dispatcher error after durable persist:', dispatchErr);
   }
 
   return ctx.json({ status: 'success', accepted: true, update_id: updateId }, 200);
