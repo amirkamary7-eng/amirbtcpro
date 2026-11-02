@@ -231,6 +231,10 @@ export const TABLE_DEFINITIONS = Object.freeze([
   {
     "table": "wheel_spins",
     "sql": "CREATE TABLE wheel_spins (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  spin_type TEXT NOT NULL DEFAULT 'daily',\n  source TEXT NOT NULL DEFAULT 'daily_free',\n  status TEXT NOT NULL DEFAULT 'available',\n  campaign_id TEXT,\n  metadata TEXT DEFAULT '{}',\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  expires_at INTEGER,\n  used_at INTEGER,\n  spin_date TEXT NOT NULL DEFAULT (date('now'))\n)"
+  },
+  {
+    "table": "telegram_updates",
+    "sql": "CREATE TABLE telegram_updates (\n  update_id INTEGER PRIMARY KEY,\n  update_type TEXT NOT NULL DEFAULT 'message',\n  user_id TEXT,\n  status TEXT NOT NULL DEFAULT 'pending',\n  claim_token TEXT,\n  claimed_at INTEGER,\n  attempts INTEGER NOT NULL DEFAULT 0,\n  payload TEXT NOT NULL,\n  error TEXT,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch())\n)"
   }
 ]);
 
@@ -1449,6 +1453,17 @@ export const INDEX_DEFINITIONS = Object.freeze([
     ],
     "whereClause": null,
     "sql": "CREATE INDEX IF NOT EXISTS idx_cosmetic_ownership_user ON user_cosmetic_ownership (user_id)"
+  },
+  {
+    "table": "telegram_updates",
+    "name": "idx_telegram_updates_status_claimed",
+    "unique": false,
+    "cols": [
+      "status",
+      "claimed_at"
+    ],
+    "whereClause": null,
+    "sql": "CREATE INDEX IF NOT EXISTS idx_telegram_updates_status_claimed ON telegram_updates (status, claimed_at)"
   }
 ]);
 

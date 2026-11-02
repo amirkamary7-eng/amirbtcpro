@@ -1057,3 +1057,21 @@ export const userCosmeticOwnership = table("user_cosmetic_ownership", {
   uqActivePerUserIdx: uniqueIndex("uq_cosmetic_active_per_user").on(t.userId).where(sql`is_active = 1`),
   userIdx: index("idx_cosmetic_ownership_user").on(t.userId),
 }));
+
+// 53. telegram_updates
+export const telegramUpdates = table("telegram_updates", {
+  updateId: integer("update_id").primaryKey(),
+  updateType: text("update_type").notNull().default("message"),
+  userId: text("user_id"),
+  status: text("status").notNull().default("pending"),
+  claimToken: text("claim_token"),
+  claimedAt: integer("claimed_at", { mode: "timestamp" }),
+  attempts: integer("attempts").notNull().default(0),
+  payload: text("payload").notNull(),
+  error: text("error"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  statusClaimedIdx: index("idx_telegram_updates_status_claimed").on(t.status, t.claimedAt),
+}));
+

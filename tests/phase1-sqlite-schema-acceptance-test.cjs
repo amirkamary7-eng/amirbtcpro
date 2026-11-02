@@ -107,6 +107,20 @@ export default async function (input) {
       \`SELECT status FROM \${prefix}_schema_migrations LIMIT 1\`
     );
 
+    // Verify telegram_updates table, columns, defaults, index, and repeatable migrateUp idempotency
+    await db.run(
+      \`INSERT INTO \${prefix}telegram_updates (update_id, user_id, payload) VALUES (900001, 'u_tg_1', '{"update_id":900001}')\`
+    );
+    const upIdempotentRes = await migrateUp(db, opt);
+    const verifyIdempotentRes = await verifySchema(db, opt);
+    const tgUpdateRow = await db.get(
+      \`SELECT update_id, update_type, user_id, status, claim_token, claimed_at, attempts, payload, error, created_at, updated_at FROM \${prefix}telegram_updates WHERE update_id = 900001\`
+    );
+    const tgUpdateIndexRow = await db.get(
+      \`SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name = :idxName\`,
+      { ":idxName": \`\${prefix}idx_telegram_updates_status_claimed\` }
+    );
+
     // Verify all baseline seed tables (Medium-02)
     const seedCounts = {};
     for (const tbl of [
@@ -359,7 +373,11 @@ export default async function (input) {
       statusDuringInterrupt: statusDuringInterrupt ? statusDuringInterrupt.status : null,
       statusAfterRecovery: statusAfterRecovery ? statusAfterRecovery.status : null,
       upRes,
+      upIdempotentRes,
       verifyRes,
+      verifyIdempotentRes,
+      tgUpdateRow,
+      tgUpdateIndexRow,
       seedCounts,
       test2: {
         singletonCheckBlocked,
@@ -826,8 +844,10 @@ async function main() {
   const dryRunJson = await dryRunRes.json();
   assert.strictEqual(dryRunRes.status, 200, "Schema dry_run HTTP status must be 200");
   const createTables = dryRunJson.result.db_changes.filter((c) => c.kind === "create_table" && c.status === "good");
-  assert.strictEqual(createTables.length, 56, "tgcloud/schema.js must compile all 56 tables with status='good'");
-  console.log("[PASS] Step 0: tgcloud/schema.js dry-run compiler validation (56/56 tables 'good')");
+  assert.strictEqual(createTables.length, 57, "tgcloud/schema.js must compile all 57 tables with status='good'");
+  const tgUpdatesTableChange = createTables.find((c) => c.table === "telegram_updates");
+  assert.ok(tgUpdatesTableChange, "dry_run must include create_table for telegram_updates");
+  console.log("[PASS] Step 0: tgcloud/schema.js dry-run compiler validation (57/57 tables 'good', including telegram_updates)");
 
   // Run Part 1 (Tests 1-5 + Migration Interruption Recovery + Adversarial Idempotency & Mission/Check-in Recovery)
   const part1 = await runCloudStep(token, sources, "setup_and_test_1_to_5");
@@ -837,13 +857,28 @@ async function main() {
   assert.strictEqual(r1.statusDuringInterrupt, "applying");
   assert.strictEqual(r1.statusAfterRecovery, "applied");
   assert.strictEqual(r1.verifyRes.ok, true, "verifySchema must pass with 0 missing objects");
-  assert.strictEqual(r1.verifyRes.actualCounts.tables, 56, "Must create 56 tables");
-  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 116, "Must create 116 explicit indexes");
+  assert.strictEqual(r1.verifyRes.actualCounts.tables, 57, "Must create 57 tables");
+  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 117, "Must create 117 explicit indexes");
   assert.strictEqual(r1.verifyRes.actualCounts.triggers, 18, "Must create 18 triggers");
+  assert.strictEqual(r1.upIdempotentRes.ok, true, "Second migrateUp call must succeed idempotently");
+  assert.strictEqual(r1.verifyIdempotentRes.ok, true, "verifySchema after second migrateUp must pass");
+  assert.ok(r1.tgUpdateRow, "telegram_updates row must persist across idempotent migrateUp");
+  assert.strictEqual(Number(r1.tgUpdateRow.update_id), 900001);
+  assert.strictEqual(r1.tgUpdateRow.update_type, "message");
+  assert.strictEqual(r1.tgUpdateRow.user_id, "u_tg_1");
+  assert.strictEqual(r1.tgUpdateRow.status, "pending");
+  assert.strictEqual(r1.tgUpdateRow.claim_token, null);
+  assert.strictEqual(r1.tgUpdateRow.claimed_at, null);
+  assert.strictEqual(Number(r1.tgUpdateRow.attempts), 0);
+  assert.strictEqual(r1.tgUpdateRow.payload, '{"update_id":900001}');
+  assert.strictEqual(r1.tgUpdateRow.error, null);
+  assert.ok(Number(r1.tgUpdateRow.created_at) > 0, "created_at must default to unixepoch()");
+  assert.ok(Number(r1.tgUpdateRow.updated_at) > 0, "updated_at must default to unixepoch()");
+  assert.ok(r1.tgUpdateIndexRow, "idx_telegram_updates_status_claimed must exist in sqlite_master");
   for (const [tbl, cnt] of Object.entries(r1.seedCounts)) {
     assert.ok(cnt >= 1, `Baseline seed table ${tbl} must be populated (got ${cnt})`);
   }
-  console.log("[PASS] Test 1: All 56 tables, 116 explicit indexes, 18 triggers, 10 seed tables & interrupted migration recovery verified");
+  console.log("[PASS] Test 1: All 57 tables, 117 explicit indexes, 18 triggers, telegram_updates + index, & idempotent migration verified");
 
   assert.ok(r1.test2.singletonCheckBlocked.includes("CHECK constraint failed"), "Singleton CHECK (id = 1) must reject id=2");
   assert.ok(r1.test2.duplicateActiveAlertBlocked.includes("UNIQUE constraint failed"), "Partial unique index must reject duplicate active alert");
