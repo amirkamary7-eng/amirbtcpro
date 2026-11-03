@@ -344,38 +344,53 @@ export function normalizeTelegramUpdate(payload, ctx = {}, expectedType = null) 
     return { ok: false, code: "EMPTY_OR_INVALID_PAYLOAD", message: "Update payload must be a JSON object" };
   }
 
-  const hasMessage = Boolean(root.message && typeof root.message === "object");
-  const hasCallback = Boolean(root.callback_query && typeof root.callback_query === "object");
+  let updateType = null;
+  let messageObj = null;
+  let callbackQueryObj = null;
 
-  if (expectedType === "message" && !hasMessage) {
+  if (root.callback_query && typeof root.callback_query === "object") {
+    // Standard wrapped envelope: { update_id, callback_query: { ... } }
+    callbackQueryObj = root.callback_query;
+    updateType = "callback_query";
+  } else if (root.message && typeof root.message === "object" && root.id === undefined) {
+    // Standard wrapped envelope: { update_id, message: { ... } }
+    messageObj = root.message;
+    updateType = "message";
+  } else if (
+    (expectedType === "callback_query" || expectedType === null) &&
+    root.id !== undefined &&
+    root.from &&
+    typeof root.from === "object"
+  ) {
+    // Unwrapped CallbackQuery payload (Official Telegram Serverless handlers/callback_query contract)
+    callbackQueryObj = root;
+    updateType = "callback_query";
+  } else if (
+    (expectedType === "message" || expectedType === null) &&
+    root.message_id !== undefined &&
+    root.chat &&
+    typeof root.chat === "object"
+  ) {
+    // Unwrapped Message payload (Official Telegram Serverless handlers/message contract)
+    messageObj = root;
+    updateType = "message";
+  }
+
+  if (expectedType === "message" && updateType !== "message") {
     return {
       ok: false,
       code: "HANDLER_TYPE_MISMATCH",
       message: "Native message handler only accepts message updates",
     };
   }
-  if (expectedType === "callback_query" && !hasCallback) {
+  if (expectedType === "callback_query" && updateType !== "callback_query") {
     return {
       ok: false,
       code: "HANDLER_TYPE_MISMATCH",
       message: "Native callback_query handler only accepts callback_query updates",
     };
   }
-
-  let updateType = null;
-  let fromUser = null;
-  let messageObj = null;
-  let callbackQueryObj = null;
-
-  if (hasMessage && expectedType !== "callback_query") {
-    updateType = "message";
-    messageObj = root.message;
-    fromUser = messageObj.from;
-  } else if (hasCallback && expectedType !== "message") {
-    updateType = "callback_query";
-    callbackQueryObj = root.callback_query;
-    fromUser = callbackQueryObj.from;
-  } else {
+  if (!updateType) {
     return {
       ok: false,
       code: "UNSUPPORTED_UPDATE_TYPE",
@@ -383,7 +398,9 @@ export function normalizeTelegramUpdate(payload, ctx = {}, expectedType = null) 
     };
   }
 
-  const rawUpdateId = root.update_id ?? ctx?.update_id;
+  const fromUser = messageObj ? messageObj.from : callbackQueryObj.from;
+
+  const rawUpdateId = ctx?.update?.update_id ?? root.update_id ?? ctx?.update_id;
   const updateId = Number(rawUpdateId);
   if (!Number.isSafeInteger(updateId) || updateId <= 0) {
     return {

@@ -2105,6 +2105,132 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
     assert.equal(rowAuditD.status_after, "UNRESOLVED_INCOMPLETE_ATTEMPT");
     assert.equal(recDRes.result.recovered, true);
   });
+
+  it("B16. Step 5C.4A: Supports native unwrapped Message & CallbackQuery payloads with ctx.update.update_id, wrapped envelopes, invalid ID rejection, and handler mismatch guards", async () => {
+    const env = await setupRealEnvironment();
+
+    const unwrappedMsg = {
+      message_id: 101,
+      from: { id: 831704732, is_bot: false, first_name: "Alpha" },
+      chat: { id: 831704732, type: "private" },
+      text: "/start",
+      user_id: 999999, // Injected spoof field
+    };
+
+    // 1. Unwrapped Message + ctx.update.update_id
+    const msgRes = await env.messageHandler(unwrappedMsg, {
+      update: { update_id: 700001 },
+      user: { id: 999999 }, // Injected context spoof
+    });
+    assert.equal(msgRes.ok, true);
+    assert.equal(msgRes.dispatched, true);
+    assert.equal(msgRes.status, "completed");
+    assert.equal(msgRes.updateId, 700001);
+
+    // Verify DB recorded the update under updateId 700001 and user 831704732 (anti-spoofing)
+    const dbUpdateRow = await env.dbAdapter.get(
+      `SELECT * FROM telegram_updates WHERE update_id = 700001`
+    );
+    assert.equal(dbUpdateRow.status, "completed");
+    assert.equal(dbUpdateRow.user_id, "831704732");
+
+    const dbUserRow = await env.dbAdapter.get(
+      `SELECT * FROM users WHERE telegram_id = '831704732'`
+    );
+    assert.ok(dbUserRow, "User 831704732 must exist in users table");
+
+    const spoofUserRow = await env.dbAdapter.get(
+      `SELECT * FROM users WHERE telegram_id = '999999'`
+    );
+    assert.ok(!spoofUserRow, "Injected user_id 999999 must NOT exist");
+
+    // 2. Duplicate unwrapped update rejection
+    const dupRes = await env.messageHandler(unwrappedMsg, {
+      update: { update_id: 700001 },
+    });
+    assert.equal(dupRes.ok, true);
+    assert.equal(dupRes.dispatched, false);
+    assert.equal(dupRes.duplicate, true);
+
+    // 3. Unwrapped CallbackQuery + ctx.update.update_id
+    const unwrappedCb = {
+      id: "cb_join_999",
+      from: { id: 831704732, is_bot: false, first_name: "Alpha" },
+      message: { message_id: 101, chat: { id: 831704732 } },
+      data: "check_join",
+    };
+    const cbRes = await env.callbackHandler(unwrappedCb, {
+      update: { update_id: 700002 },
+    });
+    assert.equal(cbRes.ok, true);
+    assert.equal(cbRes.dispatched, true);
+    assert.equal(cbRes.updateId, 700002);
+
+    const dbCbRow = await env.dbAdapter.get(
+      `SELECT * FROM telegram_updates WHERE update_id = 700002`
+    );
+    assert.equal(dbCbRow.status, "completed");
+    assert.equal(dbCbRow.update_type, "callback_query");
+
+    // 4. Wrapped envelope backward compatibility
+    const wrappedMsg = {
+      update_id: 700003,
+      message: {
+        message_id: 102,
+        from: { id: 831704732, is_bot: false, first_name: "Alpha" },
+        chat: { id: 831704732, type: "private" },
+        text: "/help",
+      },
+    };
+    const wrappedRes = await env.messageHandler(wrappedMsg, {});
+    assert.equal(wrappedRes.ok, true);
+    assert.equal(wrappedRes.dispatched, true);
+    assert.equal(wrappedRes.updateId, 700003);
+
+    const wrappedCb = {
+      update_id: 700004,
+      callback_query: {
+        id: "cb_nav_101",
+        from: { id: 831704732, is_bot: false, first_name: "Alpha" },
+        message: { message_id: 102, chat: { id: 831704732 } },
+        data: "nav_watchlist",
+      },
+    };
+    const wrappedCbRes = await env.callbackHandler(wrappedCb, {});
+    assert.equal(wrappedCbRes.ok, true);
+    assert.equal(wrappedCbRes.dispatched, true);
+    assert.equal(wrappedCbRes.updateId, 700004);
+
+    // 5. Missing / invalid / non-positive update_id rejection
+    const noIdRes = await env.messageHandler(unwrappedMsg, {});
+    assert.equal(noIdRes.ok, false);
+    assert.equal(noIdRes.code, "INVALID_UPDATE_ID");
+
+    const zeroIdRes = await env.messageHandler(unwrappedMsg, {
+      update: { update_id: 0 },
+    });
+    assert.equal(zeroIdRes.ok, false);
+    assert.equal(zeroIdRes.code, "INVALID_UPDATE_ID");
+
+    const strIdRes = await env.messageHandler(unwrappedMsg, {
+      update: { update_id: "not_a_number" },
+    });
+    assert.equal(strIdRes.ok, false);
+    assert.equal(strIdRes.code, "INVALID_UPDATE_ID");
+
+    // 6. Handler type mismatch rejection (unwrapped)
+    const mismatchMsgRes = await env.messageHandler(unwrappedCb, {
+      update: { update_id: 700005 },
+    });
+    assert.equal(mismatchMsgRes.ok, false);
+    assert.equal(mismatchMsgRes.code, "HANDLER_TYPE_MISMATCH");
+
+    const mismatchCbRes = await env.callbackHandler(unwrappedMsg, {
+      update: { update_id: 700006 },
+    });
+    assert.equal(mismatchCbRes.ok, false);
+    assert.equal(mismatchCbRes.code, "HANDLER_TYPE_MISMATCH");
+  });
 });
 
 describe("Phase 3.2.5-2 — Part C: Static V8 Runtime Compatibility Audit", () => {
