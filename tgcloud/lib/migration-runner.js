@@ -4,8 +4,18 @@
 //
 // Supports an optional `prefix` (e.g. "" for production/main schema or "p1test_" for isolated lab testing).
 
-export const SCHEMA_VERSION = "1.1.0-phase1.1-hardened";
-export const SCHEMA_CHECKSUM = "fd1b082b5029de4c";
+import { computeSha256Hex } from "./cascades.js";
+
+export const SCHEMA_VERSION = "1.2.0-phase3.2.5-2-hardened";
+export const SCHEMA_CHECKSUM = "4eeafaeefea7a902";
+
+export const INCREMENTAL_COLUMNS = Object.freeze([
+  {
+    table: "users",
+    column: "created_by_update_id",
+    typeDef: "INTEGER",
+  },
+]);
 
 export const TABLE_DEFINITIONS = Object.freeze([
   {
@@ -26,7 +36,7 @@ export const TABLE_DEFINITIONS = Object.freeze([
   },
   {
     "table": "users",
-    "sql": "CREATE TABLE users (\n  telegram_id TEXT PRIMARY KEY,\n  username TEXT,\n  first_name TEXT,\n  last_name TEXT,\n  lang TEXT DEFAULT 'fa',\n  channel_joined INTEGER DEFAULT 0,\n  channel_verified_at INTEGER,\n  created_at INTEGER DEFAULT (unixepoch()),\n  updated_at INTEGER DEFAULT (unixepoch()),\n  last_active_at INTEGER,\n  bot_joined_at INTEGER,\n  mini_app_opened_at INTEGER,\n  is_premium INTEGER DEFAULT 0,\n  beta_popup_seen INTEGER NOT NULL DEFAULT 0\n)"
+    "sql": "CREATE TABLE users (\n  telegram_id TEXT PRIMARY KEY,\n  username TEXT,\n  first_name TEXT,\n  last_name TEXT,\n  lang TEXT DEFAULT 'fa',\n  channel_joined INTEGER DEFAULT 0,\n  channel_verified_at INTEGER,\n  created_at INTEGER DEFAULT (unixepoch()),\n  updated_at INTEGER DEFAULT (unixepoch()),\n  last_active_at INTEGER,\n  bot_joined_at INTEGER,\n  mini_app_opened_at INTEGER,\n  is_premium INTEGER DEFAULT 0,\n  beta_popup_seen INTEGER NOT NULL DEFAULT 0,\n  created_by_update_id INTEGER\n)"
   },
   {
     "table": "ad_campaigns",
@@ -1609,6 +1619,43 @@ export function renderCreateTriggerSQL(triggerDef, prefix = "") {
 }
 
 /**
+ * Builds the canonical unprefixed DDL string across all tables, indexes, and triggers,
+ * and computes the deterministic 16-hex-character SHA-256 schema checksum.
+ */
+export function buildCanonicalSchemaDDL() {
+  return [
+    ...TABLE_DEFINITIONS.map((t) => renderCreateTableSQL(t, "")),
+    ...INDEX_DEFINITIONS.map((i) => renderCreateIndexSQL(i, "")),
+    ...TRIGGER_TEMPLATES.map((t) => renderCreateTriggerSQL(t, "")),
+  ].join("\n;\n");
+}
+
+export async function computeCanonicalSchemaChecksum() {
+  const fullHex = await computeSha256Hex(buildCanonicalSchemaDDL());
+  return fullHex.slice(0, 16);
+}
+
+/**
+ * Ensures incremental columns (such as `users.created_by_update_id`) exist on databases
+ * upgraded from prior schema versions without dropping or recreating existing tables.
+ */
+export async function ensureIncrementalColumns(db, options = {}) {
+  const p = options.prefix || "";
+  for (const colSpec of INCREMENTAL_COLUMNS) {
+    const alterSql = `ALTER TABLE ${p}${colSpec.table} ADD COLUMN ${colSpec.column} ${colSpec.typeDef}`;
+    try {
+      await safeExecDDL(db, alterSql);
+    } catch (err) {
+      const msg = String(err?.message || err).toLowerCase();
+      if (msg.includes("duplicate column name")) {
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
  * Installs or refreshes the singleton `_immutable_guard` row and all 18 SQLite triggers.
  */
 export async function ensureTriggers(db, options = {}) {
@@ -1721,8 +1768,9 @@ export async function seedDefaults(db, options = {}) {
 
 /**
  * Repeatable, interruption-safe Migration Up:
- * 1. Creates `_schema_migrations` first and records `status = "applying"`.
- * 2. Applies all 56 tables, 116 explicit indexes, and 18 triggers idempotently.
+ * 1. Creates `_schema_migrations` first and records `status = "applying"` for `SCHEMA_VERSION`
+ *    while preserving all historical migration rows.
+ * 2. Applies all 57 tables, incremental columns (`users.created_by_update_id`), 117 explicit indexes, and 18 triggers idempotently.
  * 3. Seeds baseline configuration rows.
  * 4. Verifies schema integrity via `verifySchema` before marking `status = "applied"`.
  */
@@ -1734,7 +1782,7 @@ export async function migrateUp(db, options = {}) {
     await safeExecDDL(db, renderCreateTableSQL(migrationsTableDef, p));
     await db.run(
       `INSERT INTO ${p}_schema_migrations (version, name, checksum, status, applied_at, rolled_back_at)
-       VALUES (:ver, 'phase1_complete_sqlite_schema', :chk, 'applying', unixepoch(), NULL)
+       VALUES (:ver, 'phase3_2_5_2_dispatcher_remediation', :chk, 'applying', unixepoch(), NULL)
        ON CONFLICT(version) DO UPDATE SET
          checksum = :chk,
          status = 'applying',
@@ -1746,6 +1794,8 @@ export async function migrateUp(db, options = {}) {
   for (const tbl of TABLE_DEFINITIONS) {
     await safeExecDDL(db, renderCreateTableSQL(tbl, p));
   }
+
+  await ensureIncrementalColumns(db, options);
 
   if (options.simulateInterruptAfterTables) {
     throw new Error("MIGRATION_INTERRUPTED_AFTER_TABLES");
@@ -1828,13 +1878,13 @@ export async function migrateDown(db, options = {}) {
 }
 
 /**
- * Audits `sqlite_master` to verify that all 56 tables, 116 explicit indexes, and 18 triggers exist.
+ * Audits `sqlite_master` to verify that all 57 tables, incremental columns, 117 explicit indexes, and 18 triggers exist.
  */
 export async function verifySchema(db, options = {}) {
   const p = options.prefix || "";
 
   const masterRows = await db.all(
-    `SELECT type, name, tbl_name FROM sqlite_master WHERE name LIKE :pat`,
+    `SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name LIKE :pat`,
     { ":pat": `${p}%` }
   );
 
@@ -1860,11 +1910,26 @@ export async function verifySchema(db, options = {}) {
     .map((t) => `${p}${t.name}`)
     .filter((name) => !existingTriggers.has(name));
 
+  const missingColumns = [];
+  for (const colSpec of INCREMENTAL_COLUMNS) {
+    const tblName = `${p}${colSpec.table}`;
+    const tblRow = masterRows.find((r) => r.type === "table" && r.name === tblName);
+    if (tblRow && typeof tblRow.sql === "string" && tblRow.sql.length > 0) {
+      const colRegex = new RegExp(`\\b${colSpec.column}\\b`, "i");
+      if (!colRegex.test(tblRow.sql)) {
+        missingColumns.push(`${tblName}.${colSpec.column}`);
+      }
+    }
+  }
+
   return {
     ok:
       missingTables.length === 0 &&
       missingIndexes.length === 0 &&
-      missingTriggers.length === 0,
+      missingTriggers.length === 0 &&
+      missingColumns.length === 0,
+    version: SCHEMA_VERSION,
+    checksum: SCHEMA_CHECKSUM,
     expectedCounts: {
       tables: TABLE_DEFINITIONS.length,
       indexes: INDEX_DEFINITIONS.length,
@@ -1878,5 +1943,6 @@ export async function verifySchema(db, options = {}) {
     missingTables,
     missingIndexes,
     missingTriggers,
+    missingColumns,
   };
 }

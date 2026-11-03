@@ -1,9 +1,9 @@
 -- scripts/sqlite-schema.sql
--- AmirBTC Phase 1.1 Hardened SQLite Schema (1.1.0-phase1.1-hardened, checksum: fd1b082b5029de4c)
--- 56 Tables | 116 Explicit Indexes | 18 Triggers | Baseline Seed Data
+-- AmirBTC Phase 3.2.5-2 Hardened SQLite Schema (1.2.0-phase3.2.5-2-hardened, checksum: 4eeafaeefea7a902)
+-- 57 Tables | 117 Explicit Indexes | 18 Triggers | Baseline Seed Data
 
 -- ============================================================================
--- 1. TABLES (56)
+-- 1. TABLES (57)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS _immutable_guard (
   id INTEGER PRIMARY KEY DEFAULT 1,
@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS users (
   bot_joined_at INTEGER,
   mini_app_opened_at INTEGER,
   is_premium INTEGER DEFAULT 0,
-  beta_popup_seen INTEGER NOT NULL DEFAULT 0
+  beta_popup_seen INTEGER NOT NULL DEFAULT 0,
+  created_by_update_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS ad_campaigns (

@@ -82,6 +82,7 @@ export const users = table("users", {
   miniAppOpenedAt: integer("mini_app_opened_at", { mode: "timestamp" }),
   isPremium: boolean("is_premium").default(false),
   betaPopupSeen: boolean("beta_popup_seen").notNull().default(false),
+  createdByUpdateId: integer("created_by_update_id"),
 }, (t) => ({
   lastActiveIdx: index("idx_users_last_active").on(t.lastActiveAt),
   createdAtIdx: index("idx_users_created_at").on(t.createdAt),
