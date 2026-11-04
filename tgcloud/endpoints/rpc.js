@@ -1,0 +1,475 @@
+// ============================================================================
+// Phase 5G — Official Telegram Serverless Mini App RPC Gateway (`tgcloud/endpoints/rpc.js`)
+// ============================================================================
+// Exposes `POST /api/rpc` according to the official Telegram Serverless contract:
+//   `export default async function (input, ctx)`
+//
+// Security & Behavior-Preservation Invariants:
+// 1. Static runtime-supported imports only (`sdk/db`, `sdk/fetch`, relative `.js`).
+// 2. Zero Node.js built-ins, zero `process.env`, zero `Buffer`, zero npm packages.
+// 3. Explicit HTTP method allowlist (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`).
+// 4. Strict path canonicalization & allowlist: blocks path traversal (`..`, `\`,
+//    `%2e`, `%2f`, `%5c`, null bytes), external URLs/protocols, recursive `/api/rpc`,
+//    and internal `/telegram` or `/api/internal/*` routes.
+// 5. Enforces bounded payload size (`MAX_RPC_BODY_BYTES = 262144`).
+// 6. Passes platform-verified `ctx.initData` via `TRUSTED_PLATFORM_AUTH_SYMBOL`
+//    into `createTelegramServerlessApp().handleRequest(...)` and strips all
+//    client-supplied auth/S2S headers and privilege claims.
+// ============================================================================
+
+import { db as nativeDb } from "sdk/db";
+import { fetch as nativeFetch } from "sdk/fetch";
+import { api as nativeApi } from "sdk/api";
+import {
+  createTelegramServerlessApp,
+  TRUSTED_PLATFORM_AUTH_SYMBOL,
+} from "../lib/router.js";
+
+export const MAX_RPC_BODY_BYTES = 262144; // 256 KB
+
+export const ALLOWED_RPC_METHODS = Object.freeze(
+  new Set(["GET", "POST", "PUT", "PATCH", "DELETE"])
+);
+
+export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
+  /^\/$/,
+  /^\/api\/health$/,
+  /^\/api\/system\/status$/,
+  /^\/api\/system\/maintenance$/,
+  /^\/api\/announcement(?:\/active|\/[A-Za-z0-9_-]+)?$/,
+  /^\/api\/market(?:\/(?:overview|prices|price|search|indices|sentiment|global|chart))?$/,
+  /^\/api\/forex(?:\/(?:factory|sessions))?$/,
+  /^\/api\/farsi-news(?:\/[A-Za-z0-9_.-]+(?:\/view)?)?$/,
+  /^\/api\/news(?:\/(?:translate|Reactions))?$/,
+  /^\/api\/analyses(?:\/[A-Za-z0-9_-]+(?:\/view)?)?$/,
+  /^\/api\/charts\/resolve$/,
+  /^\/api\/calendar\/(?:events|reminders(?:\/[A-Za-z0-9_-]+)?)$/,
+  /^\/api\/sessions\/(?:heartbeat|online)$/,
+  /^\/api\/advertisements\/(?:popups(?:\/[A-Za-z0-9_-]+)?|required-channels|image\/[A-Za-z0-9_.-]+)$/,
+  /^\/api\/content\/[A-Za-z0-9_-]+$/,
+  /^\/api\/users\/(?:bootstrap|me(?:\/settings)?|lang|beta-seen|check-join)$/,
+  /^\/api\/check-join$/,
+  /^\/api\/watchlist(?:\/[A-Za-z0-9_-]+)?$/,
+  /^\/api\/wallet(?:\/(?:balance|summary|history|ledger|claim|withdrawals|withdraw|missions|mission\/(?:issue-token|complete)))?$/,
+  /^\/api\/missions(?:\/[A-Za-z0-9_-]+\/claim)?$/,
+  /^\/api\/wheel\/(?:status|spin|history)$/,
+  /^\/api\/referrals\/(?:stats|tokens|history|leaderboard)$/,
+  /^\/api\/referral\/(?:summary|list)$/,
+  /^\/api\/alerts(?:\/[A-Za-z0-9_-]+)?$/,
+  /^\/api\/tickets(?:\/all|\/[A-Za-z0-9_-]+(?:\/(?:messages|reply))?)?$/,
+  /^\/api\/campaigns(?:\/[A-Za-z0-9_-]+\/register)?$/,
+  /^\/api\/cosmetics(?:\/(?:catalog|me|purchase|equip|avatar\/upload))?$/,
+  /^\/api\/notifications(?:\/(?:unread-count|read-all|settings|platform\/settings|\d+(?:\/read)?))?$/,
+  /^\/api\/notif-diag-report$/,
+  /^\/api\/membership\/(?:status|requirement|rules(?:\/accept)?|accept-rules|request|UID|welcome-shown|admin-Requests|admin-Users)$/,
+  /^\/api\/assistant\/(?:limits|chat|Info|analyze|pro)$/,
+  /^\/api\/admin\/(?:is-admin|stats|dashboard|system-health|users(?:\/(?:premium|Points))?|withdrawals(?:\/[A-Za-z0-9_-]+\/(?:approve|reject|mark-paid))?|tickets(?:\/[A-Za-z0-9_-]+(?:\/(?:reply|close))?)?|broadcast|broadcasts|campaigns(?:\/[A-Za-z0-9_-]+(?:\/registrations(?:\/export)?)?)?|membership\/[A-Za-z0-9_\/-]+|notifications\/[A-Za-z0-9_\/-]+|reward-center\/[A-Za-z0-9_\/-]+|rewards(?:\/[A-Za-z0-9_\/-]+)?|reward-purchases(?:\/[A-Za-z0-9_\/-]+)?|alert-economy\/dashboard|analyses|content\/[A-Za-z0-9_-]+|logs|maintenance(?:\/notif-texts)?|referrals|transactions|wallet\/[A-Za-z0-9_\/-]+|wheel\/[A-Za-z0-9_\/-]+|cosmetics\/[A-Za-z0-9_\/-]+|Settings)$/,
+]);
+
+const FORBIDDEN_CLIENT_HEADERS = Object.freeze(
+  new Set([
+    "x-telegram-init-data",
+    "x-telegram-bot-api-secret-token",
+    "x-s2s-timestamp",
+    "x-s2s-nonce",
+    "x-s2s-action",
+    "x-s2s-signature",
+    "authorization",
+  ])
+);
+
+function computeUtf8ByteLength(str) {
+  const s = String(str || "");
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(s).byteLength;
+  }
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdfff) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function buildRpcEnvelope(status, body, headers = {}) {
+  return {
+    __rpc_envelope: true,
+    status: Number(status) || 200,
+    ok: Number(status) >= 200 && Number(status) < 300,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...headers,
+    },
+    body,
+  };
+}
+
+export function isAllowedRpcRoute(pathname) {
+  for (let i = 0; i < ALLOWED_RPC_ROUTE_PATTERNS.length; i++) {
+    if (ALLOWED_RPC_ROUTE_PATTERNS[i].test(pathname)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates and canonicalizes the RPC input envelope (`{ method, path, query, headers, body }`).
+ */
+export function validateRpcInputEnvelope(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "RPC_INVALID_ENVELOPE",
+      message: "RPC input must be a non-null JSON object",
+    };
+  }
+
+  const method = String(input.method || "GET").trim().toUpperCase();
+  if (!ALLOWED_RPC_METHODS.has(method)) {
+    return {
+      ok: false,
+      status: 405,
+      code: "RPC_METHOD_NOT_ALLOWED",
+      message: `HTTP method '${method}' is not allowed over Mini App RPC`,
+    };
+  }
+
+  const rawPathInput = typeof input.path === "string"
+    ? input.path.trim()
+    : typeof input.url === "string"
+      ? input.url.trim()
+      : "";
+
+  if (!rawPathInput) {
+    return {
+      ok: false,
+      status: 400,
+      code: "RPC_MISSING_PATH",
+      message: "RPC request must include a valid target path",
+    };
+  }
+
+  // Reject schemes, external hosts, or protocol-relative URLs
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawPathInput) ||
+    rawPathInput.startsWith("//") ||
+    rawPathInput.includes("://")
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "RPC_EXTERNAL_URL_FORBIDDEN",
+      message: "External URLs and protocol prefixes are not allowed in RPC path",
+    };
+  }
+
+  // Reject control characters, backslashes, or encoded/unencoded path traversal
+  if (
+    /[\x00-\x1f\\]/.test(rawPathInput) ||
+    rawPathInput.includes("..") ||
+    /%(?:2e|2f|5c|00)/i.test(rawPathInput)
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "RPC_PATH_TRAVERSAL_FORBIDDEN",
+      message: "Path traversal sequences and control characters are forbidden",
+    };
+  }
+
+  const qIdx = rawPathInput.indexOf("?");
+  const rawPathname = qIdx >= 0 ? rawPathInput.slice(0, qIdx) : rawPathInput;
+  const inlineQuery = qIdx >= 0 ? rawPathInput.slice(qIdx + 1) : "";
+
+  if (!rawPathname.startsWith("/") || rawPathname.includes("//")) {
+    return {
+      ok: false,
+      status: 400,
+      code: "RPC_MALFORMED_PATH",
+      message: "RPC path must start with a single leading '/' and contain no empty segments",
+    };
+  }
+
+  const pathname = rawPathname.replace(/\/+$/, "") || "/";
+
+  if (pathname === "/api/rpc" || pathname.startsWith("/api/rpc/")) {
+    return {
+      ok: false,
+      status: 400,
+      code: "RPC_RECURSIVE_PATH_FORBIDDEN",
+      message: "Recursive calls to /api/rpc are forbidden",
+    };
+  }
+
+  if (pathname === "/telegram" || pathname.startsWith("/api/internal/")) {
+    return {
+      ok: false,
+      status: 403,
+      code: "RPC_FORBIDDEN_INTERNAL_ROUTE",
+      message: "Internal S2S and webhook routes cannot be invoked via Mini App RPC",
+    };
+  }
+
+  if (pathname !== "/" && !pathname.startsWith("/api/")) {
+    return {
+      ok: false,
+      status: 400,
+      code: "RPC_PATH_NOT_ALLOWED",
+      message: "Only /api/* application paths are permitted",
+    };
+  }
+
+  if (!isAllowedRpcRoute(pathname)) {
+    return {
+      ok: false,
+      status: 404,
+      code: "RPC_ROUTE_NOT_ALLOWED",
+      message: `Route ${method} ${pathname} is not in the RPC allowlist`,
+    };
+  }
+
+  // Merge inline query string and optional input.query object/string while stripping untrusted query parameters
+  const FORBIDDEN_QUERY_KEYS = new Set(["simulate_join", "channel_joined"]);
+  const filterRawQueryString = (rawQs) => {
+    const cleaned = [];
+    for (const part of String(rawQs || "").replace(/^\?/, "").split("&")) {
+      if (!part) continue;
+      const eqIdx = part.indexOf("=");
+      const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+      let decodedKey = rawKey;
+      try {
+        decodedKey = decodeURIComponent(rawKey.replace(/\+/g, " "));
+      } catch {
+        // Keep rawKey on malformed percent encoding
+      }
+      if (!FORBIDDEN_QUERY_KEYS.has(String(decodedKey).toLowerCase().trim())) {
+        cleaned.push(part);
+      }
+    }
+    return cleaned;
+  };
+
+  const queryParts = [];
+  if (inlineQuery) {
+    queryParts.push(...filterRawQueryString(inlineQuery));
+  }
+  if (typeof input.query === "string" && input.query.trim()) {
+    queryParts.push(...filterRawQueryString(input.query.trim()));
+  } else if (input.query && typeof input.query === "object" && !Array.isArray(input.query)) {
+    for (const [k, v] of Object.entries(input.query)) {
+      const lowerKey = String(k).toLowerCase().trim();
+      if (!FORBIDDEN_QUERY_KEYS.has(lowerKey) && v !== undefined && v !== null) {
+        queryParts.push(`${encodeURIComponent(String(k))}=${encodeURIComponent(String(v))}`);
+      }
+    }
+  }
+  const fullUrl = queryParts.length > 0 ? `${pathname}?${queryParts.join("&")}` : pathname;
+
+  // Validate and bound request body size
+  let bodyRaw = "";
+  let parsedBody = {};
+  if (method !== "GET" && input.body !== undefined && input.body !== null && input.body !== "") {
+    if (typeof input.body === "string") {
+      bodyRaw = input.body;
+      if (computeUtf8ByteLength(bodyRaw) > MAX_RPC_BODY_BYTES) {
+        return {
+          ok: false,
+          status: 413,
+          code: "RPC_PAYLOAD_TOO_LARGE",
+          message: `Request body exceeds maximum allowed size (${MAX_RPC_BODY_BYTES} bytes)`,
+        };
+      }
+      try {
+        parsedBody = JSON.parse(bodyRaw);
+      } catch {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_JSON_BODY",
+          message: "Request body must be valid JSON",
+        };
+      }
+    } else if (typeof input.body === "object" && !Array.isArray(input.body)) {
+      bodyRaw = JSON.stringify(input.body);
+      if (computeUtf8ByteLength(bodyRaw) > MAX_RPC_BODY_BYTES) {
+        return {
+          ok: false,
+          status: 413,
+          code: "RPC_PAYLOAD_TOO_LARGE",
+          message: `Request body exceeds maximum allowed size (${MAX_RPC_BODY_BYTES} bytes)`,
+        };
+      }
+      parsedBody = { ...input.body };
+    } else {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_JSON_BODY",
+        message: "Request body must be a JSON object or JSON string",
+      };
+    }
+  }
+
+  // Sanitize forwarded headers: strip any auth/S2S spoofing headers
+  const cleanHeaders = {};
+  if (input.headers && typeof input.headers === "object" && !Array.isArray(input.headers)) {
+    for (const [k, v] of Object.entries(input.headers)) {
+      const lowerKey = String(k).toLowerCase().trim();
+      if (!FORBIDDEN_CLIENT_HEADERS.has(lowerKey) && v !== undefined && v !== null) {
+        cleanHeaders[lowerKey] = String(v);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    method,
+    pathname,
+    url: fullUrl,
+    headers: cleanHeaders,
+    bodyRaw,
+    body: parsedBody,
+  };
+}
+
+/**
+ * Factory for creating the RPC endpoint handler with injectable dependencies
+ * for unit/integration testing while defaulting to native `sdk/db`, `sdk/fetch`, and `sdk/api`.
+ */
+export function createRpcEndpointHandler(options = {}) {
+  let cachedApp = null;
+  let cachedDbRef = null;
+  let cachedPrefix = null;
+  let cachedApiRef = null;
+
+  function getServerlessApp(runtimeCtx) {
+    const effectiveDb = options.rawDb || runtimeCtx?.db || nativeDb;
+    const effectiveFetch =
+      options.fetchImpl ||
+      runtimeCtx?.fetch ||
+      (typeof nativeFetch === "function" ? nativeFetch : typeof fetch !== "undefined" ? fetch : null);
+    const effectiveApi = options.apiClient || runtimeCtx?.api || nativeApi || null;
+    const effectivePrefix = options.prefix ?? runtimeCtx?.prefix ?? "";
+
+    if (
+      !cachedApp ||
+      cachedDbRef !== effectiveDb ||
+      cachedPrefix !== effectivePrefix ||
+      cachedApiRef !== effectiveApi
+    ) {
+      cachedApp = createTelegramServerlessApp({
+        rawDb: effectiveDb,
+        prefix: effectivePrefix,
+        adminTelegramIds: options.adminTelegramIds || [],
+        cloudflareBaseUrl: options.cloudflareBaseUrl || "https://api.amirbtc.com",
+        fetchImpl: effectiveFetch,
+        apiClient: effectiveApi,
+        maxWatchlist: options.maxWatchlist || 50,
+        requiredChannel: options.requiredChannel || "@amir_BTC_2024",
+        webAppUrl: options.webAppUrl || "https://app8755978320.tgcloud.ai/",
+        nowMs: options.nowMs || null,
+      });
+      cachedDbRef = effectiveDb;
+      cachedPrefix = effectivePrefix;
+      cachedApiRef = effectiveApi;
+    }
+    return cachedApp;
+  }
+
+  return async function handleRpcEndpoint(input, ctx = {}) {
+    const validated = validateRpcInputEnvelope(input);
+    if (!validated.ok) {
+      return buildRpcEnvelope(validated.status, {
+        status: "error",
+        code: validated.code,
+        message: validated.message,
+      });
+    }
+
+    const platformInitData = ctx && typeof ctx === "object" ? ctx.initData || null : null;
+
+    // Strip any untrusted privilege or reward claims from body; bind user_id to verified platform user if present
+    const safeBody =
+      validated.body && typeof validated.body === "object" && !Array.isArray(validated.body)
+        ? { ...validated.body }
+        : {};
+    delete safeBody.is_admin;
+    delete safeBody.isAdmin;
+    delete safeBody.channel_joined;
+    delete safeBody.joined;
+    delete safeBody.simulate_join;
+    delete safeBody.is_premium;
+    delete safeBody.reward_amount;
+    delete safeBody.amount;
+    delete safeBody.claim_date;
+    delete safeBody.day_date;
+    if (platformInitData?.user?.id !== undefined && platformInitData?.user?.id !== null) {
+      safeBody.user_id = String(platformInitData.user.id);
+    }
+
+    const requestInput = {
+      method: validated.method,
+      url: validated.url,
+      headers: validated.headers,
+      body: safeBody,
+      nowMs: ctx?.nowMs ?? options.nowMs ?? undefined,
+      simulateReferralInterruption: ctx?.simulateReferralInterruption ?? options.simulateReferralInterruption ?? undefined,
+      [TRUSTED_PLATFORM_AUTH_SYMBOL]: platformInitData,
+    };
+
+    const app = getServerlessApp(ctx);
+    const response = await app.handleRequest(requestInput);
+
+    const status = Number(response?.status || 200);
+    const respHeaders = {};
+    if (response?.headers) {
+      if (typeof response.headers.entries === "function") {
+        for (const [k, v] of response.headers.entries()) {
+          respHeaders[String(k).toLowerCase()] = String(v);
+        }
+      } else if (typeof response.headers === "object") {
+        for (const [k, v] of Object.entries(response.headers)) {
+          respHeaders[String(k).toLowerCase()] = String(v);
+        }
+      }
+    }
+
+    const contentType = String(respHeaders["content-type"] || "application/json");
+    let responseBody = null;
+    if (contentType.includes("application/json")) {
+      if (typeof response.json === "function") {
+        responseBody = await response.json().catch(async () => {
+          return typeof response.text === "function" ? await response.text() : null;
+        });
+      } else if (typeof response.body === "string") {
+        try {
+          responseBody = JSON.parse(response.body);
+        } catch {
+          responseBody = response.body;
+        }
+      } else {
+        responseBody = response.body ?? null;
+      }
+    } else {
+      responseBody =
+        typeof response.text === "function"
+          ? await response.text()
+          : String(response?.body ?? "");
+    }
+
+    return buildRpcEnvelope(status, responseBody, respHeaders);
+  };
+}
+
+const defaultRpcHandler = createRpcEndpointHandler();
+
+export default async function (input, ctx) {
+  return await defaultRpcHandler(input, ctx);
+}

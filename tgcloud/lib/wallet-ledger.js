@@ -297,18 +297,30 @@ export async function refundTransaction(
   };
 }
 
+function getPreviousCalendarDateStr(dateStr) {
+  const [year, month, day] = String(dateStr).split("-").map(Number);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
 /**
  * Replaces PostgreSQL `claim_daily_checkin` stored function with crash-safe, idempotent
- * Ledger settlement + conditional streak update (`WHERE last_claim_date != :dt`).
+ * Ledger settlement + conditional streak update (`WHERE last_claim_date IS NULL OR last_claim_date < :dt`).
  */
 export async function claimDailyCheckin(
   db,
-  { userId, dayDate, baseReward = 10, bonusReward = 0 },
+  { userId, dayDate, claimDate, baseReward = 10, bonusReward = 0 },
   options = {}
 ) {
   const p = options.prefix || "";
   const uid = String(userId);
-  const dateStr = String(dayDate || new Date().toISOString().slice(0, 10)).trim();
+  const resolvedDate = String(dayDate || claimDate || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(resolvedDate)) {
+    throw new Error(`LEDGER_VALIDATION_ERROR [claimDailyCheckin]: Valid YYYY-MM-DD dayDate is required (got: ${resolvedDate})`);
+  }
+  const dateStr = resolvedDate;
+  const yesterdayStr = getPreviousCalendarDateStr(dateStr);
   const totalReward = assertPositiveInteger(Number(baseReward) + Number(bonusReward), "claimDailyCheckin");
   const refId = `checkin:${uid}:${dateStr}`;
 
@@ -330,7 +342,9 @@ export async function claimDailyCheckin(
     throw new Error("CHECKIN_INTERRUPTED_BEFORE_STREAK_UPDATE");
   }
 
-  // Always run idempotent streak update guarded by `WHERE last_claim_date != :dt`.
+  // Always run idempotent streak update guarded by `WHERE last_claim_date IS NULL OR last_claim_date < :dt`.
+  // Consecutive day (`last_claim_date = :yesterday`) advances `(streak_day % 7) + 1`;
+  // non-consecutive gap (`last_claim_date < :yesterday`) resets `streak_day` to 1.
   // If a prior attempt crashed after creditTokens and before streak update, retrying
   // receives creditRes.idempotent === true and self-heals daily_checkin_streaks!
   await db.run(
@@ -338,15 +352,31 @@ export async function claimDailyCheckin(
      (user_id, streak_day, last_claim_date, cycle_count, updated_at)
      VALUES (:uid, 1, :dt, 0, unixepoch())
      ON CONFLICT(user_id) DO UPDATE SET
-       streak_day = (${p}daily_checkin_streaks.streak_day % 7) + 1,
+       streak_day = CASE
+         WHEN ${p}daily_checkin_streaks.last_claim_date = :yesterday THEN (${p}daily_checkin_streaks.streak_day % 7) + 1
+         ELSE 1
+       END,
        last_claim_date = :dt,
-       cycle_count = CASE WHEN ${p}daily_checkin_streaks.streak_day >= 7 THEN ${p}daily_checkin_streaks.cycle_count + 1 ELSE ${p}daily_checkin_streaks.cycle_count END,
+       cycle_count = CASE
+         WHEN ${p}daily_checkin_streaks.last_claim_date = :yesterday AND ${p}daily_checkin_streaks.streak_day >= 7 THEN ${p}daily_checkin_streaks.cycle_count + 1
+         ELSE ${p}daily_checkin_streaks.cycle_count
+       END,
        updated_at = unixepoch()
-     WHERE ${p}daily_checkin_streaks.last_claim_date != :dt`,
-    { ":uid": uid, ":dt": dateStr }
+     WHERE ${p}daily_checkin_streaks.last_claim_date IS NULL
+        OR ${p}daily_checkin_streaks.last_claim_date < :dt`,
+    { ":uid": uid, ":dt": dateStr, ":yesterday": yesterdayStr }
   );
 
-  return creditRes;
+  const streakRow = await db.get(
+    `SELECT streak_day, last_claim_date, cycle_count FROM ${p}daily_checkin_streaks WHERE user_id = :uid`,
+    { ":uid": uid }
+  );
+
+  return {
+    ...creditRes,
+    claimDate: dateStr,
+    streak: streakRow || { streak_day: 1, last_claim_date: dateStr, cycle_count: 0 },
+  };
 }
 
 /**
@@ -359,7 +389,7 @@ export async function claimDailyCheckin(
  */
 export async function claimMissionReward(
   db,
-  { userId, missionId, category = "general", amount, rewardAmount, dailyDate, weekStart },
+  { userId, missionId, category = "general", amount, rewardAmount, dailyDate, weekStart, periodKey, targetCount = 1 },
   options = {}
 ) {
   const p = options.prefix || "";
@@ -367,17 +397,33 @@ export async function claimMissionReward(
   const mid = String(missionId);
   const rawAmt = amount !== undefined ? amount : rewardAmount;
   const cleanAmount = assertPositiveInteger(rawAmt, "claimMissionReward");
-  const periodDate = String(dailyDate || weekStart || new Date().toISOString().slice(0, 10)).trim();
+  const cleanWeekStart = weekStart ? String(weekStart).trim() : null;
+  const cleanPeriodKey = periodKey
+    ? String(periodKey).replace(/^(weekly|daily):/, "").trim()
+    : null;
+  const periodDate = String(
+    cleanWeekStart || cleanPeriodKey || dailyDate || new Date().toISOString().slice(0, 10)
+  ).trim();
+  const cleanTargetCount = Math.max(1, Number(targetCount) || 1);
   const refId = `mission:${uid}:${mid}:${periodDate}`;
 
   // Step 1: Record completion without prematurely setting rewarded = 1
   await db.run(
-    `INSERT INTO ${p}mission_progress (user_id, mission_id, progress_count, target_count, completed, rewarded, daily_date, updated_at)
-     VALUES (:uid, :mid, 1, 1, 1, 0, :dt, unixepoch())
+    `INSERT INTO ${p}mission_progress (user_id, mission_id, progress_count, target_count, completed, rewarded, daily_date, week_start, updated_at)
+     VALUES (:uid, :mid, :tc, :tc, 1, 0, :dt, :ws, unixepoch())
      ON CONFLICT(user_id, mission_id, daily_date) DO UPDATE SET
+       progress_count = :tc,
+       target_count = :tc,
        completed = 1,
+       week_start = COALESCE(excluded.week_start, ${p}mission_progress.week_start),
        updated_at = unixepoch()`,
-    { ":uid": uid, ":mid": mid, ":dt": periodDate }
+    {
+      ":uid": uid,
+      ":mid": mid,
+      ":tc": cleanTargetCount,
+      ":dt": periodDate,
+      ":ws": cleanWeekStart,
+    }
   );
 
   if (options.simulateFailBeforeCredit) {
@@ -394,7 +440,13 @@ export async function claimMissionReward(
       description: `Mission reward: ${mid} (${periodDate})`,
       refId,
       source: "mission_engine",
-      metadata: { missionId: mid, category, dailyDate: periodDate },
+      metadata: {
+        missionId: mid,
+        category,
+        dailyDate: periodDate,
+        weekStart: cleanWeekStart,
+        periodKey: periodKey || periodDate,
+      },
     },
     options
   );
@@ -406,17 +458,28 @@ export async function claimMissionReward(
   // Step 3: Mark mission_progress as rewarded = 1
   await db.run(
     `UPDATE ${p}mission_progress
-     SET completed = 1,
+     SET progress_count = :tc,
+         target_count = :tc,
+         completed = 1,
          rewarded = 1,
+         week_start = COALESCE(:ws, week_start),
          updated_at = unixepoch()
      WHERE user_id = :uid AND mission_id = :mid AND daily_date = :dt`,
-    { ":uid": uid, ":mid": mid, ":dt": periodDate }
+    {
+      ":uid": uid,
+      ":mid": mid,
+      ":tc": cleanTargetCount,
+      ":dt": periodDate,
+      ":ws": cleanWeekStart,
+    }
   );
 
   return {
     ...creditRes,
     missionId: mid,
     dailyDate: periodDate,
+    weekStart: cleanWeekStart,
+    periodKey: periodKey || periodDate,
     refId,
   };
 }
