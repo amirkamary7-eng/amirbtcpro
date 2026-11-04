@@ -108,8 +108,8 @@ export function createTelegramServerlessApp({
   cloudflareBaseUrl = "https://api.amirbtc.com",
   fetchImpl = null,
   maxWatchlist = 50,
-  requiredChannel = "@AmirBTC",
-  webAppUrl = "https://t.me/AmirBTCBot/app",
+  requiredChannel = "@amir_BTC_2024",
+  webAppUrl = "https://app8755978320.tgcloud.ai/",
 }) {
   if (!rawDb || typeof rawDb !== "object") {
     throw new Error("SERVERLESS_APP_INIT_ERROR: rawDb is required to initialize Telegram Serverless App");

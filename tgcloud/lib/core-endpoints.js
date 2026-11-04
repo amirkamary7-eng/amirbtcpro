@@ -99,8 +99,8 @@ export function createCoreEndpointHandlers({
   cloudflareBridge,
   prefix = "",
   maxWatchlist = 50,
-  requiredChannel = "@AmirBTC",
-  webAppUrl = "https://t.me/AmirBTCBot/app",
+  requiredChannel = "@amir_BTC_2024",
+  webAppUrl = "https://app8755978320.tgcloud.ai/",
 }) {
   const p = prefix || "";
 
