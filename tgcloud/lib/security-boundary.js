@@ -232,6 +232,23 @@ export async function signTelegramWebAppInitData(userObj, botToken, options = {}
   return buildQueryString(entries);
 }
 
+export function bytesToBase64Url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function base64UrlToString(b64url) {
+  const b64 = String(b64url).replace(/-/g, "+").replace(/_/g, "/");
+  const padded = b64 + "===".slice((b64.length + 3) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
 /**
  * Creates a sealed Privileged Gateway around `rawDb`.
  * - Never returns `rawDb` or `INTERNAL_VAULT_ACCESS`.
@@ -255,6 +272,38 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
       callerToken: INTERNAL_VAULT_ACCESS,
     });
     return val || null;
+  }
+
+  /**
+   * Resolves or atomically provisions the durable `MISSION_HMAC_SECRET` in `_system_secrets`.
+   * Uses `INSERT OR IGNORE` on `key_name PRIMARY KEY` followed by `SELECT` so concurrent
+   * cold-starts across requests or Isolates always converge on the exact same persisted key.
+   */
+  async function resolveOrProvisionMissionHmacSecret() {
+    const existing = await resolveInternalSecret("MISSION_HMAC_SECRET");
+    if (existing && typeof existing === "string" && existing.length >= 32) {
+      return existing;
+    }
+
+    const randomBytes = new Uint8Array(32);
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      crypto.getRandomValues(randomBytes);
+    } else {
+      throw new Error("MISSION_HMAC_CRYPTO_UNAVAILABLE: Web Crypto getRandomValues is required");
+    }
+    const candidateSecret = `msn_hmac_${bytesToHex(randomBytes)}`;
+
+    await rawDb.run(
+      `INSERT OR IGNORE INTO ${prefix}_system_secrets (key_name, secret_val, updated_at)
+       VALUES (:k, :v, unixepoch())`,
+      { ":k": "MISSION_HMAC_SECRET", ":v": candidateSecret }
+    );
+
+    const activeSecret = await resolveInternalSecret("MISSION_HMAC_SECRET");
+    if (!activeSecret || typeof activeSecret !== "string" || activeSecret.length < 32) {
+      throw new Error("MISSION_HMAC_SECRET_PROVISION_FAILED: Unable to provision durable MISSION_HMAC_SECRET in _system_secrets");
+    }
+    return activeSecret;
   }
 
   return Object.freeze({
@@ -351,6 +400,174 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
         timestamp: ts,
         nonce: generatedNonce,
       };
+    },
+
+    async issueMissionEventToken({ userId, missionId, targetId = "", minDurationSeconds = 0, ttlSeconds = 900, nowSec }) {
+      const secretVal = await resolveOrProvisionMissionHmacSecret();
+      const now = nowSec !== undefined ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      const nonce = generateRandomNonce("msn");
+      const dwell = Math.max(0, Number(minDurationSeconds) || 0);
+      const ttl = Math.max(60, Number(ttlSeconds) || 900);
+      const payload = {
+        uid: String(userId),
+        mid: String(missionId),
+        tid: String(targetId || ""),
+        iat: now,
+        nbf: now + dwell,
+        exp: now + ttl,
+        nonce,
+      };
+      const payloadJson = JSON.stringify(payload);
+      const payloadB64 = bytesToBase64Url(textEncoder.encode(payloadJson));
+      const sigHex = await computeHmacSha256Hex(secretVal, payloadB64);
+      return {
+        token: `${payloadB64}.${sigHex}`,
+        minDurationSeconds: dwell,
+        expiresAt: payload.exp,
+        issuedAt: payload.iat,
+      };
+    },
+
+    async verifyAndConsumeMissionEventToken(token, { userId, missionId, targetId = "", nowSec } = {}) {
+      if (!token || typeof token !== "string") {
+        return { ok: false, reason: "MISSING_TOKEN" };
+      }
+      const parts = token.split(".");
+      if (parts.length !== 2 || !parts[0] || !parts[1] || !/^[0-9a-fA-F]{64}$/.test(parts[1])) {
+        return { ok: false, reason: "MALFORMED_TOKEN" };
+      }
+      const [payloadB64, sigHex] = parts;
+      const secretVal = await resolveOrProvisionMissionHmacSecret();
+      const expectedSigHex = await computeHmacSha256Hex(secretVal, payloadB64);
+      if (!timingSafeEqualHex(expectedSigHex, sigHex.toLowerCase())) {
+        return { ok: false, reason: "INVALID_SIGNATURE" };
+      }
+
+      let payload;
+      try {
+        payload = JSON.parse(base64UrlToString(payloadB64));
+      } catch {
+        return { ok: false, reason: "INVALID_PAYLOAD" };
+      }
+
+      const now = nowSec !== undefined ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      if (!payload || typeof payload !== "object") {
+        return { ok: false, reason: "INVALID_PAYLOAD" };
+      }
+      if (String(payload.uid) !== String(userId)) {
+        return { ok: false, reason: "USER_MISMATCH" };
+      }
+      if (String(payload.mid) !== String(missionId)) {
+        return { ok: false, reason: "MISSION_MISMATCH" };
+      }
+      if (String(payload.tid || "") !== String(targetId || "")) {
+        return { ok: false, reason: "TARGET_MISMATCH" };
+      }
+      if (!payload.nonce || typeof payload.nonce !== "string") {
+        return { ok: false, reason: "MISSING_NONCE" };
+      }
+      if (!Number.isFinite(Number(payload.exp)) || now > Number(payload.exp)) {
+        return { ok: false, reason: "TOKEN_EXPIRED" };
+      }
+      if (Number.isFinite(Number(payload.nbf)) && now < Number(payload.nbf)) {
+        return {
+          ok: false,
+          reason: "DWELL_TIME_NOT_MET",
+          remainingSeconds: Number(payload.nbf) - now,
+        };
+      }
+
+      // Prune expired mission token nonces first
+      await rawDb.run(
+        `DELETE FROM ${prefix}_s2s_nonces WHERE expires_at <= :now AND "action" LIKE 'mission_token:%'`,
+        { ":now": now }
+      );
+
+      // Single atomic claim in SQLite `_s2s_nonces` table (`nonce TEXT PRIMARY KEY`)
+      const claimKey = `mtok:${payload.nonce}`;
+      const actionTag = `mission_token:${String(userId)}:${String(missionId)}`;
+      const claimRes = await rawDb.run(
+        `INSERT OR IGNORE INTO ${prefix}_s2s_nonces (nonce, "action", expires_at, created_at)
+         VALUES (:nonce, :action, :exp, :now)`,
+        {
+          ":nonce": claimKey,
+          ":action": actionTag,
+          ":exp": Number(payload.exp),
+          ":now": now,
+        }
+      );
+
+      const rowsAffected = Number(claimRes?.rowsAffected ?? claimRes?.changes ?? 0);
+      if (rowsAffected !== 1) {
+        return { ok: false, reason: "TOKEN_ALREADY_CONSUMED" };
+      }
+
+      return { ok: true, payload };
+    },
+
+    async recordMissionActionEvidence({ userId, missionId, targetId = "", periodKey = "", ttlSeconds = 604800, nowSec }) {
+      const uid = String(userId || "").trim();
+      const mid = String(missionId || "").trim();
+      const tid = String(targetId || "").trim();
+      const pKey = String(periodKey || "").trim();
+      if (!uid || !mid) return false;
+      const now = nowSec !== undefined ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      const exp = now + Math.max(60, Number(ttlSeconds) || 604800);
+      const evidenceKey = `mev:${uid}:${mid}:${tid}`;
+      const actionTag = pKey ? `mission_evidence:${mid}:${pKey}` : `mission_evidence:${mid}`;
+
+      await rawDb.run(
+        `DELETE FROM ${prefix}_s2s_nonces WHERE expires_at <= :now AND "action" LIKE 'mission_evidence:%'`,
+        { ":now": now }
+      );
+
+      await rawDb.run(
+        `INSERT INTO ${prefix}_s2s_nonces (nonce, "action", expires_at, created_at)
+         VALUES (:nonce, :action, :exp, :now)
+         ON CONFLICT(nonce) DO UPDATE SET
+           "action" = excluded."action",
+           expires_at = excluded.expires_at,
+           created_at = excluded.created_at`,
+        {
+          ":nonce": evidenceKey,
+          ":action": actionTag,
+          ":exp": exp,
+          ":now": now,
+        }
+      );
+      return true;
+    },
+
+    async hasMissionActionEvidence({ userId, missionId, targetId = "", periodKey = "", minCreatedAt = 0, nowSec }) {
+      const uid = String(userId || "").trim();
+      const mid = String(missionId || "").trim();
+      const tid = String(targetId || "").trim();
+      const pKey = String(periodKey || "").trim();
+      if (!uid || !mid) return false;
+      const now = nowSec !== undefined ? Number(nowSec) : Math.floor(Date.now() / 1000);
+      const evidenceKey = `mev:${uid}:${mid}:${tid}`;
+      const row = await rawDb.get(
+        `SELECT nonce, "action", created_at, expires_at
+         FROM ${prefix}_s2s_nonces
+         WHERE nonce = :nonce
+           AND expires_at > :now
+           AND created_at >= :minCreated
+           AND created_at <= :maxCreated`,
+        {
+          ":nonce": evidenceKey,
+          ":now": now,
+          ":minCreated": Number(minCreatedAt) || 0,
+          ":maxCreated": now + 60,
+        }
+      );
+      if (!row || !row.nonce) return false;
+      if (pKey) {
+        const expectedAction = `mission_evidence:${mid}:${pKey}`;
+        if (String(row.action || "") !== expectedAction) {
+          return false;
+        }
+      }
+      return true;
     },
 
     async executeUserAccountDeletion(telegramId, deletionOpts = {}) {

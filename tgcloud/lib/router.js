@@ -29,6 +29,106 @@ const CORS_HEADERS = Object.freeze({
   "Cache-Control": "no-store",
 });
 
+export const TRUSTED_PLATFORM_AUTH_SYMBOL = Symbol.for("amirbtc.trusted.platform.auth");
+
+/**
+ * Fail-closed validation of platform-verified `ctx.initData` from Telegram Serverless (`endpoints/rpc.js`).
+ */
+export function validatePlatformInitDataContext(platformInitData, options = {}) {
+  if (!platformInitData || typeof platformInitData !== "object" || Array.isArray(platformInitData)) {
+    return {
+      ok: false,
+      status: 401,
+      code: "MISSING_INIT_DATA",
+      message: "Missing verified Telegram Mini App initData context",
+    };
+  }
+
+  const rawUser = platformInitData.user;
+  if (!rawUser || typeof rawUser !== "object" || Array.isArray(rawUser)) {
+    return {
+      ok: false,
+      status: 401,
+      code: "MISSING_USER_IN_INIT_DATA",
+      message: "Verified initData does not contain a valid user object",
+    };
+  }
+
+  const uid = String(rawUser.id ?? "").trim();
+  if (!/^\d{1,20}$/.test(uid) || Number(uid) <= 0) {
+    return {
+      ok: false,
+      status: 401,
+      code: "INVALID_USER_ID",
+      message: "Verified initData is missing a valid positive numeric Telegram user.id",
+    };
+  }
+
+  let authDate = null;
+  const hasAuthDate =
+    platformInitData.auth_date !== undefined &&
+    platformInitData.auth_date !== null &&
+    String(platformInitData.auth_date).trim() !== "";
+
+  if (!hasAuthDate) {
+    if (options.requireAuthDate !== false) {
+      return {
+        ok: false,
+        status: 401,
+        code: "MISSING_AUTH_DATE",
+        message: "Missing auth_date in platform initData",
+      };
+    }
+  } else {
+    authDate = Number(platformInitData.auth_date);
+    if (!Number.isInteger(authDate) || authDate <= 0) {
+      return {
+        ok: false,
+        status: 401,
+        code: "INVALID_AUTH_DATE",
+        message: "Invalid auth_date in platform initData",
+      };
+    }
+
+    if (options.enforceFreshness !== false) {
+      const nowSec = Number(options.nowSec ?? options.nowEpoch ?? Math.floor(Date.now() / 1000));
+      const maxAgeSeconds = Number(options.maxAgeSeconds ?? 86400);
+      if (authDate > nowSec + 300) {
+        return {
+          ok: false,
+          status: 401,
+          code: "FUTURE_AUTH_DATE",
+          message: "initData auth_date is in the future",
+        };
+      }
+      if (nowSec - authDate > maxAgeSeconds) {
+        return {
+          ok: false,
+          status: 401,
+          code: "EXPIRED_INIT_DATA",
+          message: "Telegram initData has expired",
+        };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    user: {
+      id: uid,
+      username: rawUser.username ? String(rawUser.username) : null,
+      first_name: rawUser.first_name ? String(rawUser.first_name) : null,
+      last_name: rawUser.last_name ? String(rawUser.last_name) : null,
+      language_code: rawUser.language_code ? String(rawUser.language_code) : "fa",
+      is_premium: Boolean(rawUser.is_premium),
+    },
+    authDate,
+    queryId: platformInitData.query_id ? String(platformInitData.query_id) : null,
+    startParam: platformInitData.start_param ? String(platformInitData.start_param) : null,
+  };
+}
+
 export class UniversalResponse {
   constructor(body, init = {}) {
     this.status = init.status || 200;
@@ -107,9 +207,11 @@ export function createTelegramServerlessApp({
   adminTelegramIds = [],
   cloudflareBaseUrl = "https://api.amirbtc.com",
   fetchImpl = null,
+  apiClient = null,
   maxWatchlist = 50,
-  requiredChannel = "@AmirBTC",
-  webAppUrl = "https://t.me/AmirBTCBot/app",
+  requiredChannel = "@amir_BTC_2024",
+  webAppUrl = "https://app8755978320.tgcloud.ai/",
+  nowMs = null,
 }) {
   if (!rawDb || typeof rawDb !== "object") {
     throw new Error("SERVERLESS_APP_INIT_ERROR: rawDb is required to initialize Telegram Serverless App");
@@ -135,10 +237,12 @@ export function createTelegramServerlessApp({
   const handlers = createCoreEndpointHandlers({
     privilegedGateway,
     cloudflareBridge,
+    apiClient,
     prefix: p,
     maxWatchlist,
     requiredChannel,
     webAppUrl,
+    nowMs,
   });
 
   async function checkIsAdmin(userId) {
@@ -189,6 +293,34 @@ export function createTelegramServerlessApp({
       }
     }
 
+    const hasTrustedPlatformEnvelope = Boolean(
+      requestInput &&
+        typeof requestInput === "object" &&
+        Object.prototype.hasOwnProperty.call(requestInput, TRUSTED_PLATFORM_AUTH_SYMBOL)
+    );
+
+    // Optionally resolve verified user identity for hybrid routes (such as analysis/news detail view or chart resolve)
+    const effectiveNowEpoch = requestInput.nowMs
+      ? Math.floor(Number(requestInput.nowMs) / 1000)
+      : undefined;
+    let optionalVerifiedUser = null;
+    if (hasTrustedPlatformEnvelope) {
+      const optAuth = validatePlatformInitDataContext(requestInput[TRUSTED_PLATFORM_AUTH_SYMBOL], {
+        requireAuthDate: true,
+        nowEpoch: effectiveNowEpoch,
+      });
+      if (optAuth.ok && optAuth.user) {
+        optionalVerifiedUser = optAuth.user;
+      }
+    } else if (headers["x-telegram-init-data"]) {
+      const optAuth = await privilegedGateway.verifyTelegramInitData(headers["x-telegram-init-data"], {
+        nowEpoch: effectiveNowEpoch,
+      });
+      if (optAuth.ok && optAuth.user) {
+        optionalVerifiedUser = optAuth.user;
+      }
+    }
+
     const baseCtx = {
       method,
       pathname,
@@ -199,17 +331,52 @@ export function createTelegramServerlessApp({
       db: publicDb,
       sqlBridge,
       json: (payload, status = 200, extraHeaders = {}) => jsonResponse(payload, status, extraHeaders), csv: (csvText, filename) => { const headers = { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${filename}"`, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" }; if (typeof Response !== "undefined") { try { return new Response(csvText, { status: 200, headers }); } catch {} } return new UniversalResponse(csvText, { status: 200, headers }); },
-      user: null,
+      user: optionalVerifiedUser,
       isAdmin: false,
+      nowMs: requestInput.nowMs,
+      simulateReferralInterruption: requestInput.simulateReferralInterruption,
     };
 
     try {
-      // ── ZONE 1: PUBLIC ROUTES (No Telegram Auth required, PublicDbProxy Enforced) ──
+      // Never allow internal S2S or raw Telegram webhook endpoints over Mini App RPC
+      if (hasTrustedPlatformEnvelope && (pathname === "/telegram" || pathname.startsWith("/api/internal/"))) {
+        return jsonResponse(
+          {
+            status: "error",
+            code: "RPC_FORBIDDEN_INTERNAL_ROUTE",
+            message: "Internal S2S and webhook routes cannot be invoked via Mini App RPC",
+          },
+          403
+        );
+      }
+
+      // ── ZONE 1: PUBLIC / HYBRID ROUTES (PublicDbProxy Enforced, Optional Verified User Attached) ──
       if (method === "GET" && pathname === "/") {
         return await handlers.handleRoot(baseCtx);
       }
       if (method === "GET" && pathname === "/api/health") {
         return await handlers.handleHealth(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/system/status") {
+        return await handlers.handleSystemStatus(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/market") {
+        return await handlers.handleMarketList(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/market/overview") {
+        return await handlers.handleMarketOverview(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/market/prices") {
+        return await handlers.handleMarketPrices(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/market/price") {
+        return await handlers.handleMarketSinglePrice(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/market/search") {
+        return await handlers.handleMarketSearch(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/forex") {
+        return await handlers.handleForexList(baseCtx);
       }
       if (method === "POST" && pathname === "/telegram") {
         return await handlers.handleTelegramWebhook(baseCtx);
@@ -217,14 +384,43 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/farsi-news") {
         return await handlers.handleFarsiNews(baseCtx);
       }
+      if (method === "GET" && /^\/api\/farsi-news\/[A-Za-z0-9_.-]+$/.test(pathname)) {
+        const articleId = pathname.split("/")[3];
+        return await handlers.handleGetNewsArticleDetail(baseCtx, articleId);
+      }
+      if (method === "POST" && /^\/api\/farsi-news\/[A-Za-z0-9_.-]+\/view$/.test(pathname)) {
+        const articleId = pathname.split("/")[3];
+        return await handlers.handleRecordNewsArticleView(baseCtx, articleId);
+      }
       if (method === "GET" && pathname === "/api/analyses") {
         return await handlers.handleListAnalyses(baseCtx);
+      }
+      if (method === "GET" && /^\/api\/analyses\/[A-Za-z0-9_-]+$/.test(pathname)) {
+        const analysisId = pathname.split("/")[3];
+        return await handlers.handleGetAnalysisDetail(baseCtx, analysisId);
+      }
+      if (method === "POST" && /^\/api\/analyses\/[A-Za-z0-9_-]+\/view$/.test(pathname)) {
+        const analysisId = pathname.split("/")[3];
+        return await handlers.handleRecordAnalysisView(baseCtx, analysisId);
       }
       if (method === "GET" && pathname === "/api/charts/resolve") {
         return await handlers.handleChartsResolve(baseCtx);
       }
       if (method === "GET" && pathname === "/api/calendar/events") {
         return await handlers.handleCalendarEvents(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/sessions/online") {
+        return await handlers.handleSessionsOnline(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/advertisements/popups") {
+        return await handlers.handleAdvertisementsPopups(baseCtx);
+      }
+      if (method === "GET" && pathname === "/api/advertisements/required-channels") {
+        return await handlers.handleAdvertisementsRequiredChannels(baseCtx);
+      }
+      if (method === "GET" && /^\/api\/content\/[A-Za-z0-9_-]+$/.test(pathname)) {
+        const key = pathname.split("/").pop();
+        return await handlers.handleGetContent(baseCtx, key);
       }
 
       // ── ZONE 2: INBOUND S2S ROUTES (HMAC + Method + Nonce Replay Protected) ────────
@@ -267,8 +463,22 @@ export function createTelegramServerlessApp({
       }
 
       // ── ZONE 3: TELEGRAM AUTHENTICATED ROUTES (Mini App & Admin) ───────────────────
-      const initDataHeader = headers["x-telegram-init-data"] || "";
-      const authResult = await privilegedGateway.verifyTelegramInitData(initDataHeader);
+      // When invoked via `tgcloud/endpoints/rpc.js` (`hasTrustedPlatformEnvelope === true`),
+      // authenticate EXCLUSIVELY using the platform-verified `ctx.initData` and NEVER
+      // trust client-supplied `X-Telegram-Init-Data` headers.
+      let authResult;
+      if (hasTrustedPlatformEnvelope) {
+        authResult = validatePlatformInitDataContext(requestInput[TRUSTED_PLATFORM_AUTH_SYMBOL], {
+          requireAuthDate: true,
+          nowEpoch: effectiveNowEpoch,
+        });
+      } else {
+        const initDataHeader = headers["x-telegram-init-data"] || "";
+        authResult = await privilegedGateway.verifyTelegramInitData(initDataHeader, {
+          nowEpoch: effectiveNowEpoch,
+        });
+      }
+
       if (!authResult.ok) {
         return jsonResponse(
           {
@@ -283,7 +493,9 @@ export function createTelegramServerlessApp({
       const isAdmin = await checkIsAdmin(authResult.user.id);
       const authedCtx = Object.freeze({
         ...baseCtx,
-        user: authResult.user, startParam: authResult.startParam || null, queryId: authResult.queryId || null,
+        user: authResult.user,
+        startParam: authResult.startParam || null,
+        queryId: authResult.queryId || null,
         isAdmin,
       });
 
@@ -302,7 +514,7 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/users/me") {
         return await handlers.handleGetMe(authedCtx);
       }
-      if (method === "PUT" && pathname === "/api/users/me/settings") {
+      if ((method === "PUT" || method === "POST") && (pathname === "/api/users/me/settings" || pathname === "/api/users/lang")) {
         return await handlers.handleUpdateUserSettings(authedCtx);
       }
       if (method === "DELETE" && pathname === "/api/users/me") {
@@ -310,6 +522,9 @@ export function createTelegramServerlessApp({
       }
       if ((method === "GET" || method === "POST") && (pathname === "/api/check-join" || pathname === "/api/users/check-join")) {
         return await handlers.handleCheckJoin(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/sessions/heartbeat") {
+        return await handlers.handleSessionHeartbeat(authedCtx);
       }
 
       // ── Watchlist
@@ -324,22 +539,37 @@ export function createTelegramServerlessApp({
       if (method === "GET" && (pathname === "/api/wallet" || pathname === "/api/wallet/balance" || pathname === "/api/wallet/summary")) {
         return await handlers.handleGetWalletSummary(authedCtx);
       }
-      if (method === "GET" && pathname === "/api/wallet/history") {
+      if (method === "GET" && (pathname === "/api/wallet/history" || pathname === "/api/wallet/ledger")) {
         return await handlers.handleGetWalletHistory(authedCtx);
       }
       if (method === "POST" && pathname === "/api/wallet/claim") {
         return await handlers.handleClaimDailyCheckin(authedCtx);
       }
+      if (method === "GET" && (pathname === "/api/wallet/missions" || pathname === "/api/missions")) {
+        return await handlers.handleGetWalletMissions(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/wallet/mission/issue-token") {
+        return await handlers.handleIssueMissionToken(authedCtx);
+      }
       if (method === "POST" && pathname === "/api/wallet/mission/complete") {
         return await handlers.handleCompleteMission(authedCtx);
       }
+      if (method === "GET" && pathname === "/api/wheel/status") {
+        return await handlers.handleWheelStatus(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/wheel/history") {
+        return await handlers.handleWheelHistory(authedCtx);
+      }
 
       // ── Referral System
-      if (method === "GET" && pathname === "/api/referrals/stats") {
+      if (method === "GET" && (pathname === "/api/referrals/stats" || pathname === "/api/referral/summary")) {
         return await handlers.handleReferralStats(authedCtx);
       }
-      if (method === "GET" && pathname === "/api/referrals/tokens") {
+      if (method === "GET" && (pathname === "/api/referrals/tokens" || pathname === "/api/referrals/history" || pathname === "/api/referral/list")) {
         return await handlers.handleReferralTokens(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/referrals/leaderboard") {
+        return await handlers.handleReferralLeaderboard(authedCtx);
       }
 
       // ── Price Alerts
@@ -400,7 +630,7 @@ export function createTelegramServerlessApp({
       }
 
       // ── Cosmetics Store
-      if (method === "GET" && pathname === "/api/cosmetics") {
+      if (method === "GET" && (pathname === "/api/cosmetics" || pathname === "/api/cosmetics/catalog" || pathname === "/api/cosmetics/me")) {
         return await handlers.handleListCosmetics(authedCtx);
       }
       if (method === "POST" && pathname === "/api/cosmetics/purchase") {
@@ -411,6 +641,12 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/notifications") {
         return await handlers.handleListNotifications(authedCtx);
       }
+      if (method === "GET" && pathname === "/api/notifications/unread-count") {
+        return await handlers.handleUnreadNotificationsCount(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/notifications/read-all") {
+        return await handlers.handleMarkAllNotificationsRead(authedCtx);
+      }
       if (method === "POST" && /^\/api\/notifications\/\d+\/read$/.test(pathname)) {
         const notifId = pathname.split("/")[3];
         return await handlers.handleMarkNotificationRead(authedCtx, notifId);
@@ -419,21 +655,35 @@ export function createTelegramServerlessApp({
         const notifId = pathname.split("/").pop();
         return await handlers.handleDeleteNotification(authedCtx, notifId);
       }
+      if (method === "POST" && pathname === "/api/notif-diag-report") {
+        return await handlers.handleNotifDiagReport(authedCtx);
+      }
 
       // ── VIP Membership
-      if (method === "GET" && pathname === "/api/membership/status") {
+      if (method === "GET" && (pathname === "/api/membership/status" || pathname === "/api/membership/requirement" || pathname === "/api/membership/rules")) {
         return await handlers.handleGetMembershipStatus(authedCtx);
       }
-      if (method === "POST" && pathname === "/api/membership/accept-rules") {
+      if (method === "POST" && (pathname === "/api/membership/accept-rules" || pathname === "/api/membership/rules/accept")) {
         return await handlers.handleAcceptMembershipRules(authedCtx);
+      }
+      if (method === "POST" && (pathname === "/api/membership/request" || pathname === "/api/membership/UID")) {
+        return await handlers.handleSubmitMembershipRequest(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/membership/welcome-shown") {
+        return await handlers.handleMembershipWelcomeShown(authedCtx);
       }
 
       // ── AI Assistant
-      if (method === "GET" && pathname === "/api/assistant/limits") {
+      if (method === "GET" && (pathname === "/api/assistant/limits" || pathname === "/api/assistant/Info")) {
         return await handlers.handleAssistantLimits(authedCtx);
       }
-      if (method === "POST" && pathname === "/api/assistant/chat") {
+      if (method === "POST" && (pathname === "/api/assistant/chat" || pathname === "/api/assistant/analyze" || pathname === "/api/assistant/pro")) {
         return await handlers.handleAssistantChat(authedCtx);
+      }
+
+      // ── Admin Identity Check
+      if (method === "GET" && pathname === "/api/admin/is-admin") {
+        return await handlers.handleAdminIsAdmin(authedCtx);
       }
 
       return jsonResponse({ status: "error", code: "NOT_FOUND", message: `Route ${method} ${pathname} not found` }, 404);

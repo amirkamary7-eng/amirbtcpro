@@ -1,0 +1,6 @@
+{
+  "static": {
+    "source": "webapp/pages-dist",
+    "spa": false
+  }
+}

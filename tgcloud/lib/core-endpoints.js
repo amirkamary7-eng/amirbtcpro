@@ -94,47 +94,618 @@ function escapeCsvCell(val) {
   return neutralized;
 }
 
+export const MISSION_TOKEN_TTL_MS = 120 * 1000; // 2 minutes
+
+export const AUTHORITATIVE_MISSION_CATALOG = Object.freeze({
+  daily_login: Object.freeze({
+    mission_id: "daily_login",
+    mission_name: "ورود روزانه",
+    token_amount: 5,
+    target_count: 1,
+    trigger: "daily_open",
+    description: "هر روز وارد اپ شوید",
+    icon: "calendar",
+    sort_order: 1,
+    is_weekly: false,
+    requires_event_token: false,
+  }),
+  read_news: Object.freeze({
+    mission_id: "read_news",
+    mission_name: "خواندن یک خبر",
+    token_amount: 5,
+    target_count: 1,
+    trigger: "news_article_open",
+    description: "یک خبر مشخص را باز کنید و بخوانید",
+    icon: "news",
+    sort_order: 2,
+    is_weekly: true,
+    requires_event_token: true,
+  }),
+  read_analysis: Object.freeze({
+    mission_id: "read_analysis",
+    mission_name: "مطالعه یک تحلیل",
+    token_amount: 10,
+    target_count: 1,
+    trigger: "analysis_detail_open",
+    description: "جزئیات یک تحلیل مشخص را باز کنید",
+    icon: "chart",
+    sort_order: 3,
+    is_weekly: true,
+    requires_event_token: true,
+  }),
+  check_calendar: Object.freeze({
+    mission_id: "check_calendar",
+    mission_name: "تقویم اقتصادی",
+    token_amount: 5,
+    target_count: 1,
+    trigger: "calendar_open",
+    description: "تقویم اقتصادی را بررسی کنید",
+    icon: "calendar",
+    sort_order: 4,
+    is_weekly: true,
+    requires_event_token: true,
+  }),
+  visit_market: Object.freeze({
+    mission_id: "visit_market",
+    mission_name: "بررسی جزئیات دارایی",
+    token_amount: 5,
+    target_count: 1,
+    trigger: "asset_detail_open",
+    description: "جزئیات یک دارایی مشخص را باز کنید",
+    icon: "market",
+    sort_order: 5,
+    is_weekly: true,
+    requires_event_token: true,
+  }),
+});
+
+export const AUTHORITATIVE_MARKET_SYMBOLS = Object.freeze({
+  BTC: "BTC",
+  ETH: "ETH",
+  USDT: "USDT",
+  BNB: "BNB",
+  SOL: "SOL",
+  XRP: "XRP",
+  DOGE: "DOGE",
+  TON: "TON",
+  ADA: "ADA",
+  TRX: "TRX",
+  "EUR/USD": "EUR/USD",
+  EURUSD: "EUR/USD",
+  "GBP/USD": "GBP/USD",
+  GBPUSD: "GBP/USD",
+  "USD/JPY": "USD/JPY",
+  USDJPY: "USD/JPY",
+  "USD/CHF": "USD/CHF",
+  USDCHF: "USD/CHF",
+  "AUD/USD": "AUD/USD",
+  AUDUSD: "AUD/USD",
+  "USD/CAD": "USD/CAD",
+  USDCAD: "USD/CAD",
+  "XAU/USD": "XAU/USD",
+  XAUUSD: "XAU/USD",
+});
+
+export function normalizeMarketTargetSymbol(rawSymbol) {
+  const clean = String(rawSymbol || "").trim().toUpperCase();
+  if (!clean) return null;
+  if (Object.prototype.hasOwnProperty.call(AUTHORITATIVE_MARKET_SYMBOLS, clean)) {
+    return AUTHORITATIVE_MARKET_SYMBOLS[clean];
+  }
+  const stripped = clean.replace(/(USDT|USD)$/, "");
+  if (stripped && Object.prototype.hasOwnProperty.call(AUTHORITATIVE_MARKET_SYMBOLS, stripped)) {
+    return AUTHORITATIVE_MARKET_SYMBOLS[stripped];
+  }
+  return null;
+}
+
+const TEHRAN_TIMEZONE = "Asia/Tehran";
+const tehranDateFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: TEHRAN_TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+/**
+ * Returns the current date string (YYYY-MM-DD) in Tehran local time (`Asia/Tehran`),
+ * matching `src/services/timezone.js`.
+ */
+export function getTehranDateString(nowInput = new Date()) {
+  const d = nowInput instanceof Date ? nowInput : new Date(Number(nowInput));
+  const parts = tehranDateFormatter.formatToParts(d);
+  let y = "";
+  let m = "";
+  let day = "";
+  for (const part of parts) {
+    if (part.type === "year") y = part.value;
+    else if (part.type === "month") m = part.value;
+    else if (part.type === "day") day = part.value;
+  }
+  if (y && m && day) return `${y}-${m}-${day}`;
+  return tehranDateFormatter.format(d);
+}
+
+/**
+ * Computes the Saturday week-start date (YYYY-MM-DD) in Tehran local time (`Asia/Tehran`),
+ * matching `src/services/timezone.js`.
+ */
+export function getTehranWeekStart(nowInput = new Date()) {
+  const tehranDateStr = typeof nowInput === "string" && /^\d{4}-\d{2}-\d{2}$/.test(nowInput)
+    ? nowInput
+    : getTehranDateString(nowInput);
+  const [year, month, day] = tehranDateStr.split("-").map(Number);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  const dayOfWeek = d.getUTCDay(); // 0 = Sun, ..., 6 = Sat
+  const daysSinceSaturday = (dayOfWeek + 1) % 7;
+  d.setUTCDate(d.getUTCDate() - daysSinceSaturday);
+  return d.toISOString().slice(0, 10);
+}
+
+export function getPreviousCalendarDateString(dateStr) {
+  const [year, month, day] = String(dateStr).split("-").map(Number);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Returns the exact UTC Unix epoch timestamp (in seconds) corresponding to 00:00:00
+ * of `tehranDateStr` (YYYY-MM-DD) in `Asia/Tehran`.
+ */
+export function getTehranDateStartEpochSec(tehranDateStr) {
+  const [year, month, day] = String(tehranDateStr).split("-").map(Number);
+  // Iran Standard Time (IRST) is permanently UTC+03:30 (12600 seconds ahead of UTC)
+  const candidateMs = Date.UTC(year, month - 1, day, 0, 0, 0) - (3 * 3600 + 30 * 60) * 1000;
+  if (
+    getTehranDateString(candidateMs) === tehranDateStr &&
+    getTehranDateString(candidateMs - 1000) !== tehranDateStr
+  ) {
+    return Math.floor(candidateMs / 1000);
+  }
+  const dstCandidateMs = Date.UTC(year, month - 1, day, 0, 0, 0) - (4 * 3600 + 30 * 60) * 1000;
+  if (getTehranDateString(dstCandidateMs) === tehranDateStr) {
+    return Math.floor(dstCandidateMs / 1000);
+  }
+  return Math.floor(candidateMs / 1000);
+}
+
 export function createCoreEndpointHandlers({
   privilegedGateway,
   cloudflareBridge,
+  apiClient = null,
   prefix = "",
   maxWatchlist = 50,
-  requiredChannel = "@AmirBTC",
-  webAppUrl = "https://t.me/AmirBTCBot/app",
+  requiredChannel = "@amir_BTC_2024",
+  webAppUrl = "https://app8755978320.tgcloud.ai/",
+  nowMs: configuredNowMs = null,
 }) {
   const p = prefix || "";
 
-  async function ensureUserRecord(db, userObj) {
+  function resolveCurrentMs(ctx) {
+    if (ctx && Number.isFinite(Number(ctx.nowMs)) && Number(ctx.nowMs) > 0) {
+      return Number(ctx.nowMs);
+    }
+    if (typeof configuredNowMs === "function") {
+      return Number(configuredNowMs());
+    }
+    if (Number.isFinite(Number(configuredNowMs)) && Number(configuredNowMs) > 0) {
+      return Number(configuredNowMs);
+    }
+    return Date.now();
+  }
+
+  async function resolveAuthoritativeMission(db, rawMissionId) {
+    assertPublicDbProxyEnforced(db, "resolveAuthoritativeMission");
+    const missionId = String(rawMissionId || "").trim();
+    if (!missionId || !/^[a-z0-9_]{2,64}$/.test(missionId)) {
+      return { found: false };
+    }
+
+    const catalogEntry = Object.prototype.hasOwnProperty.call(AUTHORITATIVE_MISSION_CATALOG, missionId)
+      ? AUTHORITATIVE_MISSION_CATALOG[missionId]
+      : null;
+
+    // Strictly reject any mission_id not present in AUTHORITATIVE_MISSION_CATALOG
+    if (!catalogEntry) {
+      return { found: false };
+    }
+
+    const dbRow = await db
+      .get(
+        `SELECT mission_id, mission_name, token_amount, is_enabled, sort_order, metadata
+         FROM ${p}mission_rewards WHERE mission_id = :mid`,
+        { ":mid": missionId }
+      )
+      .catch(() => null);
+
+    if (dbRow && Number(dbRow.is_enabled) === 0) {
+      return { found: true, enabled: false, missionId };
+    }
+
+    let dbMeta = {};
+    if (dbRow?.metadata) {
+      if (typeof dbRow.metadata === "string") {
+        try {
+          dbMeta = JSON.parse(dbRow.metadata) || {};
+        } catch {
+          dbMeta = {};
+        }
+      } else if (typeof dbRow.metadata === "object") {
+        dbMeta = dbRow.metadata;
+      }
+    }
+
+    const rawTokenAmt = dbRow && Number(dbRow.token_amount) > 0 ? Number(dbRow.token_amount) : catalogEntry.token_amount;
+    const tokenAmount = Math.max(0, Math.floor(Number(rawTokenAmt || 0)));
+    if (tokenAmount <= 0) {
+      return { found: true, enabled: false, missionId };
+    }
+
+    const targetCount = Math.max(1, Math.floor(Number(dbMeta.target_count || catalogEntry.target_count || 1)));
+    const missionName = String(dbRow?.mission_name || catalogEntry.mission_name || missionId);
+    const isWeekly = Boolean(catalogEntry.is_weekly);
+    const requiresEventToken = Boolean(catalogEntry.requires_event_token);
+
+    return {
+      found: true,
+      enabled: true,
+      missionId,
+      missionName,
+      tokenAmount,
+      targetCount,
+      isWeekly,
+      requiresEventToken,
+      trigger: String(dbMeta.trigger || catalogEntry.trigger || missionId),
+      description: String(dbMeta.description || catalogEntry.description || ""),
+      icon: String(dbMeta.icon || catalogEntry.icon || "star"),
+      sortOrder: Number(dbRow?.sort_order ?? catalogEntry.sort_order ?? 99),
+    };
+  }
+
+  async function validateMissionTarget(db, missionId, rawTargetId) {
+    assertPublicDbProxyEnforced(db, "validateMissionTarget");
+    const targetId = String(rawTargetId || "").trim();
+
+    if (missionId === "daily_login") {
+      return { valid: true, canonicalTargetId: "" };
+    }
+
+    if (missionId === "check_calendar") {
+      return { valid: true, canonicalTargetId: targetId || "calendar" };
+    }
+
+    if (missionId === "read_analysis") {
+      if (!targetId || targetId.length > 128) {
+        return {
+          valid: false,
+          code: "INVALID_MISSION_TARGET",
+          message: "read_analysis requires a valid analysis target_id",
+        };
+      }
+      const row = await db.get(
+        `SELECT id FROM ${p}analyses WHERE id = :tid LIMIT 1`,
+        { ":tid": targetId }
+      );
+      if (!row || !row.id) {
+        return {
+          valid: false,
+          code: "INVALID_MISSION_TARGET",
+          message: "Referenced analysis target_id does not exist",
+        };
+      }
+      return { valid: true, canonicalTargetId: String(row.id) };
+    }
+
+    if (missionId === "read_news") {
+      if (!targetId || targetId.length > 512) {
+        return {
+          valid: false,
+          code: "INVALID_MISSION_TARGET",
+          message: "read_news requires a valid news article target_id",
+        };
+      }
+      const row = await db.get(
+        `SELECT id, url FROM ${p}news_articles WHERE CAST(id AS TEXT) = :tid OR url = :tid LIMIT 1`,
+        { ":tid": targetId }
+      );
+      if (!row) {
+        return {
+          valid: false,
+          code: "INVALID_MISSION_TARGET",
+          message: "Referenced news article target_id does not exist",
+        };
+      }
+      return {
+        valid: true,
+        canonicalTargetId: String(row.id),
+        alternateTargetId: String(row.url || ""),
+      };
+    }
+
+    if (missionId === "visit_market") {
+      if (!targetId) {
+        return {
+          valid: false,
+          code: "INVALID_MISSION_TARGET",
+          message: "visit_market requires a valid market asset target_id",
+        };
+      }
+      const canonical = normalizeMarketTargetSymbol(targetId);
+      if (!canonical) {
+        return {
+          valid: false,
+          code: "INVALID_MISSION_TARGET",
+          message: "Referenced market symbol does not exist in authoritative catalog",
+        };
+      }
+      return {
+        valid: true,
+        canonicalTargetId: canonical,
+        alternateTargetId: targetId.toUpperCase(),
+      };
+    }
+
+    return {
+      valid: false,
+      code: "INVALID_MISSION_TARGET",
+      message: "Unsupported mission target validation",
+    };
+  }
+
+  async function verifyMissionCompletionEvidence(db, { userId, missionId, targetId, targetCheck, nowSec }) {
+    assertPublicDbProxyEnforced(db, "verifyMissionCompletionEvidence");
+    const uid = String(userId);
+    const effectiveNowSec = Number.isFinite(Number(nowSec)) ? Math.floor(Number(nowSec)) : Math.floor(Date.now() / 1000);
+    const todayStr = getTehranDateString(effectiveNowSec * 1000);
+    const weekStartStr = getTehranWeekStart(todayStr);
+    const dayStartSec = getTehranDateStartEpochSec(todayStr);
+    const weekStartSec = getTehranDateStartEpochSec(weekStartStr);
+    const weeklyPeriodKey = `weekly:${weekStartStr}`;
+
+    if (missionId === "daily_login") {
+      const existingUser = await db.get(
+        `SELECT telegram_id, mini_app_opened_at FROM ${p}users WHERE telegram_id = :uid`,
+        { ":uid": uid }
+      );
+      const openedAtSec = Number(existingUser?.mini_app_opened_at || 0);
+      if (
+        !existingUser ||
+        openedAtSec <= 0 ||
+        openedAtSec < dayStartSec ||
+        openedAtSec > effectiveNowSec + 60 ||
+        getTehranDateString(openedAtSec * 1000) !== todayStr
+      ) {
+        return {
+          ok: false,
+          code: "MISSION_EVIDENCE_REQUIRED",
+          message: "Daily login requires an active Mini App bootstrap session today (Asia/Tehran)",
+        };
+      }
+      return { ok: true };
+    }
+
+    if (missionId === "read_analysis") {
+      const hasEv = await privilegedGateway.hasMissionActionEvidence({
+        userId: uid,
+        missionId: "read_analysis",
+        targetId: targetCheck.canonicalTargetId,
+        periodKey: weeklyPeriodKey,
+        minCreatedAt: weekStartSec,
+        nowSec: effectiveNowSec,
+      });
+      if (!hasEv) {
+        return {
+          ok: false,
+          code: "MISSION_EVIDENCE_REQUIRED",
+          message: "Analysis must be opened and viewed during the current Tehran week before claiming mission reward",
+        };
+      }
+      return { ok: true };
+    }
+
+    if (missionId === "read_news") {
+      const hasPrimary = await privilegedGateway.hasMissionActionEvidence({
+        userId: uid,
+        missionId: "read_news",
+        targetId: targetCheck.canonicalTargetId,
+        periodKey: weeklyPeriodKey,
+        minCreatedAt: weekStartSec,
+        nowSec: effectiveNowSec,
+      });
+      const hasAlt = !hasPrimary && targetCheck.alternateTargetId
+        ? await privilegedGateway.hasMissionActionEvidence({
+            userId: uid,
+            missionId: "read_news",
+            targetId: targetCheck.alternateTargetId,
+            periodKey: weeklyPeriodKey,
+            minCreatedAt: weekStartSec,
+            nowSec: effectiveNowSec,
+          })
+        : false;
+      if (!hasPrimary && !hasAlt) {
+        return {
+          ok: false,
+          code: "MISSION_EVIDENCE_REQUIRED",
+          message: "News article view must be recorded during the current Tehran week before claiming mission reward",
+        };
+      }
+      return { ok: true };
+    }
+
+    if (missionId === "visit_market") {
+      const hasPrimary = await privilegedGateway.hasMissionActionEvidence({
+        userId: uid,
+        missionId: "visit_market",
+        targetId: targetCheck.canonicalTargetId,
+        periodKey: weeklyPeriodKey,
+        minCreatedAt: weekStartSec,
+        nowSec: effectiveNowSec,
+      });
+      const hasAlt = !hasPrimary && targetCheck.alternateTargetId
+        ? await privilegedGateway.hasMissionActionEvidence({
+            userId: uid,
+            missionId: "visit_market",
+            targetId: targetCheck.alternateTargetId,
+            periodKey: weeklyPeriodKey,
+            minCreatedAt: weekStartSec,
+            nowSec: effectiveNowSec,
+          })
+        : false;
+      if (!hasPrimary && !hasAlt) {
+        return {
+          ok: false,
+          code: "MISSION_EVIDENCE_REQUIRED",
+          message: "Market asset detail must be resolved during the current Tehran week before claiming mission reward",
+        };
+      }
+      return { ok: true };
+    }
+
+    if (missionId === "check_calendar") {
+      const hasEv = await privilegedGateway.hasMissionActionEvidence({
+        userId: uid,
+        missionId: "check_calendar",
+        targetId: "calendar",
+        periodKey: weeklyPeriodKey,
+        minCreatedAt: weekStartSec,
+        nowSec: effectiveNowSec,
+      });
+      if (hasEv) {
+        return { ok: true };
+      }
+      const reminderRow = await db
+        .get(
+          `SELECT id FROM ${p}calendar_reminders
+           WHERE user_id = :uid AND created_at >= :minCreated AND created_at <= :maxCreated
+           LIMIT 1`,
+          { ":uid": uid, ":minCreated": weekStartSec, ":maxCreated": effectiveNowSec + 60 }
+        )
+        .catch(() => null);
+      if (reminderRow && reminderRow.id) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        code: "MISSION_EVIDENCE_REQUIRED",
+        message: "Calendar interaction must be recorded during the current Tehran week before claiming mission reward",
+      };
+    }
+
+    return {
+      ok: false,
+      code: "MISSION_EVIDENCE_REQUIRED",
+      message: "Server-side mission completion evidence is required",
+    };
+  }
+
+  async function ensureUserRecord(db, userObj, options = {}) {
     assertPublicDbProxyEnforced(db, "ensureUserRecord");
     const uid = String(userObj.id || userObj.telegram_id || userObj.user_id);
     const username = userObj.username ? String(userObj.username).trim() : null;
     const firstName = userObj.first_name ? String(userObj.first_name).trim() : null;
     const lastName = userObj.last_name ? String(userObj.last_name).trim() : null;
     const lang = userObj.lang === "en" || userObj.language_code === "en" ? "en" : "fa";
+    const nowSec = options.nowSec !== undefined && Number.isFinite(Number(options.nowSec))
+      ? Math.floor(Number(options.nowSec))
+      : Math.floor(Date.now() / 1000);
+    const markMiniAppOpened = Boolean(options.markMiniAppOpened);
 
-    await db.run(
-      `INSERT INTO ${p}users (telegram_id, username, first_name, last_name, lang, last_active_at, mini_app_opened_at)
-       VALUES (:uid, :un, :fn, :ln, :lang, unixepoch(), unixepoch())
-       ON CONFLICT(telegram_id) DO UPDATE SET
-         username = COALESCE(:un, ${p}users.username),
-         first_name = COALESCE(:fn, ${p}users.first_name),
-         last_name = COALESCE(:ln, ${p}users.last_name),
-         last_active_at = unixepoch(),
-         mini_app_opened_at = COALESCE(${p}users.mini_app_opened_at, unixepoch())`,
-      {
-        ":uid": uid,
-        ":un": username,
-        ":fn": firstName,
-        ":ln": lastName,
-        ":lang": lang,
-      }
-    );
+    if (markMiniAppOpened) {
+      await db.run(
+        `INSERT INTO ${p}users (telegram_id, username, first_name, last_name, lang, last_active_at, mini_app_opened_at)
+         VALUES (:uid, :un, :fn, :ln, :lang, :nowSec, :nowSec)
+         ON CONFLICT(telegram_id) DO UPDATE SET
+           username = COALESCE(:un, ${p}users.username),
+           first_name = COALESCE(:fn, ${p}users.first_name),
+           last_name = COALESCE(:ln, ${p}users.last_name),
+           last_active_at = :nowSec,
+           mini_app_opened_at = :nowSec`,
+        {
+          ":uid": uid,
+          ":un": username,
+          ":fn": firstName,
+          ":ln": lastName,
+          ":lang": lang,
+          ":nowSec": nowSec,
+        }
+      );
+    } else {
+      await db.run(
+        `INSERT INTO ${p}users (telegram_id, username, first_name, last_name, lang, last_active_at, mini_app_opened_at)
+         VALUES (:uid, :un, :fn, :ln, :lang, :nowSec, NULL)
+         ON CONFLICT(telegram_id) DO UPDATE SET
+           username = COALESCE(:un, ${p}users.username),
+           first_name = COALESCE(:fn, ${p}users.first_name),
+           last_name = COALESCE(:ln, ${p}users.last_name),
+           last_active_at = :nowSec`,
+        {
+          ":uid": uid,
+          ":un": username,
+          ":fn": firstName,
+          ":ln": lastName,
+          ":lang": lang,
+          ":nowSec": nowSec,
+        }
+      );
+    }
 
     return await db.get(
       `SELECT telegram_id, username, first_name, last_name, lang, channel_joined, is_premium, created_at, updated_at
        FROM ${p}users WHERE telegram_id = :uid`,
       { ":uid": uid }
     );
+  }
+
+  async function buildUserBootstrapPayload(db, userRow, isAdmin, extra = {}) {
+    assertPublicDbProxyEnforced(db, "buildUserBootstrapPayload");
+    const uid = String(userRow.telegram_id);
+    const wlRows = await db.all(
+      `SELECT symbol FROM ${p}watchlist_items WHERE user_id = :uid ORDER BY position ASC, id ASC`,
+      { ":uid": uid }
+    );
+    const watchlist = (wlRows || []).map((r) => String(r.symbol).toUpperCase());
+
+    const vipRow = await db.get(
+      `SELECT membership_level, membership_status FROM ${p}membership_users WHERE telegram_id = :uid`,
+      { ":uid": uid }
+    );
+    const isVipMember = Boolean(
+      vipRow &&
+        (vipRow.membership_status === "ACTIVE" || vipRow.membership_status === "APPROVED") &&
+        vipRow.membership_level &&
+        vipRow.membership_level !== "FREE" &&
+        vipRow.membership_level !== "NORMAL"
+    );
+    const isPremium = Number(userRow.is_premium || 0) === 1 || isVipMember;
+    const channelJoined = Number(userRow.channel_joined || 0) === 1;
+    const adminFlag = Boolean(isAdmin);
+    const bal = await getBalance(db, uid, { prefix: p });
+    const walletBalance = Number(bal?.balance || 0);
+
+    return {
+      status: "success",
+      user: {
+        id: userRow.telegram_id,
+        user_id: userRow.telegram_id,
+        telegram_id: userRow.telegram_id,
+        username: userRow.username,
+        first_name: userRow.first_name,
+        last_name: userRow.last_name,
+        lang: userRow.lang || "fa",
+        channel_joined: channelJoined,
+        is_premium: isPremium,
+        is_admin: adminFlag,
+        beta_popup_seen: true,
+      },
+      watchlist,
+      channel_joined: channelJoined,
+      is_admin: adminFlag,
+      is_premium: isPremium,
+      wallet_balance: walletBalance,
+      wallet_changed: false,
+      ...extra,
+    };
   }
 
   return Object.freeze({
@@ -244,13 +815,18 @@ export function createCoreEndpointHandlers({
       );
       const isNewUser = !existingBefore;
 
-      const userRow = await ensureUserRecord(ctx.db, {
-        id: uid,
-        username: body.username ?? ctx.user.username,
-        first_name: body.first_name ?? ctx.user.first_name,
-        last_name: body.last_name ?? ctx.user.last_name,
-        lang: body.lang ?? ctx.user.language_code,
-      });
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const userRow = await ensureUserRecord(
+        ctx.db,
+        {
+          id: uid,
+          username: body.username ?? ctx.user.username,
+          first_name: body.first_name ?? ctx.user.first_name,
+          last_name: body.last_name ?? ctx.user.last_name,
+          lang: body.lang ?? ctx.user.language_code,
+        },
+        { markMiniAppOpened: true, nowSec }
+      );
 
       // Anti-abuse Referral Attribution on first bootstrap
       let referralAttributed = false;
@@ -280,52 +856,21 @@ export function createCoreEndpointHandlers({
         }
       }
 
-      // Load watchlist symbols
-      const wlRows = await ctx.db.all(
-        `SELECT symbol FROM ${p}watchlist_items WHERE user_id = :uid ORDER BY position ASC, id ASC`,
-        { ":uid": uid }
-      );
-      const watchlist = (wlRows || []).map((r) => String(r.symbol).toUpperCase());
-
-      return ctx.json({
-        status: "success",
-        user: {
-          user_id: userRow.telegram_id,
-          telegram_id: userRow.telegram_id,
-          username: userRow.username,
-          first_name: userRow.first_name,
-          last_name: userRow.last_name,
-          lang: userRow.lang || "fa",
-          channel_joined: Number(userRow.channel_joined || 0) === 1,
-          is_premium: Number(userRow.is_premium || 0) === 1,
-        },
-        watchlist,
+      const payload = await buildUserBootstrapPayload(ctx.db, userRow, ctx.isAdmin, {
         referral_attributed: referralAttributed,
       });
+      return ctx.json(payload);
     },
 
     async handleGetMe(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/users/me");
-      const uid = String(ctx.user.id);
-      const userRow = await ensureUserRecord(ctx.db, ctx.user);
-      const wlRows = await ctx.db.all(
-        `SELECT symbol FROM ${p}watchlist_items WHERE user_id = :uid ORDER BY position ASC, id ASC`,
-        { ":uid": uid }
-      );
-      return ctx.json({
-        status: "success",
-        user: {
-          user_id: userRow.telegram_id,
-          telegram_id: userRow.telegram_id,
-          username: userRow.username,
-          first_name: userRow.first_name,
-          last_name: userRow.last_name,
-          lang: userRow.lang || "fa",
-          channel_joined: Number(userRow.channel_joined || 0) === 1,
-          is_premium: Number(userRow.is_premium || 0) === 1,
-        },
-        watchlist: (wlRows || []).map((r) => String(r.symbol).toUpperCase()),
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const userRow = await ensureUserRecord(ctx.db, ctx.user, {
+        markMiniAppOpened: true,
+        nowSec,
       });
+      const payload = await buildUserBootstrapPayload(ctx.db, userRow, ctx.isAdmin);
+      return ctx.json(payload);
     },
 
     async handleUpdateUserSettings(ctx) {
@@ -379,54 +924,206 @@ export function createCoreEndpointHandlers({
       const uid = String(ctx.user.id);
       await ensureUserRecord(ctx.db, ctx.user);
 
-      if (ctx.body?.channel_joined === true || ctx.query.get("simulate_join") === "1") {
-        await ctx.db.run(
-          `UPDATE ${p}users SET channel_joined = 1, channel_verified_at = unixepoch() WHERE telegram_id = :uid`,
-          { ":uid": uid }
-        );
+      const targetChannel = requiredChannel.startsWith("@")
+        ? requiredChannel
+        : `@${requiredChannel}`;
 
-        // Settle pending referral reward if this user was invited and hadn't verified channel join yet
-        const pendingRef = await ctx.db.get(
-          `SELECT id, inviter_id, rewarded FROM ${p}referrals WHERE invitee_id = :uid LIMIT 1`,
+      const existingRow = await ctx.db.get(
+        `SELECT channel_joined FROM ${p}users WHERE telegram_id = :uid`,
+        { ":uid": uid }
+      );
+
+      // Fail closed: never initialize `joined` from DB state or client parameters.
+      // Only a live, valid Telegram getChatMember response may establish joined = true.
+      if (!apiClient || typeof apiClient.getChatMember !== "function") {
+        return ctx.json(
+          {
+            status: "error",
+            code: "MEMBERSHIP_VERIFICATION_UNAVAILABLE",
+            message: "Channel membership verification is temporarily unavailable",
+            channel_joined: false,
+            joined: false,
+            verified: false,
+            from_db: false,
+            required_channel: targetChannel,
+          },
+          503
+        );
+      }
+
+      let memberRes;
+      try {
+        const numericUserId = Number(uid);
+        memberRes = await apiClient.getChatMember({
+          chat_id: targetChannel,
+          user_id: Number.isSafeInteger(numericUserId) && numericUserId > 0 ? numericUserId : uid,
+        });
+      } catch {
+        return ctx.json(
+          {
+            status: "error",
+            code: "MEMBERSHIP_VERIFICATION_FAILED",
+            message: "Unable to verify channel membership with Telegram at this time",
+            channel_joined: false,
+            joined: false,
+            verified: false,
+            from_db: false,
+            required_channel: targetChannel,
+          },
+          502
+        );
+      }
+
+      const rawStatus = memberRes && typeof memberRes === "object"
+        ? (memberRes.status ?? memberRes.result?.status)
+        : "";
+      const status = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
+      const validStatuses = new Set([
+        "creator",
+        "administrator",
+        "member",
+        "restricted",
+        "left",
+        "kicked",
+      ]);
+
+      if (!validStatuses.has(status)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "MEMBERSHIP_VERIFICATION_FAILED",
+            message: "Malformed or unrecognized membership status from Telegram",
+            channel_joined: false,
+            joined: false,
+            verified: false,
+            from_db: false,
+            required_channel: targetChannel,
+          },
+          502
+        );
+      }
+
+      const isMemberFlag = Boolean(memberRes?.is_member ?? memberRes?.result?.is_member);
+      const apiConfirmedMember =
+        status === "creator" ||
+        status === "administrator" ||
+        status === "member" ||
+        (status === "restricted" && isMemberFlag);
+
+      let joined = false;
+      if (apiConfirmedMember) {
+        const upd = await ctx.db.run(
+          `UPDATE ${p}users
+           SET channel_joined = 1,
+               channel_verified_at = COALESCE(channel_verified_at, unixepoch()),
+               updated_at = unixepoch()
+           WHERE telegram_id = :uid`,
           { ":uid": uid }
         );
-        if (pendingRef && Number(pendingRef.rewarded) === 0) {
-          const pairHash = await computeSha256Hex(`${pendingRef.inviter_id}:${uid}`);
+        if (Number(upd?.rowsAffected || 0) === 1) {
+          joined = true;
+        }
+      } else {
+        joined = false;
+        if (Number(existingRow?.channel_joined || 0) === 1) {
           await ctx.db.run(
-            `INSERT OR IGNORE INTO ${p}claimed_referral_pairs (pair_hash, claim_type, created_at)
-             VALUES (:ph, 'pair', unixepoch())`,
-            { ":ph": pairHash }
-          );
-          await creditTokens(
-            ctx.db,
-            {
-              userId: String(pendingRef.inviter_id),
-              amount: 50,
-              txType: "referral",
-              refId: `referral:${pendingRef.inviter_id}:${uid}`,
-              description: `Referral reward for invitee ${uid}`,
-              source: "referral_engine",
-            },
-            { prefix: p }
-          );
-          await ctx.db.run(
-            `UPDATE ${p}referrals SET channel_verified = 1, rewarded = 1, status = 'active', updated_at = unixepoch()
-             WHERE id = :id`,
-            { ":id": pendingRef.id }
+            `UPDATE ${p}users SET channel_joined = 0, updated_at = unixepoch() WHERE telegram_id = :uid`,
+            { ":uid": uid }
           );
         }
       }
 
-      const row = await ctx.db.get(
-        `SELECT channel_joined FROM ${p}users WHERE telegram_id = :uid`,
-        { ":uid": uid }
-      );
-      const joined = Number(row?.channel_joined || 0) === 1;
+      if (joined) {
+        // Settle pending referral reward only after live server-verified channel membership
+        const pendingRef = await ctx.db.get(
+          `SELECT id, inviter_id, rewarded FROM ${p}referrals WHERE invitee_id = :uid AND rewarded = 0 LIMIT 1`,
+          { ":uid": uid }
+        );
+        if (pendingRef && Number(pendingRef.rewarded) === 0) {
+          const emergencyCtrl = await ctx.db
+            .get(
+              `SELECT disable_referral_rewards, disable_reward_engine
+               FROM ${p}reward_emergency_controls WHERE id = 1`
+            )
+            .catch(() => null);
+          const referralRewardsDisabled =
+            Number(emergencyCtrl?.disable_referral_rewards || 0) === 1 ||
+            Number(emergencyCtrl?.disable_reward_engine || 0) === 1;
+
+          if (referralRewardsDisabled) {
+            await ctx.db.run(
+              `UPDATE ${p}referrals
+               SET channel_verified = 1, updated_at = unixepoch()
+               WHERE id = :id AND rewarded = 0`,
+              { ":id": pendingRef.id }
+            );
+          } else {
+            const interruptStage = ctx.simulateReferralInterruption || ctx.body?.__test_interrupt_referral || null;
+
+            // Step 1: Record channel verification without prematurely locking rewarded = 1
+            await ctx.db.run(
+              `UPDATE ${p}referrals
+               SET channel_verified = 1, status = 'verified', updated_at = unixepoch()
+               WHERE id = :id AND rewarded = 0`,
+              { ":id": pendingRef.id }
+            );
+
+            if (interruptStage === "before_credit_tokens") {
+              throw new Error("REFERRAL_INTERRUPTED_BEFORE_CREDIT_TOKENS");
+            }
+
+            // Step 2: Credit inviter in immutable ledger (idempotent on UNIQUE ref_id)
+            await creditTokens(
+              ctx.db,
+              {
+                userId: String(pendingRef.inviter_id),
+                amount: 50,
+                txType: "referral",
+                refId: `referral:${pendingRef.inviter_id}:${uid}`,
+                description: `Referral reward for invitee ${uid}`,
+                source: "referral_engine",
+              },
+              { prefix: p }
+            );
+
+            if (interruptStage === "after_credit_tokens") {
+              throw new Error("REFERRAL_INTERRUPTED_AFTER_CREDIT_TOKENS");
+            }
+
+            // Step 3: Record permanent anti-abuse pair hash
+            const pairHash = await computeSha256Hex(`${pendingRef.inviter_id}:${uid}`);
+            await ctx.db.run(
+              `INSERT OR IGNORE INTO ${p}claimed_referral_pairs (pair_hash, claim_type, created_at)
+               VALUES (:ph, 'pair', unixepoch())`,
+              { ":ph": pairHash }
+            );
+
+            if (interruptStage === "before_mark_rewarded") {
+              throw new Error("REFERRAL_INTERRUPTED_BEFORE_MARK_REWARDED");
+            }
+
+            // Step 4: Finalize referral row as rewarded = 1
+            await ctx.db.run(
+              `UPDATE ${p}referrals
+               SET channel_verified = 1, rewarded = 1, status = 'active', updated_at = unixepoch()
+               WHERE id = :id AND rewarded = 0`,
+              { ":id": pendingRef.id }
+            );
+
+            if (interruptStage === "after_mark_rewarded") {
+              throw new Error("REFERRAL_INTERRUPTED_AFTER_MARK_REWARDED");
+            }
+          }
+        }
+      }
+
       return ctx.json({
         status: "success",
+        channel_joined: joined,
         joined,
-        from_db: true,
-        required_channel: requiredChannel,
+        verified: true,
+        from_db: false,
+        required_channel: targetChannel,
       });
     },
 
@@ -553,9 +1250,32 @@ export function createCoreEndpointHandlers({
     async handleClaimDailyCheckin(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/wallet/claim");
       const uid = String(ctx.user.id);
-      await ensureUserRecord(ctx.db, ctx.user);
 
-      const claimDate = ctx.body?.claim_date || new Date().toISOString().slice(0, 10);
+      const emergencyCtrl = await ctx.db
+        .get(
+          `SELECT disable_reward_engine
+           FROM ${p}reward_emergency_controls WHERE id = 1`
+        )
+        .catch(() => null);
+      if (Number(emergencyCtrl?.disable_reward_engine || 0) === 1) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "DAILY_DISABLED",
+            message: "Daily check-in rewards are temporarily disabled",
+          },
+          403
+        );
+      }
+
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+
+      // Strictly derive claimDate from server clock in Asia/Tehran; never trust ctx.body.claim_date
+      const claimDate = getTehranDateString(nowMs);
+      const yesterdayDate = getPreviousCalendarDateString(claimDate);
+
       const existingStreak = await ctx.db.get(
         `SELECT streak_day, last_claim_date, cycle_count FROM ${p}daily_checkin_streaks WHERE user_id = :uid`,
         { ":uid": uid }
@@ -565,20 +1285,23 @@ export function createCoreEndpointHandlers({
       if (existingStreak) {
         if (existingStreak.last_claim_date === claimDate) {
           nextStreakDay = Number(existingStreak.streak_day || 1);
-        } else {
+        } else if (existingStreak.last_claim_date === yesterdayDate) {
           nextStreakDay = (Number(existingStreak.streak_day || 0) % 7) + 1;
+        } else {
+          nextStreakDay = 1;
         }
       }
 
       const baseReward = 10;
       const bonusReward = nextStreakDay === 7 ? 40 : 0;
+      const totalReward = baseReward + bonusReward;
 
       const result = await claimDailyCheckin(
         ctx.db,
         {
           userId: uid,
+          dayDate: claimDate,
           claimDate,
-          streakDay: nextStreakDay,
           baseReward,
           bonusReward,
         },
@@ -590,10 +1313,13 @@ export function createCoreEndpointHandlers({
         status: "success",
         claimed: !alreadyClaimed,
         already_claimed: alreadyClaimed,
-        reward: alreadyClaimed ? 0 : 10,
+        reward: alreadyClaimed ? 0 : totalReward,
+        base_reward: baseReward,
+        bonus_reward: alreadyClaimed ? 0 : bonusReward,
         balance: result.balance,
         seq: result.seq,
-        streak_day: result.streak?.streak_day ?? nextStreakDay,
+        streak_day: Number(result.streak?.streak_day ?? nextStreakDay),
+        cycle_count: Number(result.streak?.cycle_count ?? existingStreak?.cycle_count ?? 0),
         claim_date: claimDate,
       });
     },
@@ -602,13 +1328,135 @@ export function createCoreEndpointHandlers({
       assertPublicDbProxyEnforced(ctx.db, "POST /api/wallet/mission/complete");
       const uid = String(ctx.user.id);
       const missionId = String(ctx.body?.mission_id || ctx.body?.mission_type || "").trim();
+      const targetId = String(ctx.body?.target_id || "").trim();
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+
       if (!missionId) {
         return ctx.json({ status: "error", code: "MISSING_MISSION_ID", message: "mission_id is required" }, 400);
       }
 
-      await ensureUserRecord(ctx.db, ctx.user);
-      const rewardAmount = Number(ctx.body?.reward_amount || 25);
-      const periodKey = ctx.body?.period_key || null;
+      const emergencyCtrl = await ctx.db
+        .get(
+          `SELECT disable_mission_rewards, disable_reward_engine
+           FROM ${p}reward_emergency_controls WHERE id = 1`
+        )
+        .catch(() => null);
+      if (
+        Number(emergencyCtrl?.disable_mission_rewards || 0) === 1 ||
+        Number(emergencyCtrl?.disable_reward_engine || 0) === 1
+      ) {
+        return ctx.json(
+          { status: "error", code: "MISSION_DISABLED", message: "Mission rewards are temporarily disabled" },
+          403
+        );
+      }
+
+      const missionDef = await resolveAuthoritativeMission(ctx.db, missionId);
+      if (!missionDef.found) {
+        return ctx.json(
+          { status: "error", code: "UNKNOWN_MISSION", message: "Unknown or unsupported mission_id" },
+          422
+        );
+      }
+      if (!missionDef.enabled) {
+        return ctx.json(
+          { status: "error", code: "MISSION_DISABLED", message: "Mission is currently disabled" },
+          403
+        );
+      }
+
+      const targetCheck = await validateMissionTarget(ctx.db, missionId, targetId);
+      if (!targetCheck.valid) {
+        return ctx.json(
+          {
+            status: "error",
+            code: targetCheck.code || "INVALID_MISSION_TARGET",
+            message: targetCheck.message || "Invalid or missing mission target_id",
+          },
+          422
+        );
+      }
+
+      if (missionDef.requiresEventToken) {
+        const rawEventToken = String(ctx.body?.event_token || "").trim();
+        const tokenCheck = await privilegedGateway.verifyAndConsumeMissionEventToken(rawEventToken, {
+          userId: uid,
+          missionId,
+          targetId,
+          nowSec,
+        });
+        if (!tokenCheck.ok) {
+          const reasonMap = {
+            MISSING_TOKEN: { code: "MISSING_EVENT_TOKEN", message: "Missing mission event_token" },
+            TOKEN_ALREADY_CONSUMED: { code: "REPLAYED_EVENT_TOKEN", message: "Mission event_token has already been used" },
+            TOKEN_EXPIRED: { code: "EXPIRED_EVENT_TOKEN", message: "Mission event_token has expired" },
+            USER_MISMATCH: { code: "TOKEN_USER_MISMATCH", message: "event_token belongs to another user" },
+            MISSION_MISMATCH: { code: "TOKEN_MISSION_MISMATCH", message: "event_token was issued for a different mission" },
+            TARGET_MISMATCH: { code: "TOKEN_TARGET_MISMATCH", message: "event_token target_id mismatch" },
+            DWELL_TIME_NOT_MET: { code: "DWELL_TIME_NOT_MET", message: "Minimum mission dwell time not reached" },
+          };
+          const mapped = reasonMap[tokenCheck.reason] || {
+            code: "INVALID_EVENT_TOKEN",
+            message: "Invalid or forged mission event_token",
+          };
+          return ctx.json(
+            {
+              status: "error",
+              code: mapped.code,
+              message: mapped.message,
+            },
+            403
+          );
+        }
+      }
+
+      // Verify real server-side mission completion evidence BEFORE ensureUserRecord
+      // so daily_login checks pre-existing Mini App bootstrap state and action missions
+      // verify recorded server-side view/detail evidence.
+      const evidenceCheck = await verifyMissionCompletionEvidence(ctx.db, {
+        userId: uid,
+        missionId,
+        targetId,
+        targetCheck,
+        nowSec,
+      });
+      if (!evidenceCheck.ok) {
+        return ctx.json(
+          {
+            status: "error",
+            code: evidenceCheck.code || "MISSION_EVIDENCE_REQUIRED",
+            message: evidenceCheck.message || "Server-side mission completion evidence is required",
+          },
+          403
+        );
+      }
+
+      const userRow = await ensureUserRecord(ctx.db, ctx.user);
+      const vipRow = await ctx.db.get(
+        `SELECT membership_level, membership_status FROM ${p}membership_users WHERE telegram_id = :uid`,
+        { ":uid": uid }
+      );
+      const isVipMember = Boolean(
+        vipRow &&
+          (vipRow.membership_status === "ACTIVE" || vipRow.membership_status === "APPROVED") &&
+          vipRow.membership_level &&
+          vipRow.membership_level !== "FREE" &&
+          vipRow.membership_level !== "NORMAL"
+      );
+      const isPremium = Number(userRow?.is_premium || 0) === 1 || isVipMember;
+
+      // Authoritative server-side reward calculation: never trust client reward_amount
+      const rewardAmount = isPremium
+        ? Math.ceil(missionDef.tokenAmount * 1.5)
+        : missionDef.tokenAmount;
+      const rewardLabel = isPremium
+        ? `+${rewardAmount} AB (1.5x پریمیوم)`
+        : `+${rewardAmount} AB`;
+
+      const todayStr = getTehranDateString(nowMs);
+      const weekStartStr = getTehranWeekStart(todayStr);
+      const periodKey = missionDef.isWeekly ? `weekly:${weekStartStr}` : `daily:${todayStr}`;
 
       const res = await claimMissionReward(
         ctx.db,
@@ -617,19 +1465,35 @@ export function createCoreEndpointHandlers({
           missionId,
           rewardAmount,
           periodKey,
-          dailyDate: ctx.body?.daily_date || null,
-          weekStart: ctx.body?.week_start || null,
+          dailyDate: missionDef.isWeekly ? weekStartStr : todayStr,
+          weekStart: missionDef.isWeekly ? weekStartStr : null,
+          targetCount: missionDef.targetCount,
         },
         { prefix: p }
       );
 
+      const alreadyRewarded = Boolean(res.idempotent || res.alreadyRewarded);
+      const isNewCompletion = !alreadyRewarded;
+      const newBalance = Number(res.balance || 0);
+      const newTier = computeWalletTier(newBalance);
+
       return ctx.json({
         status: "success",
         mission_id: missionId,
-        already_rewarded: Boolean(res.idempotent || res.alreadyRewarded),
+        completed: true,
+        is_new_completion: isNewCompletion,
+        already_rewarded: alreadyRewarded,
+        progress_count: missionDef.targetCount,
+        target_count: missionDef.targetCount,
         reward_amount: rewardAmount,
-        balance: res.balance,
+        reward_label: rewardLabel,
+        new_balance: newBalance,
+        balance: newBalance,
+        new_tier: newTier,
         seq: res.seq,
+        period_key: periodKey,
+        daily_date: res.dailyDate,
+        week_start: missionDef.isWeekly ? weekStartStr : null,
       });
     },
 
@@ -953,6 +1817,76 @@ export function createCoreEndpointHandlers({
       );
       const created = await ctx.db.get(`SELECT * FROM ${p}analyses WHERE id = :id`, { ":id": id });
       return ctx.json({ status: "success", analysis: created, version: `${created.id}:${created.created_at}` });
+    },
+
+    async handleGetAnalysisDetail(ctx, analysisId) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/analyses/:id");
+      const cleanId = String(analysisId || "").trim();
+      if (!cleanId) {
+        return ctx.json({ status: "error", code: "MISSING_ANALYSIS_ID", message: "Analysis ID is required" }, 400);
+      }
+      const row = await ctx.db.get(
+        `SELECT * FROM ${p}analyses WHERE id = :id`,
+        { ":id": cleanId }
+      );
+      if (!row) {
+        return ctx.json({ status: "error", code: "ANALYSIS_NOT_FOUND", message: "Analysis not found" }, 404);
+      }
+      await ctx.db.run(
+        `UPDATE ${p}analyses SET views_count = COALESCE(views_count, 0) + 1 WHERE id = :id`,
+        { ":id": cleanId }
+      );
+      if (ctx.user?.id) {
+        const nowMs = resolveCurrentMs(ctx);
+        const nowSec = Math.floor(nowMs / 1000);
+        const weekStartStr = getTehranWeekStart(getTehranDateString(nowMs));
+        await privilegedGateway.recordMissionActionEvidence({
+          userId: String(ctx.user.id),
+          missionId: "read_analysis",
+          targetId: String(row.id),
+          periodKey: `weekly:${weekStartStr}`,
+          nowSec,
+        });
+      }
+      const updated = await ctx.db.get(`SELECT * FROM ${p}analyses WHERE id = :id`, { ":id": cleanId });
+      return ctx.json({ status: "success", analysis: updated || row });
+    },
+
+    async handleRecordAnalysisView(ctx, analysisId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/analyses/:id/view");
+      const cleanId = String(analysisId || "").trim();
+      if (!cleanId) {
+        return ctx.json({ status: "error", code: "MISSING_ANALYSIS_ID", message: "Analysis ID is required" }, 400);
+      }
+      const row = await ctx.db.get(
+        `SELECT id, views_count FROM ${p}analyses WHERE id = :id`,
+        { ":id": cleanId }
+      );
+      if (!row) {
+        return ctx.json({ status: "error", code: "ANALYSIS_NOT_FOUND", message: "Analysis not found" }, 404);
+      }
+      await ctx.db.run(
+        `UPDATE ${p}analyses SET views_count = COALESCE(views_count, 0) + 1 WHERE id = :id`,
+        { ":id": cleanId }
+      );
+      if (ctx.user?.id) {
+        const nowMs = resolveCurrentMs(ctx);
+        const nowSec = Math.floor(nowMs / 1000);
+        const weekStartStr = getTehranWeekStart(getTehranDateString(nowMs));
+        await privilegedGateway.recordMissionActionEvidence({
+          userId: String(ctx.user.id),
+          missionId: "read_analysis",
+          targetId: String(row.id),
+          periodKey: `weekly:${weekStartStr}`,
+          nowSec,
+        });
+      }
+      return ctx.json({
+        status: "success",
+        id: String(row.id),
+        views: Number(row.views_count || 0) + 1,
+        views_count: Number(row.views_count || 0) + 1,
+      });
     },
 
     // ── 10. Promo Campaigns & Admin Campaigns ────────────────────────────────
@@ -1292,6 +2226,80 @@ export function createCoreEndpointHandlers({
       return ctx.json(result);
     },
 
+    async handleGetNewsArticleDetail(ctx, articleIdOrUrl) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/farsi-news/:id");
+      const cleanTarget = String(articleIdOrUrl || ctx.query?.get("id") || ctx.query?.get("url") || "").trim();
+      if (!cleanTarget) {
+        return ctx.json({ status: "error", code: "MISSING_NEWS_ID", message: "News article ID or URL is required" }, 400);
+      }
+      const row = await ctx.db.get(
+        `SELECT * FROM ${p}news_articles WHERE CAST(id AS TEXT) = :tid OR url = :tid LIMIT 1`,
+        { ":tid": cleanTarget }
+      );
+      if (!row) {
+        return ctx.json({ status: "error", code: "NEWS_NOT_FOUND", message: "News article not found" }, 404);
+      }
+      if (ctx.user?.id) {
+        const nowMs = resolveCurrentMs(ctx);
+        const nowSec = Math.floor(nowMs / 1000);
+        const periodKey = `weekly:${getTehranWeekStart(getTehranDateString(nowMs))}`;
+        await privilegedGateway.recordMissionActionEvidence({
+          userId: String(ctx.user.id),
+          missionId: "read_news",
+          targetId: String(row.id),
+          periodKey,
+          nowSec,
+        });
+        if (row.url) {
+          await privilegedGateway.recordMissionActionEvidence({
+            userId: String(ctx.user.id),
+            missionId: "read_news",
+            targetId: String(row.url),
+            periodKey,
+            nowSec,
+          });
+        }
+      }
+      return ctx.json({ status: "success", article: row });
+    },
+
+    async handleRecordNewsArticleView(ctx, articleIdOrUrl) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/farsi-news/:id/view");
+      const cleanTarget = String(articleIdOrUrl || ctx.body?.id || ctx.body?.url || "").trim();
+      if (!cleanTarget) {
+        return ctx.json({ status: "error", code: "MISSING_NEWS_ID", message: "News article ID or URL is required" }, 400);
+      }
+      const row = await ctx.db.get(
+        `SELECT id, url, title FROM ${p}news_articles WHERE CAST(id AS TEXT) = :tid OR url = :tid LIMIT 1`,
+        { ":tid": cleanTarget }
+      );
+      if (!row) {
+        return ctx.json({ status: "error", code: "NEWS_NOT_FOUND", message: "News article not found" }, 404);
+      }
+      if (ctx.user?.id) {
+        const nowMs = resolveCurrentMs(ctx);
+        const nowSec = Math.floor(nowMs / 1000);
+        const periodKey = `weekly:${getTehranWeekStart(getTehranDateString(nowMs))}`;
+        await privilegedGateway.recordMissionActionEvidence({
+          userId: String(ctx.user.id),
+          missionId: "read_news",
+          targetId: String(row.id),
+          periodKey,
+          nowSec,
+        });
+        if (row.url) {
+          await privilegedGateway.recordMissionActionEvidence({
+            userId: String(ctx.user.id),
+            missionId: "read_news",
+            targetId: String(row.url),
+            periodKey,
+            nowSec,
+          });
+        }
+      }
+      return ctx.json({ status: "success", id: String(row.id), url: row.url, viewed: true });
+    },
+
     async handleAssistantLimits(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/assistant/limits");
       const result = await cloudflareBridge.getAssistantLimits(ctx.user.id);
@@ -1320,8 +2328,21 @@ export function createCoreEndpointHandlers({
       assertPublicDbProxyEnforced(ctx.db, "GET /api/charts/resolve");
       const symbol = ctx.query.get("symbol") || "BTC";
       const res = await cloudflareBridge.resolveChartSymbol(symbol);
-      if (!res.ok) {
-        return ctx.json(res, res.status || 400);
+      if (!res || !res.ok || res.status === "error") {
+        return ctx.json(res || { status: "error", code: "CHART_RESOLVE_FAILED" }, res?.status || 400);
+      }
+      const canonical = normalizeMarketTargetSymbol(symbol);
+      if (ctx.user?.id && canonical) {
+        const nowMs = resolveCurrentMs(ctx);
+        const nowSec = Math.floor(nowMs / 1000);
+        const periodKey = `weekly:${getTehranWeekStart(getTehranDateString(nowMs))}`;
+        await privilegedGateway.recordMissionActionEvidence({
+          userId: String(ctx.user.id),
+          missionId: "visit_market",
+          targetId: canonical,
+          periodKey,
+          nowSec,
+        });
       }
       return ctx.json(res);
     },
@@ -1329,7 +2350,371 @@ export function createCoreEndpointHandlers({
     async handleCalendarEvents(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/calendar/events");
       const res = await cloudflareBridge.getCalendarEvents();
+      if (!res || res.status === "error" || res.ok === false) {
+        return ctx.json(res || { status: "error", code: "CALENDAR_UNAVAILABLE" }, res?.httpStatus || 503);
+      }
+      if (ctx.user?.id) {
+        const nowMs = resolveCurrentMs(ctx);
+        const nowSec = Math.floor(nowMs / 1000);
+        const periodKey = `weekly:${getTehranWeekStart(getTehranDateString(nowMs))}`;
+        await privilegedGateway.recordMissionActionEvidence({
+          userId: String(ctx.user.id),
+          missionId: "check_calendar",
+          targetId: "calendar",
+          periodKey,
+          nowSec,
+        });
+      }
       return ctx.json(res);
+    },
+
+    async handleSystemStatus(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/system/status");
+      return ctx.json({
+        status: "ok",
+        maintenance: {
+          enabled: false,
+          title: "",
+          description: "",
+          progress: 0,
+        },
+      });
+    },
+
+    async handleMarketList(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/market");
+      const res = await cloudflareBridge.getMarketList();
+      return ctx.json(res);
+    },
+
+    async handleMarketOverview(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/market/overview");
+      const res = await cloudflareBridge.getMarketOverview();
+      return ctx.json(res);
+    },
+
+    async handleMarketPrices(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/market/prices");
+      const symbols = ctx.query.get("symbols") || "";
+      const res = await cloudflareBridge.getMarketPrices(symbols);
+      return ctx.json(res);
+    },
+
+    async handleMarketSinglePrice(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/market/price");
+      const symbol = String(ctx.query.get("symbol") || "BTC").trim().toUpperCase();
+      const res = await cloudflareBridge.getMarketPrices(symbol);
+      const price = res?.prices?.[symbol] ?? null;
+      const canonical = normalizeMarketTargetSymbol(symbol);
+      if (ctx.user?.id && canonical && res && res.status !== "error" && price !== null) {
+        const nowMs = resolveCurrentMs(ctx);
+        const nowSec = Math.floor(nowMs / 1000);
+        const periodKey = `weekly:${getTehranWeekStart(getTehranDateString(nowMs))}`;
+        await privilegedGateway.recordMissionActionEvidence({
+          userId: String(ctx.user.id),
+          missionId: "visit_market",
+          targetId: canonical,
+          periodKey,
+          nowSec,
+        });
+      }
+      return ctx.json({
+        status: "success",
+        symbol,
+        price,
+        priceUsd: price,
+      });
+    },
+
+    async handleMarketSearch(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/market/search");
+      const q = ctx.query.get("q") || ctx.query.get("query") || "";
+      const res = await cloudflareBridge.searchMarketCoins(q);
+      return ctx.json(res);
+    },
+
+    async handleForexList(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/forex");
+      const res = await cloudflareBridge.getForexPairs();
+      return ctx.json(res);
+    },
+
+    async handleSessionHeartbeat(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/sessions/heartbeat");
+      const uid = String(ctx.user.id);
+      await ensureUserRecord(ctx.db, ctx.user);
+      const countRow = await ctx.db.get(
+        `SELECT COUNT(*) AS cnt FROM ${p}users WHERE last_active_at >= unixepoch() - 360`
+      );
+      return ctx.json({
+        status: "success",
+        online_count: Math.max(1, Number(countRow?.cnt || 1)),
+        user_id: uid,
+      });
+    },
+
+    async handleSessionsOnline(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/sessions/online");
+      const countRow = await ctx.db.get(
+        `SELECT COUNT(*) AS cnt FROM ${p}users WHERE last_active_at >= unixepoch() - 360`
+      );
+      return ctx.json({
+        status: "success",
+        online_count: Math.max(1, Number(countRow?.cnt || 1)),
+      });
+    },
+
+    async handleUnreadNotificationsCount(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/notifications/unread-count");
+      const uid = String(ctx.user.id);
+      const unreadRow = await ctx.db.get(
+        `SELECT COUNT(*) AS cnt FROM ${p}notifications
+         WHERE user_id = :uid AND read_status = 0 AND deleted_at IS NULL`,
+        { ":uid": uid }
+      );
+      return ctx.json({
+        status: "success",
+        unread_count: Number(unreadRow?.cnt || 0),
+      });
+    },
+
+    async handleMarkAllNotificationsRead(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/notifications/read-all");
+      const uid = String(ctx.user.id);
+      await ctx.db.run(
+        `UPDATE ${p}notifications
+         SET read_status = 1, read_at = unixepoch()
+         WHERE user_id = :uid AND read_status = 0`,
+        { ":uid": uid }
+      );
+      return ctx.json({ status: "success", read_all: true });
+    },
+
+    async handleGetWalletMissions(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/wallet/missions");
+      const uid = String(ctx.user.id);
+      const nowMs = resolveCurrentMs(ctx);
+      const todayStr = getTehranDateString(nowMs);
+      const weekStartStr = getTehranWeekStart(todayStr);
+
+      const progressRows = await ctx.db.all(
+        `SELECT mission_id, progress_count, target_count, completed, rewarded, daily_date, week_start
+         FROM ${p}mission_progress
+         WHERE user_id = :uid AND (daily_date = :today OR daily_date = :week OR week_start = :week)
+         ORDER BY updated_at DESC, id DESC`,
+        { ":uid": uid, ":today": todayStr, ":week": weekStartStr }
+      );
+
+      const dailyProgress = new Map();
+      const weeklyProgress = new Map();
+      for (const r of progressRows || []) {
+        const mid = String(r.mission_id);
+        if (r.daily_date === todayStr && !dailyProgress.has(mid)) {
+          dailyProgress.set(mid, r);
+        }
+        if ((r.week_start === weekStartStr || r.daily_date === weekStartStr) && !weeklyProgress.has(mid)) {
+          weeklyProgress.set(mid, r);
+        }
+      }
+
+      const missions = [];
+      for (const missionId of Object.keys(AUTHORITATIVE_MISSION_CATALOG)) {
+        const def = await resolveAuthoritativeMission(ctx.db, missionId);
+        if (!def.found || !def.enabled) continue;
+        const row = def.isWeekly ? weeklyProgress.get(missionId) : dailyProgress.get(missionId);
+        const isCompleted = Boolean(row && Number(row.completed) === 1);
+        const isRewarded = Boolean(row && Number(row.rewarded) === 1);
+        const progressCount = row
+          ? Math.min(def.targetCount, Math.max(0, Number(row.progress_count || (isCompleted ? def.targetCount : 0))))
+          : 0;
+        missions.push({
+          id: missionId,
+          mission_id: missionId,
+          name: def.missionName,
+          title: def.missionName,
+          description: def.description,
+          reward: def.tokenAmount,
+          reward_amount: def.tokenAmount,
+          reward_label: `+${def.tokenAmount} AB`,
+          progress_count: progressCount,
+          target_count: def.targetCount,
+          completed: isCompleted,
+          rewarded: isRewarded,
+          trigger: def.trigger,
+          icon: def.icon,
+          is_weekly: def.isWeekly,
+          sort_order: def.sortOrder,
+        });
+      }
+
+      return ctx.json({
+        status: "success",
+        missions,
+      });
+    },
+
+    async handleIssueMissionToken(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/wallet/mission/issue-token");
+      const uid = String(ctx.user.id);
+      const missionId = String(ctx.body?.mission_id || ctx.body?.mission_type || "").trim();
+      const targetId = String(ctx.body?.target_id || "").trim();
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+
+      if (!missionId) {
+        return ctx.json({ status: "error", code: "MISSING_MISSION_ID", message: "mission_id is required" }, 400);
+      }
+
+      const emergencyCtrl = await ctx.db
+        .get(
+          `SELECT disable_mission_rewards, disable_reward_engine
+           FROM ${p}reward_emergency_controls WHERE id = 1`
+        )
+        .catch(() => null);
+      if (
+        Number(emergencyCtrl?.disable_mission_rewards || 0) === 1 ||
+        Number(emergencyCtrl?.disable_reward_engine || 0) === 1
+      ) {
+        return ctx.json(
+          { status: "error", code: "MISSION_DISABLED", message: "Mission rewards are temporarily disabled" },
+          403
+        );
+      }
+
+      const missionDef = await resolveAuthoritativeMission(ctx.db, missionId);
+      if (!missionDef.found) {
+        return ctx.json(
+          { status: "error", code: "UNKNOWN_MISSION", message: "Unknown or unsupported mission_id" },
+          422
+        );
+      }
+      if (!missionDef.enabled) {
+        return ctx.json(
+          { status: "error", code: "MISSION_DISABLED", message: "Mission is currently disabled" },
+          403
+        );
+      }
+      if (!missionDef.requiresEventToken) {
+        return ctx.json(
+          { status: "error", code: "NOT_ELIGIBLE", message: "Mission does not use event tokens" },
+          422
+        );
+      }
+
+      const targetCheck = await validateMissionTarget(ctx.db, missionId, targetId);
+      if (!targetCheck.valid) {
+        return ctx.json(
+          {
+            status: "error",
+            code: targetCheck.code || "INVALID_MISSION_TARGET",
+            message: targetCheck.message || "Invalid or missing mission target_id",
+          },
+          422
+        );
+      }
+
+      const issued = await privilegedGateway.issueMissionEventToken({
+        userId: uid,
+        missionId,
+        targetId,
+        minDurationSeconds: 0,
+        ttlSeconds: Math.floor(MISSION_TOKEN_TTL_MS / 1000),
+        nowSec,
+      });
+
+      return ctx.json({
+        status: "success",
+        mission_id: missionId,
+        target_id: targetId,
+        event_token: issued.token,
+        token: issued.token,
+        expires_in: Math.floor(MISSION_TOKEN_TTL_MS / 1000),
+        expires_at: issued.expiresAt,
+      });
+    },
+
+    async handleWheelStatus(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/wheel/status");
+      const uid = String(ctx.user.id);
+      const bal = await getBalance(ctx.db, uid, { prefix: p });
+      return ctx.json({
+        status: "success",
+        can_spin: true,
+        free_spins_remaining: 1,
+        balance: bal.balance,
+        segments: [],
+      });
+    },
+
+    async handleWheelHistory(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/wheel/history");
+      return ctx.json({
+        status: "success",
+        history: [],
+      });
+    },
+
+    async handleReferralLeaderboard(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/referrals/leaderboard");
+      return ctx.json({
+        status: "success",
+        leaderboard: [],
+      });
+    },
+
+    async handleSubmitMembershipRequest(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/membership/request");
+      const uid = String(ctx.user.id);
+      await ensureUserRecord(ctx.db, ctx.user);
+      const exchangeUid = String(ctx.body?.exchange_uid || ctx.body?.uid || "").trim();
+      if (!exchangeUid) {
+        return ctx.json({ status: "error", code: "MISSING_UID", message: "exchange_uid is required" }, 400);
+      }
+      const reqId = `mreq_${uid}_${Date.now()}`;
+      await ctx.db.run(
+        `INSERT INTO ${p}membership_requests (id, telegram_id, exchange_uid, status, created_at, updated_at)
+         VALUES (:id, :uid, :exuid, 'PENDING', unixepoch(), unixepoch())`,
+        { ":id": reqId, ":uid": uid, ":exuid": exchangeUid }
+      );
+      return ctx.json({
+        status: "success",
+        request_id: reqId,
+        membership_status: "PENDING",
+      });
+    },
+
+    async handleMembershipWelcomeShown(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/membership/welcome-shown");
+      return ctx.json({ status: "success", welcome_shown: true });
+    },
+
+    async handleAdvertisementsPopups(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/advertisements/popups");
+      return ctx.json({ status: "success", popups: [] });
+    },
+
+    async handleAdvertisementsRequiredChannels(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/advertisements/required-channels");
+      return ctx.json({ status: "success", channels: [] });
+    },
+
+    async handleGetContent(ctx, key) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/content/:key");
+      return ctx.json({ status: "success", key: String(key || ""), content: null });
+    },
+
+    async handleNotifDiagReport(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/notif-diag-report");
+      return ctx.json({ status: "success" });
+    },
+
+    async handleAdminIsAdmin(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/admin/is-admin");
+      return ctx.json({
+        status: "success",
+        is_admin: Boolean(ctx.isAdmin),
+        user_id: String(ctx.user.id),
+      });
     },
 
     // ── 15. Inbound S2S Endpoints (Cloudflare -> Telegram Serverless) ────────

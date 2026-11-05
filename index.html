@@ -168,12 +168,10 @@
     <link rel="stylesheet" href="wallet.css" media="print" onload="this.media='all'">
     <link rel="stylesheet" href="referral.css" media="print" onload="this.media='all'">
     <link rel="stylesheet" href="campaigns.css" media="print" onload="this.media='all'">
-    <!-- WARM-START: Preconnect to Worker API for faster first API call -->
-    <link rel="preconnect" href="https://amir-btc-assistant-api-production.amirkamari9939.workers.dev" crossorigin>
     <link rel="dns-prefetch" href="https://telegram.org">
     <!-- Build-time: prepare-pages.mjs replaces this with WORKER_API_URL if set -->
-    <!-- Fallback: Production Worker URL — ensures Cloudflare Pages GitHub Integration also works -->
-    <script>window.API_BASE = window.API_BASE || "https://amir-btc-assistant-api-production.amirkamari9939.workers.dev";</script>
+    <!-- Default: active Telegram Serverless origin (never hardcoded to blocked workers.dev) -->
+    <script>window.API_BASE = window.API_BASE || ((typeof location !== "undefined" && location.origin && location.origin !== "null") ? location.origin : "https://app8755978320.tgcloud.ai");</script>
 </head>
 <!-- #endregion -->
 <body>

@@ -17,8 +17,9 @@ export const DEFAULT_MAX_UPDATE_ATTEMPTS = 3;
 export const DEFAULT_SWEEP_BATCH_LIMIT = 25;
 export const MAX_SAFE_RETRY_AFTER_SECONDS = 31536000;
 export const RATE_LIMIT_RETRY_AFTER_PREFIX = "TELEGRAM_API_RATE_LIMIT:429:retry_after=";
-export const DEFAULT_REQUIRED_CHANNEL = "@AmirBTC";
-export const DEFAULT_WEBAPP_URL = "https://t.me/AmirBTCBot/app";
+export const DEFAULT_REQUIRED_CHANNEL = "@amir_BTC_2024";
+export const DEFAULT_WEBAPP_URL = "https://app8755978320.tgcloud.ai/";
+export const DEFAULT_MENU_BUTTON_TEXT = "OPEN App";
 
 const AMBIGUOUS_ERROR_PREFIX = "AMBIGUOUS_TELEGRAM_DELIVERY:";
 const PERMANENT_ERROR_PREFIX = "TELEGRAM_API_PERMANENT:";
@@ -1459,10 +1460,72 @@ async function handleAdminRecoverUpdateCommand({
 }
 
 /**
+ * Normalizes a required Telegram channel identifier to `@username` (or numeric chat_id).
+ */
+export function normalizeRequiredChannelHandle(requiredChannel = DEFAULT_REQUIRED_CHANNEL) {
+  const raw = String(requiredChannel || DEFAULT_REQUIRED_CHANNEL).trim();
+  if (!raw) return DEFAULT_REQUIRED_CHANNEL;
+  if (/^-?\d+$/.test(raw)) return raw;
+  return raw.startsWith("@") ? raw : `@${raw}`;
+}
+
+/**
+ * Builds the mandatory channel join-gate inline keyboard (`https://t.me/<channel>` + `check_join`).
+ */
+export function buildJoinGateReplyMarkup(requiredChannel = DEFAULT_REQUIRED_CHANNEL) {
+  const cleanChannel = normalizeRequiredChannelHandle(requiredChannel).replace(/^@/, "");
+  return {
+    inline_keyboard: [
+      [{ text: "📢 عضویت در کانال", url: `https://t.me/${cleanChannel}` }],
+      [{ text: "✅ عضو شدم — ورود به اپلیکیشن", callback_data: "check_join" }],
+    ],
+  };
+}
+
+/**
+ * Configures Telegram's native persistent Mini App launch button (`MenuButtonWebApp`)
+ * via `setChatMenuButton` without exposing the bot token.
+ * Best-effort and idempotent so it never interferes with update lease fencing.
+ */
+export async function syncMenuButton(
+  apiClient = nativeApi,
+  {
+    webAppUrl = DEFAULT_WEBAPP_URL,
+    text = DEFAULT_MENU_BUTTON_TEXT,
+    chatId = undefined,
+  } = {}
+) {
+  if (!apiClient || typeof apiClient.setChatMenuButton !== "function") {
+    return { ok: false, skipped: true, reason: "METHOD_NOT_AVAILABLE" };
+  }
+  const targetUrl = String(webAppUrl || DEFAULT_WEBAPP_URL).trim();
+  const buttonText = String(text || DEFAULT_MENU_BUTTON_TEXT).trim();
+  const params = {
+    menu_button: {
+      type: "web_app",
+      text: buttonText,
+      web_app: { url: targetUrl },
+    },
+  };
+  if (chatId !== undefined && chatId !== null && String(chatId).trim() !== "") {
+    params.chat_id = chatId;
+  }
+  try {
+    const res = await apiClient.setChatMenuButton(params);
+    if (res && typeof res === "object" && res.ok === false) {
+      return { ok: false, error: res.description || "SET_MENU_BUTTON_FAILED" };
+    }
+    return { ok: true, result: res, menu_button: params.menu_button };
+  } catch (err) {
+    return { ok: false, error: sanitizeErrorMessage(err) };
+  }
+}
+
+/**
  * Builds the `/start` inline keyboard and message payload matching AmirBTC's contract.
  */
-function buildStartMessageParams({ chatId, firstName, isJoined, requiredChannel, webAppUrl, startParam }) {
-  const cleanChannel = String(requiredChannel || DEFAULT_REQUIRED_CHANNEL).replace(/^@/, "");
+export function buildStartMessageParams({ chatId, firstName, isJoined, requiredChannel, webAppUrl, startParam }) {
+  const cleanChannel = normalizeRequiredChannelHandle(requiredChannel).replace(/^@/, "");
   let targetWebAppUrl = String(webAppUrl || DEFAULT_WEBAPP_URL);
   if (startParam) {
     const sep = targetWebAppUrl.includes("?") ? "&" : "?";
@@ -1473,12 +1536,7 @@ function buildStartMessageParams({ chatId, firstName, isJoined, requiredChannel,
     return {
       chat_id: chatId,
       text: `👋 به دستیار هوشمند امیر بی‌تی‌سی خوش آمدید!\n\n📌 برای استفاده از امکانات برنامه، ابتدا در کانال رسمی @${cleanChannel} عضو شوید.`,
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "📢 عضویت در کانال", url: `https://t.me/${cleanChannel}` }],
-          [{ text: "✅ عضو شدم — ورود به اپلیکیشن", callback_data: "check_join" }],
-        ],
-      },
+      reply_markup: buildJoinGateReplyMarkup(requiredChannel),
     };
   }
 
@@ -1587,6 +1645,7 @@ async function executeClaimedUpdateLogic({
   if (updateType === "message") {
     const chatId = message.chat.id;
     const isJoined = Number(userRow?.channel_joined || 0) === 1;
+    const cleanChannel = normalizeRequiredChannelHandle(requiredChannel).replace(/^@/, "");
 
     if (command === "/start") {
       const msgParams = buildStartMessageParams({
@@ -1610,6 +1669,9 @@ async function executeClaimedUpdateLogic({
         state,
         options,
       });
+      if (isJoined) {
+        await syncMenuButton(apiClient, { webAppUrl });
+      }
       return {
         handled: true,
         updateType: "message",
@@ -1633,10 +1695,14 @@ async function executeClaimedUpdateLogic({
         method: "sendMessage",
         params: {
           chat_id: chatId,
-          text: "📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و ورود به مینی‌اپ\n• /help — نمایش این راهنما\n• برای دریافت پاداش روزانه و مدیریت هشدارهای قیمت از دکمه مینی‌اپ استفاده کنید.",
-          reply_markup: {
-            inline_keyboard: [[{ text: "🚀 ورود به مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
-          },
+          text: isJoined
+            ? "📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و ورود به مینی‌اپ\n• /help — نمایش این راهنما\n• برای دریافت پاداش روزانه و مدیریت هشدارهای قیمت از دکمه مینی‌اپ استفاده کنید."
+            : `📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و بررسی عضویت\n• /help — نمایش این راهنما\n📌 برای ورود به مینی‌اپ، ابتدا در کانال رسمی @${cleanChannel} عضو شوید.`,
+          reply_markup: isJoined
+            ? {
+                inline_keyboard: [[{ text: "🚀 ورود به مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
+              }
+            : buildJoinGateReplyMarkup(requiredChannel),
         },
         state,
         options,
@@ -1646,6 +1712,7 @@ async function executeClaimedUpdateLogic({
         updateType: "message",
         command: "/help",
         userId: user.id,
+        channelJoined: isJoined,
       };
     }
 
@@ -1660,10 +1727,14 @@ async function executeClaimedUpdateLogic({
       method: "sendMessage",
       params: {
         chat_id: chatId,
-        text: "🤖 برای استفاده از امکانات دستیار هوشمند AmirBTC، از دستور /start یا دکمه زیر استفاده کنید:",
-        reply_markup: {
-          inline_keyboard: [[{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
-        },
+        text: isJoined
+          ? "🤖 برای استفاده از امکانات دستیار هوشمند AmirBTC، از دستور /start یا دکمه زیر استفاده کنید:"
+          : `📌 برای استفاده از امکانات دستیار هوشمند AmirBTC، ابتدا در کانال رسمی @${cleanChannel} عضو شوید:`,
+        reply_markup: isJoined
+          ? {
+              inline_keyboard: [[{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
+            }
+          : buildJoinGateReplyMarkup(requiredChannel),
       },
       state,
       options,
@@ -1674,6 +1745,7 @@ async function executeClaimedUpdateLogic({
       updateType: "message",
       command: "non_command_message",
       userId: user.id,
+      channelJoined: isJoined,
     };
   }
 
@@ -1682,6 +1754,7 @@ async function executeClaimedUpdateLogic({
   const cbData = String(callbackQuery.data || "").trim();
   const chatId = callbackQuery.message?.chat?.id ?? user.id;
   const messageId = callbackQuery.message?.message_id;
+  const targetChannel = normalizeRequiredChannelHandle(requiredChannel);
 
   if (cbData === "check_join") {
     let isMember = Number(userRow?.channel_joined || 0) === 1;
@@ -1689,7 +1762,7 @@ async function executeClaimedUpdateLogic({
       let apiConfirmedMember = false;
       try {
         const memberRes = await callReadOnlyTelegramBotApi(apiClient, "getChatMember", {
-          chat_id: requiredChannel,
+          chat_id: targetChannel,
           user_id: Number(user.id),
         });
         const status = memberRes?.status || memberRes?.result?.status || "";
@@ -1788,6 +1861,8 @@ async function executeClaimedUpdateLogic({
           options,
         });
       }
+
+      await syncMenuButton(apiClient, { webAppUrl });
     } else {
       await invokeFencedTelegramSideEffect({
         db,
@@ -1817,6 +1892,8 @@ async function executeClaimedUpdateLogic({
     };
   }
 
+  const isJoinedForCallback = Number(userRow?.channel_joined || 0) === 1;
+
   if (cbData === "nav_checkin") {
     await invokeFencedTelegramSideEffect({
       db,
@@ -1829,8 +1906,8 @@ async function executeClaimedUpdateLogic({
       method: "answerCallbackQuery",
       params: {
         callback_query_id: cbId,
-        text: "🎁 بخش پاداش روزانه",
-        show_alert: false,
+        text: isJoinedForCallback ? "🎁 بخش پاداش روزانه" : "❌ ابتدا عضو کانال رسمی شوید.",
+        show_alert: !isJoinedForCallback,
       },
       state,
       options,
@@ -1846,10 +1923,14 @@ async function executeClaimedUpdateLogic({
       method: "sendMessage",
       params: {
         chat_id: chatId,
-        text: "🎁 برای دریافت پاداش حضور روزانه (AB Token)، مینی‌اپ AmirBTC را باز کنید:",
-        reply_markup: {
-          inline_keyboard: [[{ text: "💎 ورود به بخش پاداش روزانه", web_app: { url: webAppUrl } }]],
-        },
+        text: isJoinedForCallback
+          ? "🎁 برای دریافت پاداش حضور روزانه (AB Token)، مینی‌اپ AmirBTC را باز کنید:"
+          : `📌 برای دسترسی به بخش پاداش روزانه، ابتدا در کانال رسمی @${targetChannel.replace(/^@/, "")} عضو شوید:`,
+        reply_markup: isJoinedForCallback
+          ? {
+              inline_keyboard: [[{ text: "💎 ورود به بخش پاداش روزانه", web_app: { url: webAppUrl } }]],
+            }
+          : buildJoinGateReplyMarkup(requiredChannel),
       },
       state,
       options,
@@ -1859,6 +1940,7 @@ async function executeClaimedUpdateLogic({
       updateType: "callback_query",
       callbackData: cbData,
       userId: user.id,
+      channelJoined: isJoinedForCallback,
     };
   }
 
@@ -1874,8 +1956,8 @@ async function executeClaimedUpdateLogic({
       method: "answerCallbackQuery",
       params: {
         callback_query_id: cbId,
-        text: "📊 واچ‌لیست بازار",
-        show_alert: false,
+        text: isJoinedForCallback ? "📊 واچ‌لیست بازار" : "❌ ابتدا عضو کانال رسمی شوید.",
+        show_alert: !isJoinedForCallback,
       },
       state,
       options,
@@ -1891,10 +1973,14 @@ async function executeClaimedUpdateLogic({
       method: "sendMessage",
       params: {
         chat_id: chatId,
-        text: "📊 واچ‌لیست لحظه‌ای ارزهای دیجیتال در مینی‌اپ AmirBTC فعال است:",
-        reply_markup: {
-          inline_keyboard: [[{ text: "📊 مشاهده واچ‌لیست", web_app: { url: webAppUrl } }]],
-        },
+        text: isJoinedForCallback
+          ? "📊 واچ‌لیست لحظه‌ای ارزهای دیجیتال در مینی‌اپ AmirBTC فعال است:"
+          : `📌 برای مشاهده واچ‌لیست بازار، ابتدا در کانال رسمی @${targetChannel.replace(/^@/, "")} عضو شوید:`,
+        reply_markup: isJoinedForCallback
+          ? {
+              inline_keyboard: [[{ text: "📊 مشاهده واچ‌لیست", web_app: { url: webAppUrl } }]],
+            }
+          : buildJoinGateReplyMarkup(requiredChannel),
       },
       state,
       options,
@@ -1904,6 +1990,7 @@ async function executeClaimedUpdateLogic({
       updateType: "callback_query",
       callbackData: cbData,
       userId: user.id,
+      channelJoined: isJoinedForCallback,
     };
   }
 

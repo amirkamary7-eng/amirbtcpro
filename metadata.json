@@ -1,0 +1,6 @@
+{
+  "name": "Amir BTC Assistant Pro",
+  "description": "Amir BTC Assistant Pro — Telegram Mini App & Bot Platform",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

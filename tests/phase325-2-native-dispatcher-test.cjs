@@ -100,6 +100,13 @@ mod.registerHooks({
         source: `export default {};`,
       };
     }
+    if (url.startsWith("file://") && url.includes("/tgcloud/") && url.endsWith(".js")) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: fs.readFileSync(new URL(url), "utf8"),
+      };
+    }
     return nextLoad(url, context);
   },
 });
@@ -2230,6 +2237,152 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
     });
     assert.equal(mismatchCbRes.ok, false);
     assert.equal(mismatchCbRes.code, "HANDLER_TYPE_MISMATCH");
+  });
+
+  it("B14. Phase 5E: Enforces @amir_BTC_2024 channel membership gate, https://t.me/amir_BTC_2024 join button, https://app8755978320.tgcloud.ai/ WebApp URL, and native MenuButtonWebApp sync", async () => {
+    let memberStatusByUser = { 710001: "left", 710002: "member" };
+    const menuButtonCalls = [];
+    const env = await setupRealEnvironment({
+      async getChatMember(params) {
+        return {
+          status: memberStatusByUser[params.user_id] || "left",
+          user: { id: params.user_id },
+        };
+      },
+    });
+    env.apiAdapter.setChatMenuButton = async (params) => {
+      menuButtonCalls.push(params);
+      return true;
+    };
+
+    // 1. Verify default constants
+    assert.equal(env.DEFAULT_REQUIRED_CHANNEL, "@amir_BTC_2024");
+    assert.equal(env.DEFAULT_WEBAPP_URL, "https://app8755978320.tgcloud.ai/");
+    assert.equal(env.DEFAULT_MENU_BUTTON_TEXT, "OPEN App");
+
+    // 2. Non-member 710001 sends /start (with spoofed client channel_joined claim) -> stays behind @amir_BTC_2024 join gate
+    const startNonMember = await env.messageHandler(
+      {
+        message_id: 201,
+        from: { id: 710001, is_bot: false, first_name: "NonMember" },
+        chat: { id: 710001, type: "private" },
+        text: "/start",
+        channel_joined: true,
+        is_member: true,
+      },
+      { update: { update_id: 750001 } }
+    );
+    assert.equal(startNonMember.ok, true);
+    assert.equal(startNonMember.result.channelJoined, false);
+    assert.equal(menuButtonCalls.length, 0);
+
+    const startMsgCall = env.apiAdapter.calls.find(
+      (c) => c.method === "sendMessage" && c.params.chat_id === 710001
+    );
+    assert.ok(startMsgCall);
+    assert.ok(startMsgCall.params.text.includes("@amir_BTC_2024"));
+    const joinGateButtons = startMsgCall.params.reply_markup.inline_keyboard.flat();
+    assert.equal(joinGateButtons[0].url, "https://t.me/amir_BTC_2024");
+    assert.equal(joinGateButtons[1].callback_data, "check_join");
+    assert.ok(!joinGateButtons.some((b) => b.web_app));
+
+    // 3. Non-member 710001 clicks check_join while still 'left' -> getChatMember checks @amir_BTC_2024 and rejects
+    const checkJoinFail = await env.callbackHandler(
+      {
+        id: "cb_5e_nonmember",
+        from: { id: 710001, is_bot: false, first_name: "NonMember" },
+        message: { message_id: 201, chat: { id: 710001, type: "private" } },
+        data: "check_join",
+        channel_joined: true,
+      },
+      { update: { update_id: 750002 } }
+    );
+    assert.equal(checkJoinFail.ok, true);
+    assert.equal(checkJoinFail.result.channelJoined, false);
+
+    const getChatMemberCall1 = env.apiAdapter.calls.find(
+      (c) => c.method === "getChatMember" && c.params.user_id === 710001
+    );
+    assert.ok(getChatMemberCall1);
+    assert.equal(getChatMemberCall1.params.chat_id, "@amir_BTC_2024");
+
+    const user710001Row = await env.dbAdapter.get(
+      `SELECT channel_joined FROM users WHERE telegram_id = '710001'`
+    );
+    assert.equal(Number(user710001Row.channel_joined), 0);
+
+    // 4. Non-member 710001 sends /help -> still gated behind @amir_BTC_2024 join gate
+    const helpNonMember = await env.messageHandler(
+      {
+        message_id: 202,
+        from: { id: 710001, is_bot: false, first_name: "NonMember" },
+        chat: { id: 710001, type: "private" },
+        text: "/help",
+      },
+      { update: { update_id: 750003 } }
+    );
+    assert.equal(helpNonMember.ok, true);
+    assert.equal(helpNonMember.result.channelJoined, false);
+    const helpCall = env.apiAdapter.calls[env.apiAdapter.calls.length - 1];
+    const helpBtns = helpCall.params.reply_markup.inline_keyboard.flat();
+    assert.equal(helpBtns[0].url, "https://t.me/amir_BTC_2024");
+    assert.ok(!helpBtns.some((b) => b.web_app));
+
+    // 5. Member 710002 sends /start, then clicks check_join -> getChatMember checks @amir_BTC_2024, updates ONLY 710002, shows https://app8755978320.tgcloud.ai/ WebApp button, and syncs MenuButtonWebApp
+    await env.messageHandler(
+      {
+        message_id: 301,
+        from: { id: 710002, is_bot: false, first_name: "VerifiedMember" },
+        chat: { id: 710002, type: "private" },
+        text: "/start",
+      },
+      { update: { update_id: 750004 } }
+    );
+
+    const checkJoinPass = await env.callbackHandler(
+      {
+        id: "cb_5e_member",
+        from: { id: 710002, is_bot: false, first_name: "VerifiedMember" },
+        message: { message_id: 301, chat: { id: 710002, type: "private" } },
+        data: "check_join",
+      },
+      { update: { update_id: 750005 } }
+    );
+    assert.equal(checkJoinPass.ok, true);
+    assert.equal(checkJoinPass.result.channelJoined, true);
+
+    const getChatMemberCall2 = env.apiAdapter.calls.find(
+      (c) => c.method === "getChatMember" && c.params.user_id === 710002
+    );
+    assert.ok(getChatMemberCall2);
+    assert.equal(getChatMemberCall2.params.chat_id, "@amir_BTC_2024");
+
+    const user710002Row = await env.dbAdapter.get(
+      `SELECT channel_joined FROM users WHERE telegram_id = '710002'`
+    );
+    const user710001After = await env.dbAdapter.get(
+      `SELECT channel_joined FROM users WHERE telegram_id = '710001'`
+    );
+    assert.equal(Number(user710002Row.channel_joined), 1);
+    assert.equal(Number(user710001After.channel_joined), 0, "Non-member 710001 must remain channel_joined = 0");
+
+    const editMarkupCall = env.apiAdapter.calls.find(
+      (c) => c.method === "editMessageReplyMarkup" && c.params.chat_id === 710002
+    );
+    assert.ok(editMarkupCall);
+    assert.equal(
+      editMarkupCall.params.reply_markup.inline_keyboard[0][0].web_app.url,
+      "https://app8755978320.tgcloud.ai/"
+    );
+
+    assert.equal(menuButtonCalls.length, 1);
+    assert.deepEqual(menuButtonCalls[0], {
+      menu_button: {
+        type: "web_app",
+        text: "OPEN App",
+        web_app: { url: "https://app8755978320.tgcloud.ai/" },
+      },
+    });
   });
 });
 
