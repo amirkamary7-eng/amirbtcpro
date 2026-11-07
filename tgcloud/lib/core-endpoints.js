@@ -1181,6 +1181,185 @@ export function createCoreEndpointHandlers({
       });
     },
 
+    async handleAddWatchlistItem(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/watchlist");
+      const uid = String(ctx.user.id);
+      if (!ctx.body || typeof ctx.body !== "object" || Array.isArray(ctx.body)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_SYMBOL", message: "Request body must be a JSON object with a symbol" },
+          400
+        );
+      }
+
+      const rawSymbol = ctx.body.symbol;
+      if (typeof rawSymbol !== "string") {
+        return ctx.json(
+          { status: "error", code: "INVALID_SYMBOL", message: "Valid symbol is required" },
+          400
+        );
+      }
+      const trimmedSymbol = rawSymbol.trim().toUpperCase();
+      if (!trimmedSymbol || !/^[A-Z0-9]+(?:[\/_-][A-Z0-9]+)*$/.test(trimmedSymbol)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_SYMBOL", message: "Valid symbol is required" },
+          400
+        );
+      }
+      const cleanSymbol = trimmedSymbol.replace(/[^A-Z0-9]/g, "");
+      if (!cleanSymbol || cleanSymbol.length > 20 || !/[A-Z]/.test(cleanSymbol)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_SYMBOL", message: "Valid symbol is required" },
+          400
+        );
+      }
+
+      await ensureUserRecord(ctx.db, ctx.user);
+
+      // Atomic check-and-insert in a single SQLite statement:
+      // 1. Prevents duplicate (user_id, symbol) rows under concurrent requests (F-01).
+      // 2. Enforces maxWatchlist capacity inside the same atomic INSERT ... SELECT ... WHERE (F-02).
+      const insRes = await ctx.db.run(
+        `INSERT INTO ${p}watchlist_items (user_id, symbol, position)
+         SELECT
+           :uid,
+           :sym,
+           COALESCE((SELECT MAX(position) + 1 FROM ${p}watchlist_items WHERE user_id = :uid), 0)
+         WHERE NOT EXISTS (
+           SELECT 1 FROM ${p}watchlist_items
+           WHERE user_id = :uid AND UPPER(symbol) = :sym
+         )
+         AND (
+           SELECT COUNT(DISTINCT UPPER(symbol)) FROM ${p}watchlist_items
+           WHERE user_id = :uid
+         ) < :maxLimit`,
+        { ":uid": uid, ":sym": cleanSymbol, ":maxLimit": maxWatchlist }
+      );
+
+      const inserted = Number(insRes?.rowsAffected || 0) > 0;
+
+      const updatedRows = await ctx.db.all(
+        `SELECT symbol FROM ${p}watchlist_items WHERE user_id = :uid ORDER BY position ASC, id ASC`,
+        { ":uid": uid }
+      );
+      const updatedSymbols = [];
+      const seen = new Set();
+      for (const r of updatedRows || []) {
+        const sym = String(r.symbol).toUpperCase();
+        if (!seen.has(sym)) {
+          seen.add(sym);
+          updatedSymbols.push(sym);
+        }
+      }
+
+      if (!inserted) {
+        if (seen.has(cleanSymbol)) {
+          return ctx.json({
+            status: "success",
+            symbol: cleanSymbol,
+            action: "added",
+            added: false,
+            already_exists: true,
+            symbols: updatedSymbols,
+            watchlist: updatedSymbols,
+          });
+        }
+        return ctx.json(
+          { status: "error", code: "WATCHLIST_LIMIT_EXCEEDED", message: `Maximum ${maxWatchlist} symbols allowed` },
+          400
+        );
+      }
+
+      return ctx.json({
+        status: "success",
+        symbol: cleanSymbol,
+        action: "added",
+        added: true,
+        already_exists: false,
+        symbols: updatedSymbols,
+        watchlist: updatedSymbols,
+      });
+    },
+
+    async handleRemoveWatchlistItem(ctx, rawSymbol) {
+      assertPublicDbProxyEnforced(ctx.db, "DELETE /api/watchlist/:symbol");
+      const uid = String(ctx.user.id);
+      if (typeof rawSymbol !== "string") {
+        return ctx.json(
+          { status: "error", code: "INVALID_SYMBOL", message: "Valid symbol is required" },
+          400
+        );
+      }
+      let decodedSymbol = rawSymbol;
+      try {
+        decodedSymbol = decodeURIComponent(rawSymbol);
+      } catch {
+        return ctx.json(
+          { status: "error", code: "INVALID_SYMBOL", message: "Valid symbol is required" },
+          400
+        );
+      }
+      const trimmedSymbol = decodedSymbol.trim().toUpperCase();
+      if (!trimmedSymbol || !/^[A-Z0-9]+(?:[_-][A-Z0-9]+)*$/.test(trimmedSymbol)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_SYMBOL", message: "Valid symbol is required" },
+          400
+        );
+      }
+      const cleanSymbol = trimmedSymbol.replace(/[^A-Z0-9]/g, "");
+      if (!cleanSymbol || cleanSymbol.length > 20 || !/[A-Z]/.test(cleanSymbol)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_SYMBOL", message: "Valid symbol is required" },
+          400
+        );
+      }
+
+      const delRes = await ctx.db.run(
+        `DELETE FROM ${p}watchlist_items WHERE user_id = :uid AND UPPER(symbol) = :sym`,
+        { ":uid": uid, ":sym": cleanSymbol }
+      );
+      const removed = Number(delRes?.rowsAffected || 0) > 0;
+
+      const remainingRows = await ctx.db.all(
+        `SELECT id, symbol FROM ${p}watchlist_items WHERE user_id = :uid ORDER BY position ASC, id ASC`,
+        { ":uid": uid }
+      );
+      if (removed && remainingRows && remainingRows.length > 0) {
+        for (let i = 0; i < remainingRows.length; i++) {
+          await ctx.db.run(
+            `UPDATE ${p}watchlist_items SET position = :pos WHERE id = :id AND user_id = :uid`,
+            { ":pos": i, ":id": remainingRows[i].id, ":uid": uid }
+          );
+        }
+      }
+      const updatedSymbols = (remainingRows || []).map((r) => String(r.symbol).toUpperCase());
+
+      if (!removed) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "WATCHLIST_ITEM_NOT_FOUND",
+            message: "Symbol not found in watchlist",
+            symbol: cleanSymbol,
+            removed: false,
+            deleted: false,
+            symbols: updatedSymbols,
+            watchlist: updatedSymbols,
+          },
+          404
+        );
+      }
+
+      return ctx.json({
+        status: "success",
+        symbol: cleanSymbol,
+        action: "removed",
+        removed: true,
+        deleted: true,
+        symbols: updatedSymbols,
+        watchlist: updatedSymbols,
+      });
+    },
+
     // ── 5. Wallet, Ledger, Check-in & Missions ───────────────────────────────
     async handleGetWalletSummary(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/wallet");

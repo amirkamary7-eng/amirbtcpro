@@ -534,6 +534,15 @@ export function createTelegramServerlessApp({
       if (method === "PUT" && pathname === "/api/watchlist") {
         return await handlers.handleReplaceWatchlist(authedCtx);
       }
+      if (method === "POST" && pathname === "/api/watchlist") {
+        return await handlers.handleAddWatchlistItem(authedCtx);
+      }
+      if (method === "DELETE" && (pathname === "/api/watchlist" || pathname.startsWith("/api/watchlist/"))) {
+        const rawSymbol = pathname.startsWith("/api/watchlist/")
+          ? pathname.slice("/api/watchlist/".length)
+          : "";
+        return await handlers.handleRemoveWatchlistItem(authedCtx, rawSymbol);
+      }
 
       // ── Wallet & Token Ledger
       if (method === "GET" && (pathname === "/api/wallet" || pathname === "/api/wallet/balance" || pathname === "/api/wallet/summary")) {
