@@ -858,7 +858,7 @@ async function main() {
   assert.strictEqual(r1.statusAfterRecovery, "applied");
   assert.strictEqual(r1.verifyRes.ok, true, "verifySchema must pass with 0 missing objects");
   assert.strictEqual(r1.verifyRes.actualCounts.tables, 57, "Must create 57 tables");
-  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 117, "Must create 117 explicit indexes");
+  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 118, "Must create 118 explicit indexes");
   assert.strictEqual(r1.verifyRes.actualCounts.triggers, 18, "Must create 18 triggers");
   assert.strictEqual(r1.upIdempotentRes.ok, true, "Second migrateUp call must succeed idempotently");
   assert.strictEqual(r1.verifyIdempotentRes.ok, true, "verifySchema after second migrateUp must pass");

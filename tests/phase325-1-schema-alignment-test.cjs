@@ -43,15 +43,16 @@ test("1. tgcloud/schema.js and scripts/sqlite-schema.sql define telegramUpdates,
   assert.match(schemaSrc, /statusClaimedIdx:\s*index\("idx_telegram_updates_status_claimed"\)\.on\(t\.status,\s*t\.claimedAt\)/);
   assert.match(schemaSrc, /createdByUpdateId:\s*integer\("created_by_update_id"\)/);
 
-  assert.match(sqliteSqlSrc, /1\.2\.0-phase3\.2\.5-2-hardened,\s*checksum:\s*4eeafaeefea7a902/);
+  assert.match(sqliteSqlSrc, /1\.3\.0-phase5h-2i-hardened,\s*checksum:\s*c47f78edd91c704a/);
   assert.match(sqliteSqlSrc, /created_by_update_id\s+INTEGER/);
+  assert.match(sqliteSqlSrc, /idempotency_key\s+TEXT/);
 });
 
-test("2. tgcloud/lib/migration-runner.js registers v1.2.0 version, deterministic checksum, telegram_updates, and users.created_by_update_id", async () => {
+test("2. tgcloud/lib/migration-runner.js registers v1.3.0 version, deterministic checksum, telegram_updates, users.created_by_update_id, and ticket_replies.idempotency_key", async () => {
   const runner = await import(migrationRunnerPath);
 
-  assert.strictEqual(runner.SCHEMA_VERSION, "1.2.0-phase3.2.5-2-hardened");
-  assert.strictEqual(runner.SCHEMA_CHECKSUM, "4eeafaeefea7a902");
+  assert.strictEqual(runner.SCHEMA_VERSION, "1.3.0-phase5h-2i-hardened");
+  assert.strictEqual(runner.SCHEMA_CHECKSUM, "c47f78edd91c704a");
 
   const computedChecksum = await runner.computeCanonicalSchemaChecksum();
   assert.strictEqual(
@@ -61,7 +62,7 @@ test("2. tgcloud/lib/migration-runner.js registers v1.2.0 version, deterministic
   );
 
   assert.strictEqual(runner.TABLE_DEFINITIONS.length, 57, "TABLE_DEFINITIONS must have 57 tables");
-  assert.strictEqual(runner.INDEX_DEFINITIONS.length, 117, "INDEX_DEFINITIONS must have 117 explicit indexes");
+  assert.strictEqual(runner.INDEX_DEFINITIONS.length, 118, "INDEX_DEFINITIONS must have 118 explicit indexes");
   assert.strictEqual(runner.TRIGGER_TEMPLATES.length, 18, "TRIGGER_TEMPLATES must have 18 triggers");
 
   const usersDef = runner.TABLE_DEFINITIONS.find((t) => t.table === "users");
@@ -157,22 +158,22 @@ test("3. Local migration idempotency: migrateUp twice, verifySchema, and migrate
   const opt = { prefix: "local_idem_" };
   const run1 = await runner.migrateUp(mockDb, opt);
   assert.strictEqual(run1.ok, true);
-  assert.strictEqual(run1.version, "1.2.0-phase3.2.5-2-hardened");
-  assert.strictEqual(run1.checksum, "4eeafaeefea7a902");
+  assert.strictEqual(run1.version, "1.3.0-phase5h-2i-hardened");
+  assert.strictEqual(run1.checksum, "c47f78edd91c704a");
   assert.strictEqual(run1.tablesCreated, 57);
-  assert.strictEqual(run1.indexesCreated, 117);
+  assert.strictEqual(run1.indexesCreated, 118);
   assert.strictEqual(run1.triggersCreated, 18);
 
   const run2 = await runner.migrateUp(mockDb, opt);
   assert.strictEqual(run2.ok, true);
   assert.strictEqual(run2.tablesCreated, 57);
-  assert.strictEqual(run2.indexesCreated, 117);
+  assert.strictEqual(run2.indexesCreated, 118);
   assert.strictEqual(run2.triggersCreated, 18);
 
   const check = await runner.verifySchema(mockDb, opt);
   assert.strictEqual(check.ok, true);
   assert.strictEqual(check.actualCounts.tables, 57);
-  assert.strictEqual(check.actualCounts.indexes, 117);
+  assert.strictEqual(check.actualCounts.indexes, 118);
   assert.strictEqual(check.actualCounts.triggers, 18);
   assert.deepStrictEqual(check.missingColumns, []);
   assert.ok(masterObjects.has("table:local_idem_telegram_updates"));
@@ -248,10 +249,10 @@ test("4. Real SQLite upgrade from v1.1.0 to v1.2.0 preserves _schema_migrations 
   // Upgrade to v1.2.0 via migrateUp
   const upRes = await runner.migrateUp(dbAdapter);
   assert.strictEqual(upRes.ok, true);
-  assert.strictEqual(upRes.version, "1.2.0-phase3.2.5-2-hardened");
-  assert.strictEqual(upRes.checksum, "4eeafaeefea7a902");
+  assert.strictEqual(upRes.version, "1.3.0-phase5h-2i-hardened");
+  assert.strictEqual(upRes.checksum, "c47f78edd91c704a");
 
-  // Verify both v1.1.0 and v1.2.0 rows exist in _schema_migrations (history preserved)
+  // Verify both v1.1.0 and v1.3.0 rows exist in _schema_migrations (history preserved)
   const historyRows = await dbAdapter.all(
     `SELECT version, checksum, status FROM _schema_migrations ORDER BY version ASC`
   );
@@ -262,8 +263,8 @@ test("4. Real SQLite upgrade from v1.1.0 to v1.2.0 preserves _schema_migrations 
     status: "applied",
   });
   assert.deepStrictEqual(historyRows[1], {
-    version: "1.2.0-phase3.2.5-2-hardened",
-    checksum: "4eeafaeefea7a902",
+    version: "1.3.0-phase5h-2i-hardened",
+    checksum: "c47f78edd91c704a",
     status: "applied",
   });
 

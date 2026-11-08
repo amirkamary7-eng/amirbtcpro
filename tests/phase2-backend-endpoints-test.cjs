@@ -917,12 +917,12 @@ async function main() {
   // Schema verification
   assert.strictEqual(r1.verifyRes.ok, true, "verifySchema must pass");
   assert.strictEqual(r1.verifyRes.actualCounts.tables, 57, "Must create 57 tables");
-  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 117, "Must create 117 explicit indexes");
+  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 118, "Must create 118 explicit indexes");
   assert.strictEqual(r1.verifyRes.actualCounts.triggers, 18, "Must create 18 triggers");
   for (const [tbl, cnt] of Object.entries(r1.seedCounts)) {
     assert.ok(cnt >= 1, `Seed table ${tbl} must have >= 1 row (got ${cnt})`);
   }
-  console.log("[PASS] Source Reconciliation: 57 tables, 117 explicit indexes, 18 triggers, 10 seed tables verified");
+  console.log("[PASS] Source Reconciliation: 57 tables, 118 explicit indexes, 18 triggers, 10 seed tables verified");
 
   // Security boundary
   assert.strictEqual(r1.secTest.rawDbBlocked, true, "Raw DB must be rejected by assertPublicDbProxyEnforced");
