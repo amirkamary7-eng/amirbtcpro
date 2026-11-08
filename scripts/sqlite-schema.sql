@@ -1,6 +1,6 @@
 -- scripts/sqlite-schema.sql
--- AmirBTC Phase 3.2.5-2 Hardened SQLite Schema (1.2.0-phase3.2.5-2-hardened, checksum: 4eeafaeefea7a902)
--- 57 Tables | 117 Explicit Indexes | 18 Triggers | Baseline Seed Data
+-- AmirBTC Phase 5H-2I Hardened SQLite Schema (1.3.0-phase5h-2i-hardened, checksum: c47f78edd91c704a)
+-- 57 Tables | 118 Explicit Indexes | 18 Triggers | Baseline Seed Data
 
 -- ============================================================================
 -- 1. TABLES (57)
@@ -693,7 +693,8 @@ CREATE TABLE IF NOT EXISTS ticket_replies (
   sender_type TEXT NOT NULL,
   sender_id TEXT,
   message TEXT NOT NULL,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  idempotency_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tickets (
@@ -827,7 +828,7 @@ CREATE TABLE IF NOT EXISTS wheel_spins (
 );
 
 -- ============================================================================
--- 2. EXPLICIT INDEXES (116)
+-- 2. EXPLICIT INDEXES (118)
 -- ============================================================================
 CREATE INDEX IF NOT EXISTS idx_s2s_nonces_expires ON _s2s_nonces (expires_at);
 CREATE INDEX IF NOT EXISTS idx_users_last_active ON users (last_active_at);
@@ -935,6 +936,7 @@ CREATE INDEX IF NOT EXISTS idx_notif_queue_processing ON notification_queue (cla
 CREATE INDEX IF NOT EXISTS idx_checkin_streaks_last_claim ON daily_checkin_streaks (last_claim_date);
 CREATE INDEX IF NOT EXISTS idx_tickets_user_id ON tickets (user_id);
 CREATE INDEX IF NOT EXISTS idx_ticket_replies_ticket_id ON ticket_replies (ticket_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ticket_replies_idempotency ON ticket_replies (ticket_id, sender_type, COALESCE(sender_id, ''), idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_referral_tiers_count ON referral_reward_tiers (invite_count, is_enabled);
 CREATE INDEX IF NOT EXISTS idx_mission_rewards_enabled ON mission_rewards (is_enabled, sort_order);
 CREATE INDEX IF NOT EXISTS idx_ad_channels_active ON ad_channels (is_active, display_order);

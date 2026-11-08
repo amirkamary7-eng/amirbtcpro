@@ -1854,17 +1854,34 @@ export function createCoreEndpointHandlers({
     async handleCreateTicket(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/tickets");
       const uid = String(ctx.user.id);
-      const title = String(ctx.body?.title || ctx.body?.subject || "").trim();
-      const bodyText = String(ctx.body?.body || ctx.body?.message || "").trim();
+      if (
+        !ctx.body ||
+        typeof ctx.body !== "object" ||
+        Array.isArray(ctx.body) ||
+        (typeof ctx.bodyRaw === "string" && ctx.bodyRaw.trim() === "")
+      ) {
+        return ctx.json(
+          { status: "error", code: "INVALID_JSON_BODY", message: "Request body must be a JSON object" },
+          400
+        );
+      }
+
+      const rawTitle = ctx.body.title ?? ctx.body.subject;
+      const rawBody = ctx.body.body ?? ctx.body.message;
+      const title = typeof rawTitle === "string" ? rawTitle.trim() : "";
+      const bodyText = typeof rawBody === "string" ? rawBody.trim() : "";
       if (!title || !bodyText || title.length > 200 || bodyText.length > 4000) {
         return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "Invalid ticket title or body" }, 400);
       }
 
       const userRow = await ensureUserRecord(ctx.db, ctx.user);
-      const ins = await ctx.db.run(
-        `INSERT INTO ${p}tickets (user_id, user_name, title, body, status)
-         VALUES (:uid, :uname, :title, :body, 'open')`,
+      const ticketId = `tkt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      await ctx.db.run(
+        `INSERT INTO ${p}tickets (id, user_id, user_name, title, body, status)
+         VALUES (:id, :uid, :uname, :title, :body, 'open')`,
         {
+          ":id": ticketId,
           ":uid": uid,
           ":uname": userRow.username || userRow.first_name || uid,
           ":title": title,
@@ -1872,10 +1889,25 @@ export function createCoreEndpointHandlers({
         }
       );
 
-      const ticket = await ctx.db.get(`SELECT * FROM ${p}tickets WHERE id = :id`, { ":id": ins.lastInsertRowid });
+      const ticket = await ctx.db.get(`SELECT * FROM ${p}tickets WHERE id = :id`, { ":id": ticketId });
+      const hydrated = {
+        ...(ticket || {
+          id: ticketId,
+          user_id: uid,
+          user_name: userRow.username || userRow.first_name || uid,
+          title,
+          body: bodyText,
+          status: "open",
+        }),
+        id: String(ticket?.id || ticketId),
+        user_id: String(ticket?.user_id || uid),
+        replies: [],
+        messages: [],
+      };
       return ctx.json({
         status: "success",
-        ticket: { ...ticket, replies: [] },
+        ticket_id: hydrated.id,
+        ticket: hydrated,
       });
     },
 
@@ -1897,43 +1929,601 @@ export function createCoreEndpointHandlers({
       return ctx.json({ status: "success", tickets: result });
     },
 
-    async handleAdminReplyTicket(ctx, ticketId) {
-      assertPublicDbProxyEnforced(ctx.db, "POST /api/tickets/:id/reply");
-      const message = String(ctx.body?.message || "").trim();
-      if (!message) {
-        return ctx.json({ status: "error", code: "EMPTY_REPLY", message: "Reply message is required" }, 400);
+    async handleGetTicketMessages(ctx, ticketId) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/tickets/:id/messages");
+      const uid = String(ctx.user.id);
+      let decodedId = typeof ticketId === "string" || typeof ticketId === "number" ? String(ticketId) : "";
+      try {
+        decodedId = decodeURIComponent(decodedId);
+      } catch {
+        return ctx.json({ status: "error", code: "INVALID_TICKET_ID", message: "Invalid ticket ID" }, 400);
       }
-      const ticket = await ctx.db.get(`SELECT * FROM ${p}tickets WHERE id = :id`, { ":id": String(ticketId) });
+      const cleanTicketId = decodedId.trim();
+      if (!cleanTicketId || !/^[A-Za-z0-9_-]{1,64}$/.test(cleanTicketId)) {
+        return ctx.json({ status: "error", code: "INVALID_TICKET_ID", message: "Invalid ticket ID" }, 400);
+      }
+
+      const ticket = await ctx.db.get(
+        `SELECT * FROM ${p}tickets WHERE id = :id`,
+        { ":id": cleanTicketId }
+      );
       if (!ticket) {
         return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
       }
 
-      await ctx.db.run(
-        `INSERT INTO ${p}ticket_replies (ticket_id, sender_type, sender_id, message)
-         VALUES (:tid, 'admin', :aid, :msg)`,
-        { ":tid": ticket.id, ":aid": String(ctx.user.id), ":msg": message }
+      if (String(ticket.user_id) !== uid && !ctx.isAdmin) {
+        return ctx.json(
+          { status: "error", code: "FORBIDDEN_TICKET_ACCESS", message: "Access denied to this ticket" },
+          403
+        );
+      }
+
+      const rawReplies = await ctx.db.all(
+        `SELECT id, ticket_id, sender_type, sender_id, message, created_at
+         FROM ${p}ticket_replies
+         WHERE ticket_id = :tid
+         ORDER BY created_at ASC, id ASC`,
+        { ":tid": String(ticket.id) }
       );
-      await ctx.db.run(
-        `UPDATE ${p}tickets SET status = 'answered', updated_at = unixepoch() WHERE id = :tid`,
-        { ":tid": ticket.id }
+      const messages = (rawReplies || []).map((r) => {
+        const senderType = String(r.sender_type || "user").trim().toLowerCase() === "admin" ? "admin" : "user";
+        const senderId = r.sender_id !== undefined && r.sender_id !== null ? String(r.sender_id) : null;
+        const msgText = String(r.message ?? "");
+        return {
+          id: r.id,
+          ticket_id: String(r.ticket_id),
+          sender_type: senderType,
+          sender_id: senderId,
+          user_id: senderId,
+          from: senderType,
+          is_admin_reply: senderType === "admin",
+          message: msgText,
+          body: msgText,
+          created_at: r.created_at,
+          at: r.created_at,
+        };
+      });
+
+      const hydratedTicket = {
+        ...ticket,
+        id: String(ticket.id),
+        user_id: String(ticket.user_id),
+        replies: messages,
+        messages,
+      };
+
+      return ctx.json({
+        status: "success",
+        ticket_id: String(ticket.id),
+        ticket: hydratedTicket,
+        messages,
+        replies: messages,
+      });
+    },
+
+    async handleAddTicketMessage(ctx, ticketId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/tickets/:id/messages");
+      return await this.handleReplyTicket(ctx, ticketId);
+    },
+
+    async handleReplyTicket(ctx, ticketId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/tickets/:id/reply");
+
+      // F-2J-03: Mandatory strict validation of ctx.user.id across all message/reply paths
+      const rawUid = ctx && ctx.user ? ctx.user.id : undefined;
+      const uid = rawUid !== undefined && rawUid !== null ? String(rawUid).trim() : "";
+      if (!uid || !/^\d{1,20}$/.test(uid) || Number(uid) <= 0) {
+        return ctx.json(
+          { status: "error", code: "UNAUTHORIZED", message: "Valid authenticated user ID is required" },
+          401
+        );
+      }
+
+      let decodedId = typeof ticketId === "string" || typeof ticketId === "number" ? String(ticketId) : "";
+      try {
+        decodedId = decodeURIComponent(decodedId);
+      } catch {
+        return ctx.json({ status: "error", code: "INVALID_TICKET_ID", message: "Invalid ticket ID" }, 400);
+      }
+      const cleanTicketId = decodedId.trim();
+      if (!cleanTicketId || !/^[A-Za-z0-9_-]{1,64}$/.test(cleanTicketId)) {
+        return ctx.json({ status: "error", code: "INVALID_TICKET_ID", message: "Invalid ticket ID" }, 400);
+      }
+
+      if (
+        !ctx.body ||
+        typeof ctx.body !== "object" ||
+        Array.isArray(ctx.body) ||
+        (typeof ctx.bodyRaw === "string" && ctx.bodyRaw.trim() === "")
+      ) {
+        return ctx.json(
+          { status: "error", code: "INVALID_JSON_BODY", message: "Request body must be a JSON object" },
+          400
+        );
+      }
+
+      const rawMessage = ctx.body.message ?? ctx.body.body ?? ctx.body.text;
+      const message = typeof rawMessage === "string" ? rawMessage.trim() : "";
+      if (!message) {
+        return ctx.json({ status: "error", code: "EMPTY_REPLY", message: "Reply message is required" }, 400);
+      }
+      if (message.length > 4000) {
+        return ctx.json(
+          { status: "error", code: "VALIDATION_ERROR", message: "Reply message exceeds maximum length" },
+          400
+        );
+      }
+
+      const rawIdemKey =
+        ctx.body.client_message_id ??
+        ctx.body.idempotency_key ??
+        (ctx.headers && typeof ctx.headers.get === "function"
+          ? ctx.headers.get("x-idempotency-key")
+          : undefined);
+      let idempotencyKey = null;
+      if (rawIdemKey !== undefined && rawIdemKey !== null && String(rawIdemKey).trim() !== "") {
+        if (typeof rawIdemKey !== "string" && typeof rawIdemKey !== "number") {
+          return ctx.json(
+            { status: "error", code: "INVALID_IDEMPOTENCY_KEY", message: "Invalid idempotency key format" },
+            400
+          );
+        }
+        const trimmedKey = String(rawIdemKey).trim();
+        if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(trimmedKey)) {
+          return ctx.json(
+            { status: "error", code: "INVALID_IDEMPOTENCY_KEY", message: "Invalid idempotency key format" },
+            400
+          );
+        }
+        idempotencyKey = trimmedKey;
+      }
+
+      const isAdmin = Boolean(ctx.isAdmin);
+      const priorTicket = await ctx.db.get(
+        `SELECT * FROM ${p}tickets WHERE id = :id`,
+        { ":id": cleanTicketId }
+      );
+      if (!priorTicket) {
+        return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
+      }
+
+      if (!isAdmin && String(priorTicket.user_id) !== uid) {
+        return ctx.json(
+          { status: "error", code: "FORBIDDEN_TICKET_ACCESS", message: "Access denied to this ticket" },
+          403
+        );
+      }
+
+      const targetTicketId = String(priorTicket.id);
+      const senderType = isAdmin ? "admin" : "user";
+      const nextStatus = isAdmin ? "answered" : "open";
+
+      let replyId = 0;
+      let recoveredExistingReply = null;
+      let idempotentReplayed = false;
+
+      // F-2J-04: On keyed requests, check for an already-persisted reply for this authenticated sender
+      // BEFORE enforcing the `closed` check, so a previously committed reply can be recovered even
+      // after the ticket is closed, and reusing the key with different text yields 409 IDEMPOTENCY_KEY_CONFLICT.
+      if (idempotencyKey !== null) {
+        const preExistingReply = await ctx.db.get(
+          `SELECT id, ticket_id, sender_type, sender_id, message, created_at, idempotency_key
+           FROM ${p}ticket_replies
+           WHERE ticket_id = :tid
+             AND sender_type = :stype
+             AND COALESCE(sender_id, '') = COALESCE(:sid, '')
+             AND idempotency_key = :ikey`,
+          {
+            ":tid": targetTicketId,
+            ":stype": senderType,
+            ":sid": uid,
+            ":ikey": idempotencyKey,
+          }
+        );
+        if (preExistingReply) {
+          if (String(preExistingReply.message ?? "") !== message) {
+            return ctx.json(
+              {
+                status: "error",
+                code: "IDEMPOTENCY_KEY_CONFLICT",
+                message: "Idempotency key already used with a different message payload",
+              },
+              409
+            );
+          }
+          replyId = Number(preExistingReply.id);
+          recoveredExistingReply = preExistingReply;
+          idempotentReplayed = true;
+        }
+      }
+
+      if (!idempotentReplayed) {
+        if (!isAdmin && String(priorTicket.status || "").trim().toLowerCase() === "closed") {
+          return ctx.json(
+            { status: "error", code: "TICKET_CLOSED", message: "Cannot reply to a closed ticket" },
+            409
+          );
+        }
+
+        // Stage 1 & 2 + F-2J-03: Single-statement guarded INSERT with COALESCE(sender_id, '') Unique Index conflict target.
+        const ins = await ctx.db.run(
+          `INSERT INTO ${p}ticket_replies (ticket_id, sender_type, sender_id, message, idempotency_key)
+           SELECT :tid, :stype, :sid, :msg, :ikey
+           WHERE EXISTS (
+             SELECT 1 FROM ${p}tickets
+             WHERE id = :tid
+               AND (:isAdmin = 1 OR user_id = :uid)
+               AND (:isAdmin = 1 OR LOWER(COALESCE(status, 'open')) != 'closed')
+           )
+           ON CONFLICT (ticket_id, sender_type, COALESCE(sender_id, ''), idempotency_key)
+           WHERE idempotency_key IS NOT NULL
+           DO NOTHING`,
+          {
+            ":tid": targetTicketId,
+            ":stype": senderType,
+            ":sid": uid,
+            ":msg": message,
+            ":ikey": idempotencyKey,
+            ":isAdmin": isAdmin ? 1 : 0,
+            ":uid": uid,
+          }
+        );
+
+        const rowsInserted = Number(ins?.rowsAffected ?? ins?.changes ?? 0);
+
+        if (rowsInserted === 0) {
+          const currentTicket = await ctx.db.get(
+            `SELECT id, user_id, status FROM ${p}tickets WHERE id = :id`,
+            { ":id": targetTicketId }
+          );
+          if (!currentTicket) {
+            return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
+          }
+          if (!isAdmin && String(currentTicket.user_id) !== uid) {
+            return ctx.json(
+              { status: "error", code: "FORBIDDEN_TICKET_ACCESS", message: "Access denied to this ticket" },
+              403
+            );
+          }
+
+          if (idempotencyKey !== null) {
+            const existingReply = await ctx.db.get(
+              `SELECT id, ticket_id, sender_type, sender_id, message, created_at, idempotency_key
+               FROM ${p}ticket_replies
+               WHERE ticket_id = :tid
+                 AND sender_type = :stype
+                 AND COALESCE(sender_id, '') = COALESCE(:sid, '')
+                 AND idempotency_key = :ikey`,
+              {
+                ":tid": targetTicketId,
+                ":stype": senderType,
+                ":sid": uid,
+                ":ikey": idempotencyKey,
+              }
+            );
+            if (existingReply) {
+              if (String(existingReply.message ?? "") !== message) {
+                return ctx.json(
+                  {
+                    status: "error",
+                    code: "IDEMPOTENCY_KEY_CONFLICT",
+                    message: "Idempotency key already used with a different message payload",
+                  },
+                  409
+                );
+              }
+              replyId = Number(existingReply.id);
+              recoveredExistingReply = existingReply;
+              idempotentReplayed = true;
+            }
+          }
+
+          if (!recoveredExistingReply) {
+            if (!isAdmin && String(currentTicket.status || "").trim().toLowerCase() === "closed") {
+              return ctx.json(
+                { status: "error", code: "TICKET_CLOSED", message: "Cannot reply to a closed ticket" },
+                409
+              );
+            }
+            return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
+          }
+        } else {
+          const rawRowId =
+            ins?.lastInsertRowid ??
+            (Array.isArray(ins?.rows) && ins.rows.length > 0 ? ins.rows[0]?.id : 0);
+          replyId = Number(rawRowId || 0);
+
+          if (!(replyId > 0)) {
+            const lookedUp = idempotencyKey !== null
+              ? await ctx.db.get(
+                  `SELECT id, ticket_id, sender_type, sender_id, message, created_at, idempotency_key
+                   FROM ${p}ticket_replies
+                   WHERE ticket_id = :tid
+                     AND sender_type = :stype
+                     AND COALESCE(sender_id, '') = COALESCE(:sid, '')
+                     AND idempotency_key = :ikey`,
+                  {
+                    ":tid": targetTicketId,
+                    ":stype": senderType,
+                    ":sid": uid,
+                    ":ikey": idempotencyKey,
+                  }
+                )
+              : await ctx.db.get(
+                  `SELECT id, ticket_id, sender_type, sender_id, message, created_at, idempotency_key
+                   FROM ${p}ticket_replies
+                   WHERE ticket_id = :tid
+                     AND sender_type = :stype
+                     AND COALESCE(sender_id, '') = COALESCE(:sid, '')
+                   ORDER BY id DESC
+                   LIMIT 1`,
+                  {
+                    ":tid": targetTicketId,
+                    ":stype": senderType,
+                    ":sid": uid,
+                  }
+                );
+            if (lookedUp && Number(lookedUp.id) > 0) {
+              replyId = Number(lookedUp.id);
+              recoveredExistingReply = lookedUp;
+            }
+          }
+        }
+      }
+
+      // F-2J-01 & F-2J-05:
+      // - For any request with `idempotencyKey !== null` (or `idempotentReplayed === true`), NEVER run
+      //   a compensating DELETE on `UPDATE` error or when `rowsUpdated === 0`.
+      // - During Forward-Recovery (`idempotentReplayed === true`), NEVER overwrite a ticket whose status is `'closed'`.
+      let updRes;
+      try {
+        updRes = await ctx.db.run(
+          `UPDATE ${p}tickets
+           SET status = :status, updated_at = unixepoch()
+           WHERE id = :tid
+             AND (:isAdmin = 1 OR user_id = :uid)
+             AND (:isReplay = 0 OR LOWER(COALESCE(status, 'open')) != 'closed')
+             AND (:isAdmin = 1 OR LOWER(COALESCE(status, 'open')) != 'closed')`,
+          {
+            ":status": nextStatus,
+            ":tid": targetTicketId,
+            ":isAdmin": isAdmin ? 1 : 0,
+            ":isReplay": idempotentReplayed ? 1 : 0,
+            ":uid": uid,
+          }
+        );
+      } catch (updErr) {
+        if (idempotencyKey === null && !idempotentReplayed && replyId > 0) {
+          try {
+            await ctx.db.run(
+              `DELETE FROM ${p}ticket_replies WHERE id = :rid AND ticket_id = :tid`,
+              { ":rid": replyId, ":tid": targetTicketId }
+            );
+          } catch (delErr) {
+            updErr.cleanupError = delErr;
+            updErr.doubleFault = true;
+          }
+        }
+        throw updErr;
+      }
+
+      const rowsUpdated = Number(updRes?.rowsAffected ?? updRes?.changes ?? 0);
+      let preservedTicketStatus = null;
+      if (rowsUpdated === 0) {
+        if (idempotencyKey === null && !idempotentReplayed) {
+          if (replyId > 0) {
+            try {
+              await ctx.db.run(
+                `DELETE FROM ${p}ticket_replies WHERE id = :rid AND ticket_id = :tid`,
+                { ":rid": replyId, ":tid": targetTicketId }
+              );
+            } catch (delErr) {
+              const cleanupErr = new Error(
+                `COMPENSATING_DELETE_FAILED_AFTER_GUARD_REJECT: ${delErr?.message || delErr}`
+              );
+              cleanupErr.cause = delErr;
+              throw cleanupErr;
+            }
+          }
+          const afterTicket = await ctx.db.get(
+            `SELECT id, user_id, status FROM ${p}tickets WHERE id = :id`,
+            { ":id": targetTicketId }
+          );
+          if (!afterTicket) {
+            return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
+          }
+          if (!isAdmin && String(afterTicket.user_id) !== uid) {
+            return ctx.json(
+              { status: "error", code: "FORBIDDEN_TICKET_ACCESS", message: "Access denied to this ticket" },
+              403
+            );
+          }
+          if (!isAdmin && String(afterTicket.status || "").trim().toLowerCase() === "closed") {
+            return ctx.json(
+              { status: "error", code: "TICKET_CLOSED", message: "Cannot reply to a closed ticket" },
+              409
+            );
+          }
+          return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
+        }
+
+        // Keyed or replayed reply: NEVER delete the persisted reply row (F-2J-01) and preserve closed status (F-2J-05)
+        const afterTicket = await ctx.db.get(
+          `SELECT id, user_id, status FROM ${p}tickets WHERE id = :id`,
+          { ":id": targetTicketId }
+        );
+        if (!afterTicket) {
+          return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
+        }
+        if (!isAdmin && String(afterTicket.user_id) !== uid) {
+          return ctx.json(
+            { status: "error", code: "FORBIDDEN_TICKET_ACCESS", message: "Access denied to this ticket" },
+            403
+          );
+        }
+        preservedTicketStatus = String(afterTicket.status || priorTicket.status || nextStatus);
+      }
+
+      // Admin notification Forward-Recovery:
+      // - Never delete a valid persisted admin reply or roll back ticket status on notification error.
+      // - Keep deterministic notification_id (`ticket_reply:<ticket_id>:<reply_id>`) constant across retries.
+      // - Verify notification_queue directly when enqueueNotification throws an ambiguous error.
+      if (isAdmin) {
+        if (!(replyId > 0)) {
+          throw new Error("MISSING_PERSISTED_REPLY_ID_FOR_NOTIFICATION");
+        }
+        const notifDedupKey = `ticket_reply:${targetTicketId}:${replyId}`;
+        const targetOwnerId = String(priorTicket.user_id);
+        let notifOk = false;
+        let notifError = null;
+
+        try {
+          const notifRes = await enqueueNotification(
+            ctx.db,
+            {
+              userId: targetOwnerId,
+              type: "ticket_reply",
+              message,
+              dedupKey: notifDedupKey,
+              channel: "telegram",
+              priority: "high",
+              payload: {
+                type: "ticket_reply",
+                ticket_id: targetTicketId,
+                message,
+              },
+            },
+            { prefix: p }
+          );
+          if (notifRes && notifRes.ok && notifRes.item) {
+            notifOk = true;
+          } else {
+            notifError = new Error(notifRes?.error || "NOTIFICATION_ENQUEUE_FAILED");
+          }
+        } catch (err) {
+          notifError = err;
+        }
+
+        if (!notifOk) {
+          let verifiedQueueRow = null;
+          try {
+            verifiedQueueRow = await ctx.db.get(
+              `SELECT id, notification_id, user_id, status
+               FROM ${p}notification_queue
+               WHERE notification_id = :nid AND user_id = :uid`,
+              { ":nid": notifDedupKey, ":uid": targetOwnerId }
+            );
+          } catch (verifyErr) {
+            if (notifError) {
+              notifError.verificationError = verifyErr;
+            } else {
+              notifError = verifyErr;
+            }
+          }
+
+          if (!verifiedQueueRow) {
+            throw notifError || new Error("NOTIFICATION_ENQUEUE_FAILED");
+          }
+        }
+      }
+
+      // Post-commit display read with full in-memory fallback (never return a misleading 500 after commit)
+      const nowSec = Math.floor(Date.now() / 1000);
+      const fallbackReplyObj = {
+        id: replyId > 0 ? replyId : null,
+        ticket_id: targetTicketId,
+        sender_type: senderType,
+        sender_id: uid,
+        user_id: uid,
+        from: senderType,
+        is_admin_reply: isAdmin,
+        message,
+        body: message,
+        created_at: recoveredExistingReply?.created_at ?? nowSec,
+        at: recoveredExistingReply?.created_at ?? nowSec,
+      };
+
+      let updatedTicket = null;
+      try {
+        updatedTicket = await ctx.db.get(
+          `SELECT * FROM ${p}tickets WHERE id = :id`,
+          { ":id": targetTicketId }
+        );
+      } catch {
+        updatedTicket = null;
+      }
+
+      let replies = null;
+      try {
+        const rawReplies = await ctx.db.all(
+          `SELECT id, ticket_id, sender_type, sender_id, message, created_at
+           FROM ${p}ticket_replies
+           WHERE ticket_id = :tid
+           ORDER BY created_at ASC, id ASC`,
+          { ":tid": targetTicketId }
+        );
+        if (Array.isArray(rawReplies) && rawReplies.length > 0) {
+          replies = rawReplies.map((r) => {
+            const sType = String(r.sender_type || "user").trim().toLowerCase() === "admin" ? "admin" : "user";
+            const sId = r.sender_id !== undefined && r.sender_id !== null ? String(r.sender_id) : null;
+            const msgText = String(r.message ?? "");
+            return {
+              id: r.id,
+              ticket_id: String(r.ticket_id),
+              sender_type: sType,
+              sender_id: sId,
+              user_id: sId,
+              from: sType,
+              is_admin_reply: sType === "admin",
+              message: msgText,
+              body: msgText,
+              created_at: r.created_at,
+              at: r.created_at,
+            };
+          });
+        }
+      } catch {
+        replies = null;
+      }
+
+      if (!Array.isArray(replies) || replies.length === 0) {
+        replies = [fallbackReplyObj];
+      }
+
+      const createdReply =
+        replies.find((r) => replyId > 0 && Number(r.id) === replyId) ||
+        replies[replies.length - 1] ||
+        fallbackReplyObj;
+
+      const finalStatus = String(
+        preservedTicketStatus ||
+          updatedTicket?.status ||
+          nextStatus
       );
 
-      await enqueueNotification(
-        ctx.db,
-        {
-          userId: String(ticket.user_id),
-          channel: "telegram",
-          priority: "high",
-          payload: {
-            type: "ticket_reply",
-            ticket_id: ticket.id,
-            message,
-          },
+      return ctx.json({
+        status: "success",
+        ticket_id: targetTicketId,
+        status_updated: finalStatus,
+        idempotent_replay: idempotentReplayed,
+        reply: createdReply,
+        message: createdReply,
+        ticket: {
+          ...(updatedTicket || priorTicket),
+          id: targetTicketId,
+          user_id: String(priorTicket.user_id),
+          status: finalStatus,
+          replies,
+          messages: replies,
         },
-        { prefix: p }
-      );
+        replies,
+        messages: replies,
+      });
+    },
 
-      return ctx.json({ status: "success", ticket_id: ticket.id, status_updated: "answered" });
+    async handleAdminReplyTicket(ctx, ticketId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/tickets/:id/reply");
+      return await this.handleReplyTicket(ctx, ticketId);
     },
 
     async handleDeleteTicket(ctx, ticketId) {

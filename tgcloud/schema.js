@@ -932,8 +932,12 @@ export const ticketReplies = table("ticket_replies", {
   senderId: text("sender_id"),
   message: text("message").notNull(),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  idempotencyKey: text("idempotency_key"),
 }, (t) => ({
   ticketIdIdx: index("idx_ticket_replies_ticket_id").on(t.ticketId),
+  uqIdempotencyIdx: uniqueIndex("uq_ticket_replies_idempotency")
+    .on(t.ticketId, t.senderType, sql`COALESCE(${t.senderId}, '')`, t.idempotencyKey)
+    .where(sql`idempotency_key IS NOT NULL`),
 }));
 
 // 46. referral_reward_tiers

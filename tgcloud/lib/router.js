@@ -600,10 +600,22 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/tickets") {
         return await handlers.handleListUserTickets(authedCtx);
       }
-      if (method === "POST" && /^\/api\/tickets\/[A-Za-z0-9_\-]+\/reply$/.test(pathname)) {
+      if (method === "GET" && /^\/api\/tickets\/[^/]*\/messages$/.test(pathname)) {
+        const ticketId = pathname.slice("/api/tickets/".length, -"/messages".length);
+        return await handlers.handleGetTicketMessages(authedCtx, ticketId);
+      }
+      if (method === "POST" && /^\/api\/tickets\/[^/]*\/messages$/.test(pathname)) {
+        const ticketId = pathname.slice("/api/tickets/".length, -"/messages".length);
+        return await handlers.handleAddTicketMessage(authedCtx, ticketId);
+      }
+      if (method === "POST" && /^\/api\/tickets\/[^/]*\/reply$/.test(pathname)) {
+        const ticketId = pathname.slice("/api/tickets/".length, -"/reply".length);
+        return await handlers.handleReplyTicket(authedCtx, ticketId);
+      }
+      if (method === "POST" && /^\/api\/admin\/tickets\/[^/]*\/reply$/.test(pathname)) {
         const adminCheck = requireAdminGate();
         if (adminCheck) return adminCheck;
-        const ticketId = pathname.split("/")[3];
+        const ticketId = pathname.slice("/api/admin/tickets/".length, -"/reply".length);
         return await handlers.handleAdminReplyTicket(authedCtx, ticketId);
       }
       if (method === "DELETE" && /^\/api\/tickets\/[A-Za-z0-9_\-]+$/.test(pathname)) {

@@ -6,14 +6,19 @@
 
 import { computeSha256Hex } from "./cascades.js";
 
-export const SCHEMA_VERSION = "1.2.0-phase3.2.5-2-hardened";
-export const SCHEMA_CHECKSUM = "4eeafaeefea7a902";
+export const SCHEMA_VERSION = "1.3.0-phase5h-2i-hardened";
+export const SCHEMA_CHECKSUM = "c47f78edd91c704a";
 
 export const INCREMENTAL_COLUMNS = Object.freeze([
   {
     table: "users",
     column: "created_by_update_id",
     typeDef: "INTEGER",
+  },
+  {
+    table: "ticket_replies",
+    column: "idempotency_key",
+    typeDef: "TEXT",
   },
 ]);
 
@@ -200,7 +205,7 @@ export const TABLE_DEFINITIONS = Object.freeze([
   },
   {
     "table": "ticket_replies",
-    "sql": "CREATE TABLE ticket_replies (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  ticket_id TEXT NOT NULL,\n  sender_type TEXT NOT NULL,\n  sender_id TEXT,\n  message TEXT NOT NULL,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch())\n)"
+    "sql": "CREATE TABLE ticket_replies (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  ticket_id TEXT NOT NULL,\n  sender_type TEXT NOT NULL,\n  sender_id TEXT,\n  message TEXT NOT NULL,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  idempotency_key TEXT\n)"
   },
   {
     "table": "tickets",
@@ -1358,6 +1363,19 @@ export const INDEX_DEFINITIONS = Object.freeze([
     "sql": "CREATE INDEX IF NOT EXISTS idx_ticket_replies_ticket_id ON ticket_replies (ticket_id)"
   },
   {
+    "table": "ticket_replies",
+    "name": "uq_ticket_replies_idempotency",
+    "unique": true,
+    "cols": [
+      "ticket_id",
+      "sender_type",
+      "COALESCE(sender_id, '')",
+      "idempotency_key"
+    ],
+    "whereClause": "idempotency_key IS NOT NULL",
+    "sql": "CREATE UNIQUE INDEX IF NOT EXISTS uq_ticket_replies_idempotency ON ticket_replies (ticket_id, sender_type, COALESCE(sender_id, ''), idempotency_key) WHERE idempotency_key IS NOT NULL"
+  },
+  {
     "table": "referral_reward_tiers",
     "name": "idx_referral_tiers_count",
     "unique": false,
@@ -1770,7 +1788,7 @@ export async function seedDefaults(db, options = {}) {
  * Repeatable, interruption-safe Migration Up:
  * 1. Creates `_schema_migrations` first and records `status = "applying"` for `SCHEMA_VERSION`
  *    while preserving all historical migration rows.
- * 2. Applies all 57 tables, incremental columns (`users.created_by_update_id`), 117 explicit indexes, and 18 triggers idempotently.
+ * 2. Applies all 57 tables, incremental columns (`users.created_by_update_id`, `ticket_replies.idempotency_key`), 118 explicit indexes, and 18 triggers idempotently.
  * 3. Seeds baseline configuration rows.
  * 4. Verifies schema integrity via `verifySchema` before marking `status = "applied"`.
  */
@@ -1782,7 +1800,7 @@ export async function migrateUp(db, options = {}) {
     await safeExecDDL(db, renderCreateTableSQL(migrationsTableDef, p));
     await db.run(
       `INSERT INTO ${p}_schema_migrations (version, name, checksum, status, applied_at, rolled_back_at)
-       VALUES (:ver, 'phase3_2_5_2_dispatcher_remediation', :chk, 'applying', unixepoch(), NULL)
+       VALUES (:ver, 'phase5h_2i_ticket_reply_idempotency', :chk, 'applying', unixepoch(), NULL)
        ON CONFLICT(version) DO UPDATE SET
          checksum = :chk,
          status = 'applying',
@@ -1799,6 +1817,19 @@ export async function migrateUp(db, options = {}) {
 
   if (options.simulateInterruptAfterTables) {
     throw new Error("MIGRATION_INTERRUPTED_AFTER_TABLES");
+  }
+
+  const existingIdemIdx = await db.get(
+    `SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = :idxName`,
+    { ":idxName": `${p}uq_ticket_replies_idempotency` }
+  );
+  if (
+    existingIdemIdx &&
+    typeof existingIdemIdx.sql === "string" &&
+    existingIdemIdx.sql.length > 0 &&
+    !existingIdemIdx.sql.toUpperCase().includes("COALESCE(SENDER_ID")
+  ) {
+    await safeExecDDL(db, `DROP INDEX IF EXISTS ${p}uq_ticket_replies_idempotency`);
   }
 
   for (const idx of INDEX_DEFINITIONS) {
@@ -1905,6 +1936,18 @@ export async function verifySchema(db, options = {}) {
   const missingIndexes = INDEX_DEFINITIONS
     .map((i) => `${p}${i.name}`)
     .filter((name) => !existingIndexes.has(name));
+
+  const idemIdxName = `${p}uq_ticket_replies_idempotency`;
+  const idemIdxRow = masterRows.find((r) => r.type === "index" && r.name === idemIdxName);
+  if (
+    idemIdxRow &&
+    typeof idemIdxRow.sql === "string" &&
+    idemIdxRow.sql.length > 0 &&
+    !idemIdxRow.sql.toUpperCase().includes("COALESCE(SENDER_ID") &&
+    !missingIndexes.includes(idemIdxName)
+  ) {
+    missingIndexes.push(idemIdxName);
+  }
 
   const missingTriggers = TRIGGER_TEMPLATES
     .map((t) => `${p}${t.name}`)

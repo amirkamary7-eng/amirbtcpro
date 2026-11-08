@@ -1605,41 +1605,514 @@ async function fetchTicketReplies(ticketId) {
 }
 window.fetchTicketReplies = fetchTicketReplies;
 
+var ADMIN_TICKET_REPLY_IDEM_STORAGE_KEY = 'ab_ticket_reply_idem_v1';
+var ADMIN_TICKET_REPLY_IDEM_NS_SECRET_KEY = 'ab_ticket_reply_ns_s_v1';
+var ADMIN_TICKET_REPLY_IDEM_TTL_MS = 24 * 60 * 60 * 1000;
+var _adminTicketReplyIdemSeq = 0;
+var _adminTicketReplyOpSeq = 0;
+var _adminTicketReplyInMemoryNsSecret = null;
+var _adminTicketReplyAccountNsCache = new Map();
+var _adminTicketReplyRetryMap = new Map();
+var _adminTicketReplyInFlightKeys = new Set();
+var _adminTicketReplyInFlightOps = new Map();
+
+function _normalizeAdminTicketDraftText(message) {
+    return String(message != null ? message : '').trim();
+}
+
+function _computeAdminTicketDraftSig(message) {
+    var str = _normalizeAdminTicketDraftText(message);
+    var h1 = 0x811c9dc5;
+    var h2 = 0x41c6ce57;
+    var h3 = 0x9e3779b9;
+    for (var i = 0; i < str.length; i++) {
+        var c = str.charCodeAt(i);
+        h1 ^= c;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= c ^ (i & 0xff);
+        h2 = Math.imul(h2, 0x1000193b);
+        h3 = (Math.imul(h3 ^ (c + i), 0x85ebca6b) >>> 0);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 0x85ebca6b) >>> 0;
+    h2 = Math.imul(h2 ^ (h2 >>> 13), 0xc2b2ae35) >>> 0;
+    h3 = Math.imul(h3 ^ (h3 >>> 15), 0x27d4eb2f) >>> 0;
+    var edge = str.length > 0
+        ? ((str.charCodeAt(0) & 0xffff) * 65537 + (str.charCodeAt(str.length - 1) & 0xffff)).toString(36)
+        : '0';
+    return 'v2_' + h1.toString(36) + '_' + h2.toString(36) + '_' + h3.toString(36) + '_' + edge + '_' + str.length.toString(36);
+}
+
+function _generateAdminRandomOpaqueToken(byteLen) {
+    var len = byteLen || 16;
+    var rand = '';
+    try {
+        if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+            var bytes = new Uint8Array(len);
+            crypto.getRandomValues(bytes);
+            rand = Array.from(bytes, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+        } else if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+            rand = crypto.randomUUID().replace(/-/g, '');
+        }
+    } catch (_) {}
+    if (!rand) {
+        rand = Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+    }
+    return rand;
+}
+
+function _getOrCreateAdminTicketReplyNsSecret() {
+    var secret = '';
+    try {
+        if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+            secret = sessionStorage.getItem(ADMIN_TICKET_REPLY_IDEM_NS_SECRET_KEY) || '';
+        }
+    } catch (_) {}
+    if (!secret) {
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage) {
+                secret = localStorage.getItem(ADMIN_TICKET_REPLY_IDEM_NS_SECRET_KEY) || '';
+            }
+        } catch (_) {}
+    }
+    if (!secret || !/^[A-Za-z0-9_-]{16,128}$/.test(secret)) {
+        secret = _adminTicketReplyInMemoryNsSecret || ('ns_' + _generateAdminRandomOpaqueToken(16));
+    }
+    _adminTicketReplyInMemoryNsSecret = secret;
+    try { if (typeof sessionStorage !== 'undefined' && sessionStorage) sessionStorage.setItem(ADMIN_TICKET_REPLY_IDEM_NS_SECRET_KEY, secret); } catch (_) {}
+    try { if (typeof localStorage !== 'undefined' && localStorage) localStorage.setItem(ADMIN_TICKET_REPLY_IDEM_NS_SECRET_KEY, secret); } catch (_) {}
+    return secret;
+}
+
+function _resolveRawAdminTicketAccountId() {
+    try {
+        if (typeof getUserId === 'function') {
+            var uid = String(getUserId() != null ? getUserId() : '').trim();
+            if (uid) return uid;
+        }
+    } catch (_) {}
+    try {
+        if (typeof getTelegramUser === 'function') {
+            var u = getTelegramUser();
+            if (u && u.id != null) return String(u.id).trim();
+        }
+    } catch (_) {}
+    try {
+        if (typeof _adminData === 'object' && _adminData && _adminData.telegram_id != null) {
+            return String(_adminData.telegram_id).trim();
+        }
+    } catch (_) {}
+    return 'admin';
+}
+
+function _resolveAdminTicketAccountNamespace() {
+    var rawAccount = _resolveRawAdminTicketAccountId();
+    var secret = _getOrCreateAdminTicketReplyNsSecret();
+    var cacheKey = secret + '|' + rawAccount;
+    if (_adminTicketReplyAccountNsCache.has(cacheKey)) {
+        return _adminTicketReplyAccountNsCache.get(cacheKey);
+    }
+    var mixed = _computeAdminTicketDraftSig('acct_ns_v2|' + secret + '|' + rawAccount + '|' + secret.split('').reverse().join(''));
+    var opaqueNs = 'ns_' + mixed.replace(/^v2_/, '').replace(/[^A-Za-z0-9]/g, '').slice(0, 24);
+    _adminTicketReplyAccountNsCache.set(cacheKey, opaqueNs);
+    return opaqueNs;
+}
+
+function _buildAdminTicketReplyBaseSlotKey(ticketId) {
+    var accountNs = _resolveAdminTicketAccountNamespace();
+    var cleanTicketId = String(ticketId != null ? ticketId : '').trim();
+    return 'admin_reply:' + accountNs + ':' + cleanTicketId;
+}
+
+function _buildAdminTicketReplyOpKey(ticketId, sig) {
+    var baseSlot = _buildAdminTicketReplyBaseSlotKey(ticketId);
+    var cleanSig = String(sig || '').trim();
+    return baseSlot + ':' + cleanSig;
+}
+
+function _generateAdminTicketClientMessageId() {
+    var seq = (++_adminTicketReplyIdemSeq).toString(36);
+    var ts = Date.now().toString(36);
+    var rand = _generateAdminRandomOpaqueToken(12);
+    return ('tkadm_' + ts + '_' + seq + '_' + rand).slice(0, 120);
+}
+
+function _readAdminTicketReplyIdemStorage() {
+    var now = Date.now();
+    var merged = {};
+    var storages = [];
+    try { if (typeof sessionStorage !== 'undefined' && sessionStorage) storages.push(sessionStorage); } catch (_) {}
+    try { if (typeof localStorage !== 'undefined' && localStorage) storages.push(localStorage); } catch (_) {}
+    for (var i = 0; i < storages.length; i++) {
+        try {
+            var raw = storages[i].getItem(ADMIN_TICKET_REPLY_IDEM_STORAGE_KEY);
+            if (!raw) continue;
+            var parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') continue;
+            var keys = Object.keys(parsed);
+            for (var j = 0; j < keys.length; j++) {
+                var k = keys[j];
+                if (typeof k !== 'string' || !/^(reply|user_msg|admin_reply):ns_[A-Za-z0-9]+:/.test(k)) continue;
+                var v = parsed[k];
+                if (
+                    v &&
+                    typeof v === 'object' &&
+                    typeof v.key === 'string' &&
+                    /^[A-Za-z0-9_.:-]{1,128}$/.test(v.key) &&
+                    typeof v.sig === 'string' &&
+                    Number.isFinite(Number(v.ts)) &&
+                    (now - Number(v.ts)) >= 0 &&
+                    (now - Number(v.ts)) < ADMIN_TICKET_REPLY_IDEM_TTL_MS
+                ) {
+                    if (!merged[k] || Number(v.ts || 0) > Number(merged[k].ts || 0)) {
+                        merged[k] = { key: v.key, sig: v.sig, ts: Number(v.ts) };
+                    }
+                }
+            }
+        } catch (_) {}
+    }
+    return merged;
+}
+
+function _writeAdminTicketReplyIdemStorage(mapObj) {
+    var cleanMap = {};
+    var now = Date.now();
+    if (mapObj && typeof mapObj === 'object') {
+        var keys = Object.keys(mapObj);
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (typeof k !== 'string' || !/^(reply|user_msg|admin_reply):ns_[A-Za-z0-9]+:/.test(k)) continue;
+            var v = mapObj[k];
+            if (
+                v &&
+                typeof v === 'object' &&
+                typeof v.key === 'string' &&
+                typeof v.sig === 'string' &&
+                Number.isFinite(Number(v.ts)) &&
+                (now - Number(v.ts)) < ADMIN_TICKET_REPLY_IDEM_TTL_MS
+            ) {
+                cleanMap[k] = { key: v.key, sig: v.sig, ts: Number(v.ts) };
+            }
+        }
+    }
+    var serialized = JSON.stringify(cleanMap);
+    try { if (typeof sessionStorage !== 'undefined' && sessionStorage) sessionStorage.setItem(ADMIN_TICKET_REPLY_IDEM_STORAGE_KEY, serialized); } catch (_) {}
+    try { if (typeof localStorage !== 'undefined' && localStorage) localStorage.setItem(ADMIN_TICKET_REPLY_IDEM_STORAGE_KEY, serialized); } catch (_) {}
+}
+
+function _getValidInMemoryAdminTicketReplyCandidate(lookupKey, now) {
+    var tsNow = now != null ? now : Date.now();
+    var mem = _adminTicketReplyRetryMap.get(lookupKey);
+    if (!mem) return null;
+    var ts = Number(mem.ts);
+    if (!Number.isFinite(ts) || (tsNow - ts) < 0 || (tsNow - ts) >= ADMIN_TICKET_REPLY_IDEM_TTL_MS) {
+        _adminTicketReplyRetryMap.delete(lookupKey);
+        return null;
+    }
+    return mem;
+}
+
+function _isAdminTicketReplyCandidateMatch(candidate, normalizedText, sig, baseSlotKey) {
+    if (!candidate || typeof candidate !== 'object') return false;
+    if (typeof candidate.key !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(candidate.key)) return false;
+    if (candidate.baseSlotKey && candidate.baseSlotKey !== baseSlotKey) return false;
+    if (typeof candidate.text === 'string') {
+        return candidate.text === normalizedText && candidate.sig === sig;
+    }
+    return candidate.sig === sig;
+}
+
+function _acquireAdminTicketReplyKey(ticketId, message, textarea) {
+    var now = Date.now();
+    var normalizedText = _normalizeAdminTicketDraftText(message);
+    var sig = _computeAdminTicketDraftSig(normalizedText);
+    var baseSlotKey = _buildAdminTicketReplyBaseSlotKey(ticketId);
+    var opKey = _buildAdminTicketReplyOpKey(ticketId, sig);
+    var persisted = _readAdminTicketReplyIdemStorage();
+
+    var inFlightOp = _adminTicketReplyInFlightOps.get(opKey);
+    if (
+        inFlightOp &&
+        inFlightOp.text === normalizedText &&
+        inFlightOp.sig === sig &&
+        typeof inFlightOp.key === 'string' &&
+        /^[A-Za-z0-9_.:-]{1,128}$/.test(inFlightOp.key)
+    ) {
+        return inFlightOp.key;
+    }
+
+    var candidate = _getValidInMemoryAdminTicketReplyCandidate(opKey, now) || _getValidInMemoryAdminTicketReplyCandidate(baseSlotKey, now);
+    if (candidate && !_isAdminTicketReplyCandidateMatch(candidate, normalizedText, sig, baseSlotKey)) {
+        candidate = null;
+    }
+    if (!candidate) {
+        var storageCand = persisted[opKey] || persisted[baseSlotKey] || null;
+        if (storageCand && _isAdminTicketReplyCandidateMatch(storageCand, normalizedText, sig, baseSlotKey)) {
+            candidate = storageCand;
+        }
+    }
+    if (
+        !candidate &&
+        textarea &&
+        typeof textarea._pendingClientMessageId === 'string' &&
+        textarea._pendingClientMessageBaseSlot === baseSlotKey &&
+        textarea._pendingClientMessageText === normalizedText &&
+        textarea._pendingClientMessageSig === sig &&
+        Number.isFinite(Number(textarea._pendingClientMessageTs)) &&
+        (now - Number(textarea._pendingClientMessageTs)) >= 0 &&
+        (now - Number(textarea._pendingClientMessageTs)) < ADMIN_TICKET_REPLY_IDEM_TTL_MS
+    ) {
+        candidate = {
+            key: textarea._pendingClientMessageId,
+            sig: textarea._pendingClientMessageSig,
+            text: textarea._pendingClientMessageText,
+            baseSlotKey: baseSlotKey,
+            opKey: opKey,
+            ts: Number(textarea._pendingClientMessageTs)
+        };
+    }
+
+    var key = null;
+    var ts = now;
+    if (
+        candidate &&
+        _isAdminTicketReplyCandidateMatch(candidate, normalizedText, sig, baseSlotKey) &&
+        !_adminTicketReplyInFlightKeys.has(candidate.key)
+    ) {
+        key = candidate.key;
+        ts = Number.isFinite(Number(candidate.ts)) ? Number(candidate.ts) : now;
+    } else {
+        key = _generateAdminTicketClientMessageId();
+        ts = now;
+    }
+
+    var opToken = ++_adminTicketReplyOpSeq;
+    var memEntry = { key: key, sig: sig, text: normalizedText, baseSlotKey: baseSlotKey, opKey: opKey, ts: ts, opToken: opToken, state: 'in_flight' };
+    var storageEntry = { key: key, sig: sig, ts: ts };
+    _adminTicketReplyInFlightKeys.add(key);
+    _adminTicketReplyRetryMap.set(opKey, memEntry);
+    _adminTicketReplyRetryMap.set(baseSlotKey, memEntry);
+    persisted[opKey] = storageEntry;
+    persisted[baseSlotKey] = storageEntry;
+    _writeAdminTicketReplyIdemStorage(persisted);
+    if (textarea) {
+        textarea._pendingClientMessageId = key;
+        textarea._pendingClientMessageSig = sig;
+        textarea._pendingClientMessageText = normalizedText;
+        textarea._pendingClientMessageBaseSlot = baseSlotKey;
+        textarea._pendingClientMessageSlot = opKey;
+        textarea._pendingClientMessageTs = ts;
+        textarea._pendingClientMessageOpToken = opToken;
+        if (textarea.dataset) {
+            textarea.dataset.clientMessageId = key;
+        }
+    }
+    return key;
+}
+
+function _isAdminTicketReplyConflictError(err) {
+    if (!err || typeof err !== 'object') return false;
+    var status = Number(err.status || (err.body && err.body.status) || 0);
+    var code = String(err.code || (err.body && err.body.code) || '').trim();
+    var msg = String(err.message || (err.body && err.body.message) || '').trim();
+    if (code === 'IDEMPOTENCY_KEY_CONFLICT') return true;
+    if (status === 409 && /IDEMPOTENCY_KEY_CONFLICT|different message payload/i.test(msg + ' ' + code)) {
+        return true;
+    }
+    if (/IDEMPOTENCY_KEY_CONFLICT/i.test(msg)) return true;
+    return false;
+}
+
+function _isConfirmedAdminTicketReplySuccess(resp) {
+    if (!resp || typeof resp !== 'object' || Array.isArray(resp)) return false;
+    if (resp.status === 'error' || resp.ok === false) return false;
+    if (resp.status !== 'success' && resp.ok !== true) return false;
+
+    if (resp.reply && typeof resp.reply === 'object' && !Array.isArray(resp.reply)) {
+        if (resp.reply.id != null || resp.reply.ticket_id != null || typeof resp.reply.message === 'string') {
+            return true;
+        }
+    }
+    if (resp.message && typeof resp.message === 'object' && !Array.isArray(resp.message)) {
+        if (resp.message.id != null || resp.message.ticket_id != null || typeof resp.message.message === 'string') {
+            return true;
+        }
+    }
+    if (resp.ticket && typeof resp.ticket === 'object' && !Array.isArray(resp.ticket)) {
+        if (resp.ticket.id != null || Array.isArray(resp.ticket.replies) || Array.isArray(resp.ticket.messages)) {
+            return true;
+        }
+    }
+    if (typeof resp.ticket_id === 'string' && resp.ticket_id.trim() !== '' && (Array.isArray(resp.replies) || Array.isArray(resp.messages))) {
+        return true;
+    }
+    if (resp.status === 'success' && typeof resp.message === 'string' && resp.message.trim().length > 0) {
+        return true;
+    }
+    return false;
+}
+
+function _releaseAdminTicketReplyKey(ticketId, key, message, textarea, opToken, err) {
+    if (key) _adminTicketReplyInFlightKeys.delete(key);
+    if (!key) return;
+    if (_isAdminTicketReplyConflictError(err)) {
+        _clearAdminTicketReplyKey(ticketId, key, textarea, opToken, message);
+        return;
+    }
+    var normalizedText = _normalizeAdminTicketDraftText(message);
+    var sig = _computeAdminTicketDraftSig(normalizedText);
+    var baseSlotKey = _buildAdminTicketReplyBaseSlotKey(ticketId);
+    var opKey = _buildAdminTicketReplyOpKey(ticketId, sig);
+
+    var currentOpMem = _adminTicketReplyRetryMap.get(opKey);
+    var currentBaseMem = _adminTicketReplyRetryMap.get(baseSlotKey);
+    var refMem = (currentOpMem && currentOpMem.key === key)
+        ? currentOpMem
+        : (currentBaseMem && currentBaseMem.key === key ? currentBaseMem : null);
+    if (!refMem) {
+        return;
+    }
+    if (opToken != null && refMem.opToken != null && refMem.opToken !== opToken) {
+        return;
+    }
+
+    var ts = Number.isFinite(Number(refMem.ts)) ? Number(refMem.ts) : Date.now();
+    var memEntry = { key: key, sig: sig, text: normalizedText, baseSlotKey: baseSlotKey, opKey: opKey, ts: ts, opToken: refMem.opToken, state: 'retryable' };
+    _adminTicketReplyRetryMap.set(opKey, memEntry);
+    if (!currentBaseMem || currentBaseMem.key === key || (opToken != null && currentBaseMem.opToken === opToken)) {
+        _adminTicketReplyRetryMap.set(baseSlotKey, memEntry);
+    }
+
+    var persisted = _readAdminTicketReplyIdemStorage();
+    var storageChanged = false;
+    if (!persisted[opKey] || persisted[opKey].key === key) {
+        persisted[opKey] = { key: key, sig: sig, ts: ts };
+        storageChanged = true;
+    }
+    if (!persisted[baseSlotKey] || persisted[baseSlotKey].key === key) {
+        persisted[baseSlotKey] = { key: key, sig: sig, ts: ts };
+        storageChanged = true;
+    }
+    if (storageChanged) {
+        _writeAdminTicketReplyIdemStorage(persisted);
+    }
+
+    if (
+        textarea &&
+        (!textarea._pendingClientMessageId || textarea._pendingClientMessageId === key) &&
+        (opToken == null || !textarea._pendingClientMessageOpToken || textarea._pendingClientMessageOpToken === opToken)
+    ) {
+        textarea._pendingClientMessageId = key;
+        textarea._pendingClientMessageSig = sig;
+        textarea._pendingClientMessageText = normalizedText;
+        textarea._pendingClientMessageBaseSlot = baseSlotKey;
+        textarea._pendingClientMessageSlot = opKey;
+        textarea._pendingClientMessageTs = ts;
+        if (textarea.dataset) {
+            textarea.dataset.clientMessageId = key;
+        }
+    }
+}
+
+function _clearAdminTicketReplyKey(ticketId, key, textarea, opToken, message) {
+    if (key) _adminTicketReplyInFlightKeys.delete(key);
+    var baseSlotKey = _buildAdminTicketReplyBaseSlotKey(ticketId);
+    var sig = message !== undefined ? _computeAdminTicketDraftSig(message) : null;
+    var opKey = sig ? _buildAdminTicketReplyOpKey(ticketId, sig) : null;
+
+    if (opKey) {
+        var opMem = _adminTicketReplyRetryMap.get(opKey);
+        if (opMem && (!key || opMem.key === key) && (opToken == null || !opMem.opToken || opMem.opToken === opToken)) {
+            _adminTicketReplyRetryMap.delete(opKey);
+        }
+    }
+    var memEntries = Array.from(_adminTicketReplyRetryMap.entries());
+    for (var i = 0; i < memEntries.length; i++) {
+        var mk = memEntries[i][0];
+        var mv = memEntries[i][1];
+        if (
+            (mk === baseSlotKey || mk.indexOf(baseSlotKey + ':') === 0) &&
+            mv &&
+            (!key || mv.key === key) &&
+            (opToken == null || !mv.opToken || mv.opToken === opToken)
+        ) {
+            _adminTicketReplyRetryMap.delete(mk);
+        }
+    }
+
+    var persisted = _readAdminTicketReplyIdemStorage();
+    var storageChanged = false;
+    var pKeys = Object.keys(persisted);
+    for (var j = 0; j < pKeys.length; j++) {
+        var pk = pKeys[j];
+        if ((pk === baseSlotKey || pk.indexOf(baseSlotKey + ':') === 0) && (!key || persisted[pk].key === key)) {
+            delete persisted[pk];
+            storageChanged = true;
+        }
+    }
+    if (storageChanged) {
+        _writeAdminTicketReplyIdemStorage(persisted);
+    }
+
+    if (
+        textarea &&
+        (!key || textarea._pendingClientMessageId === key) &&
+        (opToken == null || !textarea._pendingClientMessageOpToken || textarea._pendingClientMessageOpToken === opToken)
+    ) {
+        delete textarea._pendingClientMessageId;
+        delete textarea._pendingClientMessageSig;
+        delete textarea._pendingClientMessageText;
+        delete textarea._pendingClientMessageBaseSlot;
+        delete textarea._pendingClientMessageSlot;
+        delete textarea._pendingClientMessageTs;
+        delete textarea._pendingClientMessageOpToken;
+        if (textarea.dataset) {
+            delete textarea.dataset.clientMessageId;
+        }
+    }
+}
+
+var _resolveAdminTicketReplyAccountNs = _resolveAdminTicketAccountNamespace;
+
 async function adminReplyTicket(ticketId) {
-    var textarea = document.getElementById('adm-reply-' + ticketId);
-    if (!textarea) return;
-    var message = textarea.value.trim();
+    var ta = document.getElementById('adm-reply-' + ticketId);
+    if (!ta) return;
+    var message = _normalizeAdminTicketDraftText(ta.value);
     if (!message) { showAdminToast(t('adm_tk_reply_empty'), 'error'); return; }
     if (message.length > 1500) { showAdminToast(t('adm_tk_reply_too_long'), 'error'); return; }
-    try {
-        await adminApiFetch('/api/admin/tickets/' + ticketId + '/reply', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: message })
-        });
-        showAdminToast(t('adm_tk_reply_sent'), 'success');
-        _adminTicketsExpanded[ticketId] = true;
-        // BUG 2 FIX: Optimistically render the admin reply immediately into
-        // the .tk-replies container, without waiting for the GET. The message
-        // is escaped via adminEscapeHtml (existing helper) to prevent XSS.
-        var repliesEl = document.getElementById('adm-ticket-replies-' + ticketId);
-        if (repliesEl) {
-            var optimisticHtml = '<div class="tk-msg tk-msg-admin">' +
-                '<div class="tk-msg-header"><span class="tk-msg-author">' + t('adm_tk_admin_label') + '</span><span class="tk-msg-time">' + adminFormatDate(new Date().toISOString()) + '</span></div>' +
-                '<div class="tk-msg-body">' + adminEscapeHtml(message) + '</div>' +
-                '</div>';
-            repliesEl.insertAdjacentHTML('beforeend', optimisticHtml);
+    var sig = _computeAdminTicketDraftSig(message);
+    var opKey = _buildAdminTicketReplyOpKey(ticketId, sig);
+    var inFl = _adminTicketReplyInFlightOps.get(opKey);
+    if (inFl && inFl.text === message && inFl.sig === sig) return inFl.promise;
+    var key = _acquireAdminTicketReplyKey(ticketId, message, ta);
+    var mem = _adminTicketReplyRetryMap.get(opKey);
+    var tok = mem ? mem.opToken : null;
+    var p = (async () => {
+        try {
+            var resp = await adminApiFetch('/api/admin/tickets/' + ticketId + '/reply', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Idempotency-Key': key },
+                body: JSON.stringify({ message: message, client_message_id: key })
+            });
+            if (!_isConfirmedAdminTicketReplySuccess(resp)) throw new Error((resp && resp.message) || 'Invalid reply response');
+            _clearAdminTicketReplyKey(ticketId, key, ta, tok, message);
+            if (ta && _normalizeAdminTicketDraftText(ta.value) === message) ta.value = '';
+            showAdminToast(t('adm_tk_reply_sent'), 'success');
+            _adminTicketsExpanded[ticketId] = true;
+            var el = document.getElementById('adm-ticket-replies-' + ticketId);
+            if (el) el.insertAdjacentHTML('beforeend', '<div class="tk-msg tk-msg-admin"><div class="tk-msg-header"><span class="tk-msg-author">' + t('adm_tk_admin_label') + '</span><span class="tk-msg-time">' + adminFormatDate(new Date().toISOString()) + '</span></div><div class="tk-msg-body">' + adminEscapeHtml(message) + '</div></div>');
+            await fetchTicketReplies(ticketId);
+            return resp;
+        } catch (e) {
+            _releaseAdminTicketReplyKey(ticketId, key, message, ta, tok, e);
+            showAdminToast(t('adm_tk_reply_failed'), 'error');
+            console.error('adminReplyTicket:', e);
+        } finally {
+            var cur = _adminTicketReplyInFlightOps.get(opKey);
+            if (cur && cur.opToken === tok) _adminTicketReplyInFlightOps.delete(opKey);
         }
-        // BUG 2 FIX: Await reconciliation from the server. The server response
-        // remains authoritative — if it includes the new reply, it replaces
-        // the optimistic one. If it returns stale data (Hyperdrive cache not
-        // yet expired), the optimistic reply stays visible until a later
-        // fetchTicketReplies call returns fresh data.
-        await fetchTicketReplies(ticketId);
-    } catch (e) {
-        showAdminToast(t('adm_tk_reply_failed'), 'error');
-        console.error('adminReplyTicket:', e);
-    }
+    })();
+    _adminTicketReplyInFlightOps.set(opKey, { opToken: tok, key: key, text: message, sig: sig, promise: p });
+    return p;
 }
 
 async function adminSetTicketStatus(ticketId, status) {
