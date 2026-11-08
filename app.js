@@ -12551,6 +12551,456 @@ async function submitTicket() {
     }
 }
 
+const TICKET_REPLY_IDEM_STORAGE_KEY = 'ab_ticket_reply_idem_v1';
+const TICKET_REPLY_IDEM_NS_SECRET_KEY = 'ab_ticket_reply_ns_s_v1';
+const TICKET_REPLY_IDEM_TTL_MS = 24 * 60 * 60 * 1000;
+let _ticketReplyIdemSeq = 0;
+let _ticketReplyOpSeq = 0;
+let _ticketReplyInMemoryNsSecret = null;
+const _ticketReplyAccountNsCache = new Map();
+const _ticketReplyRetryMap = new Map();
+const _ticketReplyInFlightKeys = new Set();
+const _ticketReplyInFlightOps = new Map();
+
+function _normalizeTicketDraftText(message) {
+    return String(message ?? '').trim();
+}
+
+function _computeTicketDraftSignature(message) {
+    const str = _normalizeTicketDraftText(message);
+    let h1 = 0x811c9dc5;
+    let h2 = 0x41c6ce57;
+    let h3 = 0x9e3779b9;
+    for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        h1 ^= c;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= c ^ (i & 0xff);
+        h2 = Math.imul(h2, 0x1000193b);
+        h3 = (Math.imul(h3 ^ (c + i), 0x85ebca6b) >>> 0);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 0x85ebca6b) >>> 0;
+    h2 = Math.imul(h2 ^ (h2 >>> 13), 0xc2b2ae35) >>> 0;
+    h3 = Math.imul(h3 ^ (h3 >>> 15), 0x27d4eb2f) >>> 0;
+    const edge = str.length > 0
+        ? ((str.charCodeAt(0) & 0xffff) * 65537 + (str.charCodeAt(str.length - 1) & 0xffff)).toString(36)
+        : '0';
+    return 'v2_' + h1.toString(36) + '_' + h2.toString(36) + '_' + h3.toString(36) + '_' + edge + '_' + str.length.toString(36);
+}
+
+function _generateRandomOpaqueToken(byteLen = 16) {
+    let rand = '';
+    try {
+        if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+            const bytes = new Uint8Array(byteLen);
+            crypto.getRandomValues(bytes);
+            rand = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        } else if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+            rand = crypto.randomUUID().replace(/-/g, '');
+        }
+    } catch (_) {}
+    if (!rand) {
+        rand = Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+    }
+    return rand;
+}
+
+function _getOrCreateTicketReplyNsSecret() {
+    let secret = '';
+    try {
+        if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+            secret = sessionStorage.getItem(TICKET_REPLY_IDEM_NS_SECRET_KEY) || '';
+        }
+    } catch (_) {}
+    if (!secret) {
+        try {
+            if (typeof localStorage !== 'undefined' && localStorage) {
+                secret = localStorage.getItem(TICKET_REPLY_IDEM_NS_SECRET_KEY) || '';
+            }
+        } catch (_) {}
+    }
+    if (!secret || !/^[A-Za-z0-9_-]{16,128}$/.test(secret)) {
+        secret = _ticketReplyInMemoryNsSecret || ('ns_' + _generateRandomOpaqueToken(16));
+    }
+    _ticketReplyInMemoryNsSecret = secret;
+    try { if (typeof sessionStorage !== 'undefined' && sessionStorage) sessionStorage.setItem(TICKET_REPLY_IDEM_NS_SECRET_KEY, secret); } catch (_) {}
+    try { if (typeof localStorage !== 'undefined' && localStorage) localStorage.setItem(TICKET_REPLY_IDEM_NS_SECRET_KEY, secret); } catch (_) {}
+    return secret;
+}
+
+function _resolveRawTicketReplyAccountId() {
+    try {
+        if (typeof getUserId === 'function') {
+            const uid = String(getUserId() ?? '').trim();
+            if (uid) return uid;
+        }
+    } catch (_) {}
+    try {
+        if (typeof getTelegramUser === 'function') {
+            const u = getTelegramUser();
+            if (u && u.id != null) return String(u.id).trim();
+        }
+    } catch (_) {}
+    return 'anon';
+}
+
+function _resolveTicketReplyAccountNamespace() {
+    const rawAccount = _resolveRawTicketReplyAccountId();
+    const secret = _getOrCreateTicketReplyNsSecret();
+    const cacheKey = `${secret}|${rawAccount}`;
+    if (_ticketReplyAccountNsCache.has(cacheKey)) {
+        return _ticketReplyAccountNsCache.get(cacheKey);
+    }
+    const mixed = _computeTicketDraftSignature(`acct_ns_v2|${secret}|${rawAccount}|${secret.split('').reverse().join('')}`);
+    const opaqueNs = 'ns_' + mixed.replace(/^v2_/, '').replace(/[^A-Za-z0-9]/g, '').slice(0, 24);
+    _ticketReplyAccountNsCache.set(cacheKey, opaqueNs);
+    return opaqueNs;
+}
+
+function _buildTicketReplyBaseSlotKey(scope, ticketId) {
+    const cleanScope = String(scope || 'reply').trim() || 'reply';
+    const accountNs = _resolveTicketReplyAccountNamespace();
+    const cleanTicketId = String(ticketId ?? '').trim();
+    return `${cleanScope}:${accountNs}:${cleanTicketId}`;
+}
+
+function _buildTicketReplyOpKey(scope, ticketId, sig) {
+    const baseSlot = _buildTicketReplyBaseSlotKey(scope, ticketId);
+    const cleanSig = String(sig || '').trim();
+    return `${baseSlot}:${cleanSig}`;
+}
+
+function _generateTicketClientMessageId(prefix = 'tkmsg') {
+    const seq = (++_ticketReplyIdemSeq).toString(36);
+    const ts = Date.now().toString(36);
+    const rand = _generateRandomOpaqueToken(12);
+    const cleanPrefix = String(prefix || 'tkmsg').replace(/[^A-Za-z0-9_-]/g, '') || 'tkmsg';
+    return `${cleanPrefix}_${ts}_${seq}_${rand}`.slice(0, 120);
+}
+
+function _readTicketReplyIdemStorage() {
+    const now = Date.now();
+    const merged = {};
+    const storages = [];
+    try { if (typeof sessionStorage !== 'undefined' && sessionStorage) storages.push(sessionStorage); } catch (_) {}
+    try { if (typeof localStorage !== 'undefined' && localStorage) storages.push(localStorage); } catch (_) {}
+    for (const st of storages) {
+        try {
+            const raw = st.getItem(TICKET_REPLY_IDEM_STORAGE_KEY);
+            if (!raw) continue;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') continue;
+            for (const [k, v] of Object.entries(parsed)) {
+                if (typeof k !== 'string' || !/^(reply|user_msg|admin_reply):ns_[A-Za-z0-9]+:/.test(k)) continue;
+                if (
+                    v &&
+                    typeof v === 'object' &&
+                    typeof v.key === 'string' &&
+                    /^[A-Za-z0-9_.:-]{1,128}$/.test(v.key) &&
+                    typeof v.sig === 'string' &&
+                    Number.isFinite(Number(v.ts)) &&
+                    (now - Number(v.ts)) >= 0 &&
+                    (now - Number(v.ts)) < TICKET_REPLY_IDEM_TTL_MS
+                ) {
+                    if (!merged[k] || Number(v.ts || 0) > Number(merged[k].ts || 0)) {
+                        merged[k] = { key: v.key, sig: v.sig, ts: Number(v.ts) };
+                    }
+                }
+            }
+        } catch (_) {}
+    }
+    return merged;
+}
+
+function _writeTicketReplyIdemStorage(mapObj) {
+    const cleanMap = {};
+    const now = Date.now();
+    if (mapObj && typeof mapObj === 'object') {
+        for (const [k, v] of Object.entries(mapObj)) {
+            if (typeof k !== 'string' || !/^(reply|user_msg|admin_reply):ns_[A-Za-z0-9]+:/.test(k)) continue;
+            if (
+                v &&
+                typeof v === 'object' &&
+                typeof v.key === 'string' &&
+                typeof v.sig === 'string' &&
+                Number.isFinite(Number(v.ts)) &&
+                (now - Number(v.ts)) < TICKET_REPLY_IDEM_TTL_MS
+            ) {
+                cleanMap[k] = { key: v.key, sig: v.sig, ts: Number(v.ts) };
+            }
+        }
+    }
+    const serialized = JSON.stringify(cleanMap);
+    try { if (typeof sessionStorage !== 'undefined' && sessionStorage) sessionStorage.setItem(TICKET_REPLY_IDEM_STORAGE_KEY, serialized); } catch (_) {}
+    try { if (typeof localStorage !== 'undefined' && localStorage) localStorage.setItem(TICKET_REPLY_IDEM_STORAGE_KEY, serialized); } catch (_) {}
+}
+
+function _getValidInMemoryTicketReplyCandidate(lookupKey, now = Date.now()) {
+    const mem = _ticketReplyRetryMap.get(lookupKey);
+    if (!mem) return null;
+    const ts = Number(mem.ts);
+    if (!Number.isFinite(ts) || (now - ts) < 0 || (now - ts) >= TICKET_REPLY_IDEM_TTL_MS) {
+        _ticketReplyRetryMap.delete(lookupKey);
+        return null;
+    }
+    return mem;
+}
+
+function _isTicketReplyCandidateMatch(candidate, normalizedText, sig, baseSlotKey) {
+    if (!candidate || typeof candidate !== 'object') return false;
+    if (typeof candidate.key !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(candidate.key)) return false;
+    if (candidate.baseSlotKey && candidate.baseSlotKey !== baseSlotKey) return false;
+    if (typeof candidate.text === 'string') {
+        return candidate.text === normalizedText && candidate.sig === sig;
+    }
+    return candidate.sig === sig;
+}
+
+function _acquireTicketReplyClientMessageId(scope, ticketId, message, textarea) {
+    const now = Date.now();
+    const cleanScope = String(scope || 'reply').trim() || 'reply';
+    const normalizedText = _normalizeTicketDraftText(message);
+    const sig = _computeTicketDraftSignature(normalizedText);
+    const baseSlotKey = _buildTicketReplyBaseSlotKey(cleanScope, ticketId);
+    const opKey = _buildTicketReplyOpKey(cleanScope, ticketId, sig);
+    const persisted = _readTicketReplyIdemStorage();
+
+    const inFlightOp = _ticketReplyInFlightOps.get(opKey);
+    if (
+        inFlightOp &&
+        inFlightOp.text === normalizedText &&
+        inFlightOp.sig === sig &&
+        typeof inFlightOp.key === 'string' &&
+        /^[A-Za-z0-9_.:-]{1,128}$/.test(inFlightOp.key)
+    ) {
+        return inFlightOp.key;
+    }
+
+    let candidate = _getValidInMemoryTicketReplyCandidate(opKey, now) || _getValidInMemoryTicketReplyCandidate(baseSlotKey, now);
+    if (candidate && !_isTicketReplyCandidateMatch(candidate, normalizedText, sig, baseSlotKey)) {
+        candidate = null;
+    }
+    if (!candidate) {
+        const storageCand = persisted[opKey] || persisted[baseSlotKey] || null;
+        if (storageCand && _isTicketReplyCandidateMatch(storageCand, normalizedText, sig, baseSlotKey)) {
+            candidate = storageCand;
+        }
+    }
+    if (
+        !candidate &&
+        textarea &&
+        typeof textarea._pendingClientMessageId === 'string' &&
+        textarea._pendingClientMessageBaseSlot === baseSlotKey &&
+        textarea._pendingClientMessageText === normalizedText &&
+        textarea._pendingClientMessageSig === sig &&
+        Number.isFinite(Number(textarea._pendingClientMessageTs)) &&
+        (now - Number(textarea._pendingClientMessageTs)) >= 0 &&
+        (now - Number(textarea._pendingClientMessageTs)) < TICKET_REPLY_IDEM_TTL_MS
+    ) {
+        candidate = {
+            key: textarea._pendingClientMessageId,
+            sig: textarea._pendingClientMessageSig,
+            text: textarea._pendingClientMessageText,
+            baseSlotKey,
+            opKey,
+            ts: Number(textarea._pendingClientMessageTs)
+        };
+    }
+
+    let key = null;
+    let ts = now;
+    if (
+        candidate &&
+        _isTicketReplyCandidateMatch(candidate, normalizedText, sig, baseSlotKey) &&
+        !_ticketReplyInFlightKeys.has(candidate.key)
+    ) {
+        key = candidate.key;
+        ts = Number.isFinite(Number(candidate.ts)) ? Number(candidate.ts) : now;
+    } else {
+        key = _generateTicketClientMessageId(cleanScope === 'user_msg' ? 'tkusr' : 'tkrpl');
+        ts = now;
+    }
+
+    const opToken = ++_ticketReplyOpSeq;
+    const memEntry = { key, sig, text: normalizedText, baseSlotKey, opKey, ts, opToken, state: 'in_flight' };
+    const storageEntry = { key, sig, ts };
+    _ticketReplyInFlightKeys.add(key);
+    _ticketReplyRetryMap.set(opKey, memEntry);
+    _ticketReplyRetryMap.set(baseSlotKey, memEntry);
+    persisted[opKey] = storageEntry;
+    persisted[baseSlotKey] = storageEntry;
+    _writeTicketReplyIdemStorage(persisted);
+    if (textarea) {
+        textarea._pendingClientMessageId = key;
+        textarea._pendingClientMessageSig = sig;
+        textarea._pendingClientMessageText = normalizedText;
+        textarea._pendingClientMessageBaseSlot = baseSlotKey;
+        textarea._pendingClientMessageSlot = opKey;
+        textarea._pendingClientMessageTs = ts;
+        textarea._pendingClientMessageOpToken = opToken;
+        if (textarea.dataset) {
+            textarea.dataset.clientMessageId = key;
+        }
+    }
+    return key;
+}
+
+function _isTicketReplyConflictError(err) {
+    if (!err || typeof err !== 'object') return false;
+    const status = Number(err.status || (err.body && err.body.status) || 0);
+    const code = String(err.code || (err.body && err.body.code) || '').trim();
+    const msg = String(err.message || (err.body && err.body.message) || '').trim();
+    if (code === 'IDEMPOTENCY_KEY_CONFLICT') return true;
+    if (status === 409 && /IDEMPOTENCY_KEY_CONFLICT|different message payload/i.test(msg + ' ' + code)) {
+        return true;
+    }
+    if (/IDEMPOTENCY_KEY_CONFLICT/i.test(msg)) return true;
+    return false;
+}
+
+function _isConfirmedTicketReplySuccess(resp) {
+    if (!resp || typeof resp !== 'object' || Array.isArray(resp)) return false;
+    if (resp.status === 'error' || resp.ok === false) return false;
+    if (resp.status !== 'success' && resp.ok !== true) return false;
+
+    if (resp.reply && typeof resp.reply === 'object' && !Array.isArray(resp.reply)) {
+        if (resp.reply.id != null || resp.reply.ticket_id != null || typeof resp.reply.message === 'string') {
+            return true;
+        }
+    }
+    if (resp.message && typeof resp.message === 'object' && !Array.isArray(resp.message)) {
+        if (resp.message.id != null || resp.message.ticket_id != null || typeof resp.message.message === 'string') {
+            return true;
+        }
+    }
+    if (resp.ticket && typeof resp.ticket === 'object' && !Array.isArray(resp.ticket)) {
+        if (resp.ticket.id != null || Array.isArray(resp.ticket.replies) || Array.isArray(resp.ticket.messages)) {
+            return true;
+        }
+    }
+    if (typeof resp.ticket_id === 'string' && resp.ticket_id.trim() !== '' && (Array.isArray(resp.replies) || Array.isArray(resp.messages))) {
+        return true;
+    }
+    return false;
+}
+
+function _releaseInFlightTicketReplyClientMessageId(scope, ticketId, key, message, textarea, opToken, err) {
+    if (key) _ticketReplyInFlightKeys.delete(key);
+    if (!key) return;
+    if (_isTicketReplyConflictError(err)) {
+        _clearTicketReplyClientMessageId(scope, ticketId, key, textarea, opToken, message);
+        return;
+    }
+    const cleanScope = String(scope || 'reply').trim() || 'reply';
+    const normalizedText = _normalizeTicketDraftText(message);
+    const sig = _computeTicketDraftSignature(normalizedText);
+    const baseSlotKey = _buildTicketReplyBaseSlotKey(cleanScope, ticketId);
+    const opKey = _buildTicketReplyOpKey(cleanScope, ticketId, sig);
+
+    const currentOpMem = _ticketReplyRetryMap.get(opKey);
+    const currentBaseMem = _ticketReplyRetryMap.get(baseSlotKey);
+    const refMem = (currentOpMem && currentOpMem.key === key)
+        ? currentOpMem
+        : (currentBaseMem && currentBaseMem.key === key ? currentBaseMem : null);
+    if (!refMem) {
+        return;
+    }
+    if (opToken != null && refMem.opToken != null && refMem.opToken !== opToken) {
+        return;
+    }
+
+    const ts = Number.isFinite(Number(refMem.ts)) ? Number(refMem.ts) : Date.now();
+    const memEntry = { key, sig, text: normalizedText, baseSlotKey, opKey, ts, opToken: refMem.opToken, state: 'retryable' };
+    _ticketReplyRetryMap.set(opKey, memEntry);
+    if (!currentBaseMem || currentBaseMem.key === key || (opToken != null && currentBaseMem.opToken === opToken)) {
+        _ticketReplyRetryMap.set(baseSlotKey, memEntry);
+    }
+
+    const persisted = _readTicketReplyIdemStorage();
+    let storageChanged = false;
+    if (!persisted[opKey] || persisted[opKey].key === key) {
+        persisted[opKey] = { key, sig, ts };
+        storageChanged = true;
+    }
+    if (!persisted[baseSlotKey] || persisted[baseSlotKey].key === key) {
+        persisted[baseSlotKey] = { key, sig, ts };
+        storageChanged = true;
+    }
+    if (storageChanged) {
+        _writeTicketReplyIdemStorage(persisted);
+    }
+
+    if (
+        textarea &&
+        (!textarea._pendingClientMessageId || textarea._pendingClientMessageId === key) &&
+        (opToken == null || !textarea._pendingClientMessageOpToken || textarea._pendingClientMessageOpToken === opToken)
+    ) {
+        textarea._pendingClientMessageId = key;
+        textarea._pendingClientMessageSig = sig;
+        textarea._pendingClientMessageText = normalizedText;
+        textarea._pendingClientMessageBaseSlot = baseSlotKey;
+        textarea._pendingClientMessageSlot = opKey;
+        textarea._pendingClientMessageTs = ts;
+        if (textarea.dataset) {
+            textarea.dataset.clientMessageId = key;
+        }
+    }
+}
+
+function _clearTicketReplyClientMessageId(scope, ticketId, key, textarea, opToken, message) {
+    if (key) _ticketReplyInFlightKeys.delete(key);
+    const cleanScope = String(scope || 'reply').trim() || 'reply';
+    const baseSlotKey = _buildTicketReplyBaseSlotKey(cleanScope, ticketId);
+    const sig = message !== undefined ? _computeTicketDraftSignature(message) : null;
+    const opKey = sig ? _buildTicketReplyOpKey(cleanScope, ticketId, sig) : null;
+
+    if (opKey) {
+        const opMem = _ticketReplyRetryMap.get(opKey);
+        if (opMem && (!key || opMem.key === key) && (opToken == null || !opMem.opToken || opMem.opToken === opToken)) {
+            _ticketReplyRetryMap.delete(opKey);
+        }
+    }
+    for (const [k, v] of Array.from(_ticketReplyRetryMap.entries())) {
+        if (
+            (k === baseSlotKey || k.startsWith(baseSlotKey + ':')) &&
+            v &&
+            (!key || v.key === key) &&
+            (opToken == null || !v.opToken || v.opToken === opToken)
+        ) {
+            _ticketReplyRetryMap.delete(k);
+        }
+    }
+
+    const persisted = _readTicketReplyIdemStorage();
+    let storageChanged = false;
+    for (const k of Object.keys(persisted)) {
+        if ((k === baseSlotKey || k.startsWith(baseSlotKey + ':')) && (!key || persisted[k].key === key)) {
+            delete persisted[k];
+            storageChanged = true;
+        }
+    }
+    if (storageChanged) {
+        _writeTicketReplyIdemStorage(persisted);
+    }
+
+    if (
+        textarea &&
+        (!key || textarea._pendingClientMessageId === key) &&
+        (opToken == null || !textarea._pendingClientMessageOpToken || textarea._pendingClientMessageOpToken === opToken)
+    ) {
+        delete textarea._pendingClientMessageId;
+        delete textarea._pendingClientMessageSig;
+        delete textarea._pendingClientMessageText;
+        delete textarea._pendingClientMessageBaseSlot;
+        delete textarea._pendingClientMessageSlot;
+        delete textarea._pendingClientMessageTs;
+        delete textarea._pendingClientMessageOpToken;
+        if (textarea.dataset) {
+            delete textarea.dataset.clientMessageId;
+        }
+    }
+}
+
 /**
  * پاسخ مربوط به to تیکت را ارسال می‌کند.
  * ورودی: پارامترهای `ticketId` را دریافت می‌کند.
@@ -12559,17 +13009,113 @@ async function submitTicket() {
 async function replyToTicket(ticketId) {
     if (!isAdmin()) return;
     const textarea = document.getElementById(`reply-${ticketId}`);
-    const message = textarea?.value?.trim();
+    const message = _normalizeTicketDraftText(textarea?.value);
     if (!message) { alert(t('required_fields')); return; }
-    try {
-        await apiFetch(`/api/tickets/${ticketId}/reply`, {
-            method: 'POST',
-            body: JSON.stringify({ admin_id: getUserId(), message })
-        });
-        textarea.value = '';
-        await fetchAdminTickets();
-        renderAdminTickets();
-    } catch (e) { alert(t('ticket_reply_error')); console.error(e); }
+    const sig = _computeTicketDraftSignature(message);
+    const opKey = _buildTicketReplyOpKey('reply', ticketId, sig);
+    const existingOp = _ticketReplyInFlightOps.get(opKey);
+    if (existingOp && existingOp.text === message && existingOp.sig === sig) {
+        return existingOp.promise;
+    }
+
+    const clientMessageId = _acquireTicketReplyClientMessageId('reply', ticketId, message, textarea);
+    const memEntry = _ticketReplyRetryMap.get(opKey);
+    const opToken = memEntry ? memEntry.opToken : null;
+
+    const opPromise = (async () => {
+        try {
+            const resp = await apiFetch(`/api/tickets/${ticketId}/reply`, {
+                method: 'POST',
+                headers: { 'X-Idempotency-Key': clientMessageId },
+                body: JSON.stringify({ admin_id: getUserId(), message, client_message_id: clientMessageId })
+            });
+            if (!_isConfirmedTicketReplySuccess(resp)) {
+                throw new Error((resp && resp.message) || 'Ambiguous or failed ticket reply response');
+            }
+            _clearTicketReplyClientMessageId('reply', ticketId, clientMessageId, textarea, opToken, message);
+            if (textarea && _normalizeTicketDraftText(textarea.value) === message) {
+                textarea.value = '';
+            }
+            await fetchAdminTickets();
+            renderAdminTickets();
+            return resp;
+        } catch (e) {
+            _releaseInFlightTicketReplyClientMessageId('reply', ticketId, clientMessageId, message, textarea, opToken, e);
+            alert(t('ticket_reply_error'));
+            console.error(e);
+        } finally {
+            const cur = _ticketReplyInFlightOps.get(opKey);
+            if (cur && cur.opToken === opToken) {
+                _ticketReplyInFlightOps.delete(opKey);
+            }
+        }
+    })();
+
+    _ticketReplyInFlightOps.set(opKey, {
+        opToken,
+        key: clientMessageId,
+        text: message,
+        sig,
+        promise: opPromise
+    });
+    return opPromise;
+}
+
+/**
+ * پیام کاربر را روی تیکت موجود ارسال می‌کند (`POST /api/tickets/:id/messages`).
+ */
+async function sendTicketMessage(ticketId) {
+    const textarea = document.getElementById(`ticket-msg-${ticketId}`) || document.getElementById(`reply-${ticketId}`);
+    const message = _normalizeTicketDraftText(textarea?.value);
+    if (!message) { alert(t('required_fields')); return; }
+    const sig = _computeTicketDraftSignature(message);
+    const opKey = _buildTicketReplyOpKey('user_msg', ticketId, sig);
+    const existingOp = _ticketReplyInFlightOps.get(opKey);
+    if (existingOp && existingOp.text === message && existingOp.sig === sig) {
+        return existingOp.promise;
+    }
+
+    const clientMessageId = _acquireTicketReplyClientMessageId('user_msg', ticketId, message, textarea);
+    const memEntry = _ticketReplyRetryMap.get(opKey);
+    const opToken = memEntry ? memEntry.opToken : null;
+
+    const opPromise = (async () => {
+        try {
+            const resp = await apiFetch(`/api/tickets/${ticketId}/messages`, {
+                method: 'POST',
+                headers: { 'X-Idempotency-Key': clientMessageId },
+                body: JSON.stringify({ message, client_message_id: clientMessageId })
+            });
+            if (!_isConfirmedTicketReplySuccess(resp)) {
+                throw new Error((resp && resp.message) || 'Ambiguous or failed ticket message response');
+            }
+            _clearTicketReplyClientMessageId('user_msg', ticketId, clientMessageId, textarea, opToken, message);
+            if (textarea && _normalizeTicketDraftText(textarea.value) === message) {
+                textarea.value = '';
+            }
+            await fetchTickets();
+            renderTickets();
+            return resp;
+        } catch (e) {
+            _releaseInFlightTicketReplyClientMessageId('user_msg', ticketId, clientMessageId, message, textarea, opToken, e);
+            alert(t('ticket_reply_error'));
+            console.error(e);
+        } finally {
+            const cur = _ticketReplyInFlightOps.get(opKey);
+            if (cur && cur.opToken === opToken) {
+                _ticketReplyInFlightOps.delete(opKey);
+            }
+        }
+    })();
+
+    _ticketReplyInFlightOps.set(opKey, {
+        opToken,
+        key: clientMessageId,
+        text: message,
+        sig,
+        promise: opPromise
+    });
+    return opPromise;
 }
 
 /**
@@ -15195,6 +15741,7 @@ window.handleNotifSubscription = handleNotifSubscription;
 window.openAdminTicketsModal = openAdminTicketsModal;
 window.closeAdminTicketsModal = closeAdminTicketsModal;
 window.replyToTicket = replyToTicket;
+window.sendTicketMessage = sendTicketMessage;
 window.deleteTicket = deleteTicket;
 window.submitTicket = submitTicket;
 window.openNewsModal = openNewsModal;

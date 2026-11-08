@@ -97,7 +97,7 @@ export async function enqueueNotification(
     }
   );
 
-  if (res.rows && res.rows.length > 0) {
+  if (res && Array.isArray(res.rows) && res.rows.length > 0) {
     return { ok: true, deduplicated: false, item: res.rows[0] };
   }
 
@@ -106,7 +106,15 @@ export async function enqueueNotification(
     { ":nid": notifId, ":uid": uid }
   );
 
-  return { ok: true, deduplicated: true, item: existing };
+  if (!existing) {
+    return { ok: false, deduplicated: false, item: null, error: "NOTIFICATION_NOT_PERSISTED" };
+  }
+
+  const hasRowsArray = Boolean(res && Array.isArray(res.rows));
+  const insertedCount = Number(res?.rowsAffected ?? res?.changes ?? 0);
+  const deduplicated = hasRowsArray ? true : insertedCount === 0;
+
+  return { ok: true, deduplicated, item: existing };
 }
 
 /**
