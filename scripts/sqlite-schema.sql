@@ -827,6 +827,20 @@ CREATE TABLE IF NOT EXISTS wheel_spins (
   spin_date TEXT NOT NULL DEFAULT (date('now'))
 );
 
+CREATE TABLE IF NOT EXISTS telegram_updates (
+  update_id INTEGER PRIMARY KEY,
+  update_type TEXT NOT NULL DEFAULT 'message',
+  user_id TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  claim_token TEXT,
+  claimed_at INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL,
+  error TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
 -- ============================================================================
 -- 2. EXPLICIT INDEXES (118)
 -- ============================================================================
@@ -947,6 +961,7 @@ CREATE INDEX IF NOT EXISTS idx_wheel_history_user ON wheel_history (user_id, cre
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cosmetic_ownership_user_cosmetic ON user_cosmetic_ownership (user_id, cosmetic_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cosmetic_active_per_user ON user_cosmetic_ownership (user_id) WHERE is_active = 1;
 CREATE INDEX IF NOT EXISTS idx_cosmetic_ownership_user ON user_cosmetic_ownership (user_id);
+CREATE INDEX IF NOT EXISTS idx_telegram_updates_status_claimed ON telegram_updates (status, claimed_at);
 
 -- ============================================================================
 -- 3. TRIGGERS (18)

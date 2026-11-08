@@ -108,6 +108,15 @@ export function createSqliteQueryBridge(publicDbProxy) {
     return await executeOnProxy(sqlText, params);
   }
 
+  // RUNTIME CONCURRENCY ARCHITECTURE & SAFETY INVARIANT (PHASE 5K-B1):
+  // Telegram Serverless provides a single shared SQLite database handle (`import { db } from "sdk/db"`)
+  // per worker isolate without per-request connection checkout.
+  // DO NOT introduce raw `BEGIN`, `BEGIN IMMEDIATE`, `COMMIT`, or `ROLLBACK` inside this shared adapter!
+  // Emitting raw transaction commands across interleaved asynchronous requests causes catastrophic
+  // `cannot start a transaction within a transaction` concurrency failures and isolates uncommitted locks.
+  // Multi-table transactional invariants in this project are strictly enforced through synchronous
+  // SQLite triggers (e.g. `trg_token_tx_after_insert`) and conditional atomic single statements
+  // (`INSERT ... WHERE`, `ON CONFLICT DO UPDATE`), which execute within SQLite engine-level write boundaries.
   async function queryDbTransaction(_env, queries = []) {
     if (!Array.isArray(queries)) {
       throw new Error("SQL_ADAPTER_INVALID_TX_BATCH: queries must be an array");
