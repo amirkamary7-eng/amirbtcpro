@@ -1034,3 +1034,753 @@ export async function verifyUserLedgerParity(db, userId, options = {}) {
     },
   };
 }
+
+// ============================================================================
+// Phase 5K-A-R15 — Deterministic Ledger ETL Transformation & Idempotent Replay
+// ============================================================================
+// Implements Alternative B from Phase 5K-A-R14:
+// 1. All 50 historical `daily_claim` rows: `daily_YYYY-MM-DD` -> `daily:<user_id>:YYYY-MM-DD`
+//    with original reference preserved in `metadata.legacy_ref_id`.
+// 2. Conflicting `bonus_reward` row ID 19: `wheel_831704732_2026-07-24_7` ->
+//    `bonus:wheel_831704732_2026-07-24_7` with `metadata.legacy_ref_id`.
+// 3. Row ID 21 (`wheel_reward`) and all other 293 rows (294 total) remain unchanged.
+// 4. Never converts `daily_claim` to `daily_checkin`.
+// 5. Never uses `INSERT OR IGNORE`; compares all persisted fields on existing `id`
+//    and halts on any field mismatch or unexpected unique/check constraint collision.
+// ============================================================================
+
+export const R14_CONFLICTING_BONUS_TX_ID = 19;
+export const R14_CONFLICTING_WHEEL_TX_ID = 21;
+export const R14_CONFLICTING_WHEEL_USER_ID = "831704732";
+export const R14_CONFLICTING_WHEEL_REF_ID = "wheel_831704732_2026-07-24_7";
+
+export const R14_BASELINE_BALANCES = Object.freeze([
+  Object.freeze({ user_id: "104171799", balance: 25, seq: 4, last_tx_id: 232 }),
+  Object.freeze({ user_id: "439922435", balance: 5, seq: 1, last_tx_id: 314 }),
+  Object.freeze({ user_id: "5223513516", balance: 93, seq: 19, last_tx_id: 325 }),
+  Object.freeze({ user_id: "7027244823", balance: 5, seq: 1, last_tx_id: 96 }),
+  Object.freeze({ user_id: "7402947645", balance: 20, seq: 3, last_tx_id: 226 }),
+  Object.freeze({ user_id: "7489650456", balance: 215, seq: 48, last_tx_id: 332 }),
+  Object.freeze({ user_id: "831704732", balance: 1485, seq: 214, last_tx_id: 346 }),
+  Object.freeze({ user_id: "849372102", balance: 15, seq: 3, last_tx_id: 313 }),
+  Object.freeze({ user_id: "8648062741", balance: 10, seq: 1, last_tx_id: 7 }),
+  Object.freeze({ user_id: "8729901714", balance: 407, seq: 51, last_tx_id: 327 }),
+]);
+
+// Maximum accepted epoch seconds: 2100-12-31T23:59:59Z (4,133,980,799).
+// Any numeric or numeric-string value above this threshold (such as a 13-digit
+// millisecond timestamp like 1753660800000) is explicitly rejected with
+// `ETL_EPOCH_MILLISECONDS_REJECTED` rather than silently reinterpreted or stored raw.
+export const MAX_ETL_EPOCH_SECONDS = 4133980799;
+
+/**
+ * Normalizes a source timestamp (`created_at` or `updated_at`) to integer Unix epoch seconds.
+ *
+ * Accepted input contract:
+ * 1. Non-negative safe integer epoch seconds in `[0, MAX_ETL_EPOCH_SECONDS]`.
+ * 2. Numeric string of digits representing integer epoch seconds in `[0, MAX_ETL_EPOCH_SECONDS]`.
+ * 3. `Date` instance whose UTC epoch seconds fall in `[0, MAX_ETL_EPOCH_SECONDS]`.
+ * 4. ISO-8601 / RFC-2822 timestamp string (containing non-digit date delimiters such as `-`, `:`, `T`, `Z`)
+ *    parseable by `Date.parse()` whose UTC epoch seconds fall in `[0, MAX_ETL_EPOCH_SECONDS]`.
+ *
+ * Millisecond safety invariant:
+ * - Numeric or numeric-string values `> MAX_ETL_EPOCH_SECONDS` (e.g., 13-digit epoch milliseconds)
+ *   are NEVER silently divided by 1000 or stored raw; they throw `ETL_EPOCH_MILLISECONDS_REJECTED`.
+ */
+export function normalizeEtlEpochTimestamp(val, fieldName, txId) {
+  if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 0) {
+      throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has invalid numeric "${fieldName}": ${String(val)}`);
+    }
+    if (val > MAX_ETL_EPOCH_SECONDS) {
+      throw new Error(
+        `ETL_EPOCH_MILLISECONDS_REJECTED: tx id=${txId} "${fieldName}" value ${val} exceeds maximum epoch seconds (${MAX_ETL_EPOCH_SECONDS}); millisecond timestamps are forbidden`
+      );
+    }
+    return val;
+  }
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    if (!Number.isFinite(ms) || ms < 0) {
+      throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has invalid Date in "${fieldName}"`);
+    }
+    const sec = Math.floor(ms / 1000);
+    if (sec > MAX_ETL_EPOCH_SECONDS) {
+      throw new Error(
+        `ETL_INVALID_TIMESTAMP: tx id=${txId} Date in "${fieldName}" exceeds maximum supported date (2100-12-31)`
+      );
+    }
+    return sec;
+  }
+  if (typeof val === "string" && val.trim().length > 0) {
+    const trimmed = val.trim();
+    if (/^[+-]?[0-9]+(?:\.[0-9]+)?$/.test(trimmed)) {
+      if (!/^[0-9]+$/.test(trimmed)) {
+        throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has non-integer numeric string "${fieldName}": "${trimmed}"`);
+      }
+      const n = Number(trimmed);
+      if (!Number.isSafeInteger(n) || n < 0) {
+        throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has unsafe numeric string "${fieldName}": "${trimmed}"`);
+      }
+      if (n > MAX_ETL_EPOCH_SECONDS) {
+        throw new Error(
+          `ETL_EPOCH_MILLISECONDS_REJECTED: tx id=${txId} "${fieldName}" numeric string "${trimmed}" exceeds maximum epoch seconds (${MAX_ETL_EPOCH_SECONDS}); millisecond timestamps are forbidden`
+        );
+      }
+      return n;
+    }
+    const parsedMs = Date.parse(trimmed);
+    if (Number.isFinite(parsedMs) && parsedMs >= 0) {
+      const sec = Math.floor(parsedMs / 1000);
+      if (sec > MAX_ETL_EPOCH_SECONDS) {
+        throw new Error(
+          `ETL_INVALID_TIMESTAMP: tx id=${txId} ISO string in "${fieldName}" exceeds maximum supported date (2100-12-31)`
+        );
+      }
+      return sec;
+    }
+  }
+  throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has invalid "${fieldName}": ${String(val)}`);
+}
+
+function parseEtlMetadataObject(rawMeta, txId) {
+  if (rawMeta === undefined || rawMeta === null) {
+    return {};
+  }
+  let parsed = rawMeta;
+  if (typeof rawMeta === "string") {
+    try {
+      parsed = JSON.parse(rawMeta);
+    } catch {
+      throw new Error(`ETL_METADATA_CORRUPTED: tx id=${txId} has malformed JSON string metadata`);
+    }
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`ETL_METADATA_INVALID: tx id=${txId} metadata must be a plain JSON object`);
+  }
+  const proto = Object.getPrototypeOf(parsed);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new Error(`ETL_METADATA_INVALID: tx id=${txId} metadata must have Object.prototype or null prototype`);
+  }
+  const clone = {};
+  for (const key of Object.keys(parsed)) {
+    clone[key] = parsed[key];
+  }
+  return clone;
+}
+
+function deepEqualJsonValue(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== typeof b) return false;
+  if (typeof a !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (k !== keysB[i]) return false;
+    if (!deepEqualJsonValue(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+/**
+ * Deterministically transforms a single source PostgreSQL `token_transactions` row
+ * for target SQLite storage under Phase 5K-A-R15 (Alternative B):
+ * - All `daily_claim` rows: `daily_YYYY-MM-DD` -> `daily:<user_id>:YYYY-MM-DD`, saving `metadata.legacy_ref_id`.
+ * - Row ID 19 (`bonus_reward`): `wheel_831704732_2026-07-24_7` -> `bonus:wheel_831704732_2026-07-24_7`, saving `metadata.legacy_ref_id`.
+ * - Row ID 21 (`wheel_reward`) and all other 293 rows remain unchanged.
+ * - Preserves `id`, `user_id`, `tx_type`, `amount`, `created_at`, `updated_at`, `status`, `source`, `description`, and all original metadata keys.
+ * - Never converts `daily_claim` to `daily_checkin`.
+ */
+export function transformLedgerTransactionForEtl(rawRow) {
+  if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) {
+    throw new Error("ETL_INVALID_ROW: Source transaction row must be a non-null plain object");
+  }
+
+  const id = Number(rawRow.id);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error(`ETL_INVALID_TX_ID: Transaction id must be a positive safe integer, got ${String(rawRow.id)}`);
+  }
+
+  const userId = typeof rawRow.user_id === "string" ? rawRow.user_id.trim() : String(rawRow.user_id ?? "");
+  if (!/^[0-9]+$/.test(userId)) {
+    throw new Error(`ETL_INVALID_USER_ID: tx id=${id} has invalid user_id="${userId}"`);
+  }
+
+  const amount = rawRow.amount;
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount === 0) {
+    throw new Error(`ETL_INVALID_AMOUNT: tx id=${id} must have a non-zero safe integer amount, got ${String(amount)}`);
+  }
+
+  const txType = typeof rawRow.tx_type === "string" ? rawRow.tx_type.trim() : "";
+  if (!txType) {
+    throw new Error(`ETL_INVALID_TX_TYPE: tx id=${id} must have a non-empty string tx_type`);
+  }
+
+  const status = typeof rawRow.status === "string" ? rawRow.status.trim() : "";
+  if (status !== "completed") {
+    throw new Error(`ETL_UNSETTLED_STATUS: tx id=${id} must have status="completed", got "${status}"`);
+  }
+
+  const source =
+    rawRow.source === undefined || rawRow.source === null
+      ? "system"
+      : typeof rawRow.source === "string" && rawRow.source.trim().length > 0
+      ? rawRow.source.trim()
+      : "";
+  if (!source) {
+    throw new Error(`ETL_INVALID_SOURCE: tx id=${id} must have a non-empty source`);
+  }
+
+  const description =
+    rawRow.description === undefined || rawRow.description === null
+      ? null
+      : String(rawRow.description);
+
+  const originalRefId = typeof rawRow.ref_id === "string" ? rawRow.ref_id.trim() : "";
+  if (!originalRefId) {
+    throw new Error(`ETL_MISSING_REF_ID: tx id=${id} must have a non-empty string ref_id`);
+  }
+
+  const createdAt = normalizeEtlEpochTimestamp(rawRow.created_at, "created_at", id);
+  const updatedAt =
+    rawRow.updated_at === undefined || rawRow.updated_at === null
+      ? createdAt
+      : normalizeEtlEpochTimestamp(rawRow.updated_at, "updated_at", id);
+
+  const metaObj = parseEtlMetadataObject(rawRow.metadata, id);
+
+  let targetRefId = originalRefId;
+  let transformed = false;
+  let transformRule = "unchanged";
+
+  if (txType === "daily_claim") {
+    const match = originalRefId.match(/^daily_(\d{4}-\d{2}-\d{2})$/);
+    if (!match || !isValidGregorianDate(match[1])) {
+      throw new Error(
+        `ETL_INVALID_DAILY_CLAIM_REF_ID: tx id=${id} (daily_claim) must have ref_id matching daily_YYYY-MM-DD, got "${originalRefId}"`
+      );
+    }
+    const datePart = match[1];
+    targetRefId = `daily:${userId}:${datePart}`;
+    if (
+      Object.prototype.hasOwnProperty.call(metaObj, "legacy_ref_id") &&
+      metaObj.legacy_ref_id !== originalRefId
+    ) {
+      throw new Error(
+        `ETL_LEGACY_REF_ID_CONFLICT: tx id=${id} already has conflicting metadata.legacy_ref_id="${String(metaObj.legacy_ref_id)}" vs "${originalRefId}"`
+      );
+    }
+    metaObj.legacy_ref_id = originalRefId;
+    transformed = true;
+    transformRule = "daily_claim_user_scoped";
+  } else if (id === R14_CONFLICTING_BONUS_TX_ID) {
+    if (
+      txType !== "bonus_reward" ||
+      userId !== R14_CONFLICTING_WHEEL_USER_ID ||
+      originalRefId !== R14_CONFLICTING_WHEEL_REF_ID
+    ) {
+      throw new Error(
+        `ETL_ROW19_CONTRACT_MISMATCH: tx id=19 expected (user_id="${R14_CONFLICTING_WHEEL_USER_ID}", tx_type="bonus_reward", ref_id="${R14_CONFLICTING_WHEEL_REF_ID}"), got (user_id="${userId}", tx_type="${txType}", ref_id="${originalRefId}")`
+      );
+    }
+    targetRefId = `bonus:${originalRefId}`;
+    if (
+      Object.prototype.hasOwnProperty.call(metaObj, "legacy_ref_id") &&
+      metaObj.legacy_ref_id !== originalRefId
+    ) {
+      throw new Error(
+        `ETL_LEGACY_REF_ID_CONFLICT: tx id=${id} already has conflicting metadata.legacy_ref_id="${String(metaObj.legacy_ref_id)}" vs "${originalRefId}"`
+      );
+    }
+    metaObj.legacy_ref_id = originalRefId;
+    transformed = true;
+    transformRule = "bonus_reward_row_19_disambiguation";
+  } else if (id === R14_CONFLICTING_WHEEL_TX_ID) {
+    if (
+      txType !== "wheel_reward" ||
+      userId !== R14_CONFLICTING_WHEEL_USER_ID ||
+      originalRefId !== R14_CONFLICTING_WHEEL_REF_ID
+    ) {
+      throw new Error(
+        `ETL_ROW21_CONTRACT_MISMATCH: tx id=21 expected (user_id="${R14_CONFLICTING_WHEEL_USER_ID}", tx_type="wheel_reward", ref_id="${R14_CONFLICTING_WHEEL_REF_ID}"), got (user_id="${userId}", tx_type="${txType}", ref_id="${originalRefId}")`
+      );
+    }
+  }
+
+  // Mandatory guardrail: never convert daily_claim to daily_checkin
+  if (rawRow.tx_type === "daily_claim" && txType !== "daily_claim") {
+    throw new Error(`ETL_FORBIDDEN_TYPE_CONVERSION: tx id=${id} daily_claim must never be converted to ${txType}`);
+  }
+
+  const transformedRow = {
+    id,
+    user_id: userId,
+    amount,
+    tx_type: txType,
+    description,
+    ref_id: targetRefId,
+    created_at: createdAt,
+    status,
+    source,
+    metadata: JSON.stringify(metaObj),
+    updated_at: updatedAt,
+  };
+
+  return {
+    row: transformedRow,
+    transformed,
+    transformRule,
+    originalRefId,
+    targetRefId,
+    metadataObject: metaObj,
+  };
+}
+
+/**
+ * Recovers the exact original PostgreSQL `ref_id` from a transformed or persisted SQLite row.
+ * Verifies bijective consistency between `ref_id` and `metadata.legacy_ref_id` for transformed rows.
+ */
+export function recoverOriginalLedgerRefId(row) {
+  if (!row || typeof row !== "object") {
+    throw new Error("ETL_INVALID_ROW: Cannot recover ref_id from null or non-object row");
+  }
+  const id = Number(row.id);
+  const metaObj = parseEtlMetadataObject(row.metadata, id);
+  const currentRefId = typeof row.ref_id === "string" ? row.ref_id.trim() : "";
+  if (!currentRefId) {
+    throw new Error(`ETL_MISSING_REF_ID: tx id=${id} has empty ref_id`);
+  }
+
+  const hasLegacyRef =
+    Object.prototype.hasOwnProperty.call(metaObj, "legacy_ref_id") &&
+    typeof metaObj.legacy_ref_id === "string" &&
+    metaObj.legacy_ref_id.trim().length > 0;
+
+  if (row.tx_type === "daily_claim") {
+    if (!hasLegacyRef) {
+      throw new Error(`ETL_UNRECOVERABLE_LEGACY_REF_ID: tx id=${id} (daily_claim) is missing metadata.legacy_ref_id`);
+    }
+    const legacy = metaObj.legacy_ref_id.trim();
+    const m = legacy.match(/^daily_(\d{4}-\d{2}-\d{2})$/);
+    if (!m || currentRefId !== `daily:${row.user_id}:${m[1]}`) {
+      throw new Error(
+        `ETL_UNRECOVERABLE_LEGACY_REF_ID: tx id=${id} ref_id="${currentRefId}" does not match metadata.legacy_ref_id="${legacy}"`
+      );
+    }
+    return legacy;
+  }
+
+  if (id === R14_CONFLICTING_BONUS_TX_ID && row.tx_type === "bonus_reward") {
+    if (!hasLegacyRef) {
+      throw new Error(`ETL_UNRECOVERABLE_LEGACY_REF_ID: tx id=19 (bonus_reward) is missing metadata.legacy_ref_id`);
+    }
+    const legacy = metaObj.legacy_ref_id.trim();
+    if (currentRefId !== `bonus:${legacy}`) {
+      throw new Error(
+        `ETL_UNRECOVERABLE_LEGACY_REF_ID: tx id=19 ref_id="${currentRefId}" does not match metadata.legacy_ref_id="${legacy}"`
+      );
+    }
+    return legacy;
+  }
+
+  if (hasLegacyRef) {
+    return metaObj.legacy_ref_id.trim();
+  }
+
+  return currentRefId;
+}
+
+/**
+ * Runs a full read-only dry-run preview of the Ledger ETL Transformation across all source rows.
+ * Enforces deterministic `id ASC` replay ordering, global target `ref_id` uniqueness,
+ * bijective reference recoverability, and exact ID/amount preservation.
+ */
+export function previewLedgerEtlTransformation(sourceRows, options = {}) {
+  if (!Array.isArray(sourceRows)) {
+    throw new Error("ETL_INVALID_SOURCE_BATCH: sourceRows must be an array");
+  }
+
+  const seenIds = new Set();
+  for (let i = 0; i < sourceRows.length; i++) {
+    const r = sourceRows[i];
+    if (!r || typeof r !== "object") {
+      throw new Error(`ETL_INVALID_ROW: Row at index ${i} is not an object`);
+    }
+    const id = Number(r.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new Error(`ETL_INVALID_TX_ID: Row at index ${i} has invalid id=${String(r.id)}`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`ETL_DUPLICATE_TX_ID: Duplicate transaction id=${id} in source batch`);
+    }
+    seenIds.add(id);
+    if (options.enforceInputSorted === true && i > 0 && id <= Number(sourceRows[i - 1].id)) {
+      throw new Error(
+        `ETL_INPUT_ORDER_VIOLATION: Source rows are not ordered by id ASC at index ${i} (id=${id} after id=${sourceRows[i - 1].id})`
+      );
+    }
+  }
+
+  const sortedSource = [...sourceRows].sort((a, b) => Number(a.id) - Number(b.id));
+  const details = [];
+  const transformedRows = [];
+  const transformedIds = [];
+  const seenTargetRefIds = new Map();
+
+  let dailyClaimTransformedCount = 0;
+  let bonusRewardTransformedCount = 0;
+  let unchangedCount = 0;
+
+  for (let i = 0; i < sortedSource.length; i++) {
+    const raw = sortedSource[i];
+    const item = transformLedgerTransactionForEtl(raw);
+    const { row, transformed, transformRule, originalRefId, targetRefId } = item;
+
+    if (i > 0 && row.id <= transformedRows[i - 1].id) {
+      throw new Error(`ETL_ORDER_INVARIANT_VIOLATED: Non-ascending id=${row.id} after id=${transformedRows[i - 1].id}`);
+    }
+
+    if (row.id !== Number(raw.id) || row.amount !== Number(raw.amount)) {
+      throw new Error(`ETL_INVARIANT_VIOLATION: id or amount mutated on tx id=${row.id}`);
+    }
+
+    if (seenTargetRefIds.has(targetRefId)) {
+      const firstId = seenTargetRefIds.get(targetRefId);
+      throw new Error(
+        `ETL_TARGET_REF_ID_COLLISION: Duplicate target ref_id="${targetRefId}" between tx id=${firstId} and tx id=${row.id}`
+      );
+    }
+    seenTargetRefIds.set(targetRefId, row.id);
+
+    const recovered = recoverOriginalLedgerRefId(row);
+    if (recovered !== originalRefId) {
+      throw new Error(
+        `ETL_RECOVERY_MISMATCH: tx id=${row.id} recovered ref_id="${recovered}" != original "${originalRefId}"`
+      );
+    }
+
+    if (transformed) {
+      transformedIds.push(row.id);
+      if (transformRule === "daily_claim_user_scoped") {
+        dailyClaimTransformedCount++;
+      } else if (transformRule === "bonus_reward_row_19_disambiguation") {
+        bonusRewardTransformedCount++;
+      }
+    } else {
+      unchangedCount++;
+    }
+
+    transformedRows.push(row);
+    details.push(item);
+  }
+
+  return {
+    ok: true,
+    totalRows: transformedRows.length,
+    transformedCount: transformedIds.length,
+    dailyClaimTransformedCount,
+    bonusRewardTransformedCount,
+    unchangedCount,
+    uniqueTargetRefIds: seenTargetRefIds.size,
+    replayOrderIds: transformedRows.map((r) => r.id),
+    transformedIds,
+    rows: transformedRows,
+    details,
+  };
+}
+
+/**
+ * Compares all 11 persisted columns of an existing SQLite `token_transactions` row
+ * against the expected transformed row. Throws `ETL_IDEMPOTENCY_CONFLICT_MISMATCH`
+ * on any discrepancy.
+ */
+export function assertLedgerEtlRowMatchesExisting(existingRow, expectedRow) {
+  if (!existingRow || typeof existingRow !== "object") {
+    throw new Error("ETL_IDEMPOTENCY_CONFLICT_MISMATCH: existingRow is null or invalid");
+  }
+  if (!expectedRow || typeof expectedRow !== "object") {
+    throw new Error("ETL_IDEMPOTENCY_CONFLICT_MISMATCH: expectedRow is null or invalid");
+  }
+
+  const id = Number(expectedRow.id);
+
+  if (Number(existingRow.id) !== id) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "id" differs (existing=${existingRow.id}, expected=${id})`
+    );
+  }
+  if (String(existingRow.user_id) !== String(expectedRow.user_id)) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "user_id" differs (existing="${existingRow.user_id}", expected="${expectedRow.user_id}")`
+    );
+  }
+  if (Number(existingRow.amount) !== Number(expectedRow.amount)) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "amount" differs (existing=${existingRow.amount}, expected=${expectedRow.amount})`
+    );
+  }
+  if (String(existingRow.tx_type) !== String(expectedRow.tx_type)) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "tx_type" differs (existing="${existingRow.tx_type}", expected="${expectedRow.tx_type}")`
+    );
+  }
+
+  const existingDesc = existingRow.description === undefined ? null : existingRow.description;
+  const expectedDesc = expectedRow.description === undefined ? null : expectedRow.description;
+  if (existingDesc !== expectedDesc) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "description" differs (existing=${JSON.stringify(existingDesc)}, expected=${JSON.stringify(expectedDesc)})`
+    );
+  }
+
+  const existingRef = existingRow.ref_id === undefined ? null : existingRow.ref_id;
+  const expectedRef = expectedRow.ref_id === undefined ? null : expectedRow.ref_id;
+  if (existingRef !== expectedRef) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "ref_id" differs (existing=${JSON.stringify(existingRef)}, expected=${JSON.stringify(expectedRef)})`
+    );
+  }
+
+  if (Number(existingRow.created_at) !== Number(expectedRow.created_at)) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "created_at" differs (existing=${existingRow.created_at}, expected=${expectedRow.created_at})`
+    );
+  }
+
+  if (String(existingRow.status) !== String(expectedRow.status)) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "status" differs (existing="${existingRow.status}", expected="${expectedRow.status}")`
+    );
+  }
+
+  if (String(existingRow.source) !== String(expectedRow.source)) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "source" differs (existing="${existingRow.source}", expected="${expectedRow.source}")`
+    );
+  }
+
+  if (Number(existingRow.updated_at) !== Number(expectedRow.updated_at)) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "updated_at" differs (existing=${existingRow.updated_at}, expected=${expectedRow.updated_at})`
+    );
+  }
+
+  let existingMetaObj;
+  let expectedMetaObj;
+  try {
+    existingMetaObj = parseEtlMetadataObject(existingRow.metadata, id);
+    expectedMetaObj = parseEtlMetadataObject(expectedRow.metadata, id);
+  } catch (err) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "metadata" invalid JSON (${err.message})`
+    );
+  }
+
+  if (!deepEqualJsonValue(existingMetaObj, expectedMetaObj)) {
+    throw new Error(
+      `ETL_IDEMPOTENCY_CONFLICT_MISMATCH [tx id=${id}]: field "metadata" differs (existing=${JSON.stringify(existingMetaObj)}, expected=${JSON.stringify(expectedMetaObj)})`
+    );
+  }
+
+  return true;
+}
+
+/**
+ * Replays transformed `token_transactions` rows into target SQLite in strict `id ASC` order
+ * WITHOUT `INSERT OR IGNORE`:
+ * - If a row with `id` already exists, compares all 11 persisted columns via `assertLedgerEtlRowMatchesExisting`.
+ *   Skips only when 100% identical (so triggers never double-fire on retry/resume); throws on any mismatch.
+ * - If `id` does not exist, executes a standard `INSERT INTO token_transactions` so `trg_token_tx_after_insert`
+ *   atomically updates `token_balances`. Any unique-index collision (`uq_token_tx_ref_id`) or constraint
+ *   violation immediately halts the import with an explicit error.
+ */
+export async function replayLedgerTransactionsEtl(db, sourceRows, options = {}) {
+  const p = options.prefix || "";
+  const preview = previewLedgerEtlTransformation(sourceRows, options);
+  const rowsToReplay = preview.rows;
+
+  let insertedCount = 0;
+  let skippedCount = 0;
+  const replayedIds = [];
+
+  for (let i = 0; i < rowsToReplay.length; i++) {
+    const expected = rowsToReplay[i];
+
+    const existingById = await db.get(
+      `SELECT id, user_id, amount, tx_type, description, ref_id, created_at, status, source, metadata, updated_at
+       FROM ${p}token_transactions
+       WHERE id = :id`,
+      { ":id": expected.id }
+    );
+
+    if (existingById) {
+      assertLedgerEtlRowMatchesExisting(existingById, expected);
+      skippedCount++;
+      replayedIds.push(expected.id);
+      continue;
+    }
+
+    if (
+      options.interruptBeforeTxId !== undefined &&
+      Number(options.interruptBeforeTxId) === expected.id
+    ) {
+      throw new Error(
+        `ETL_REPLAY_INTERRUPTED: Simulated interruption before tx id=${expected.id} (inserted=${insertedCount}, skipped=${skippedCount})`
+      );
+    }
+
+    if (
+      options.interruptAfterInsertedCount !== undefined &&
+      insertedCount >= Number(options.interruptAfterInsertedCount)
+    ) {
+      throw new Error(
+        `ETL_REPLAY_INTERRUPTED: Simulated interruption after ${insertedCount} inserted rows before tx id=${expected.id}`
+      );
+    }
+
+    // Verify no out-of-order higher transaction ID already exists for this user in target DB
+    const maxExistingUserTx = await db.get(
+      `SELECT COALESCE(MAX(id), 0) AS max_id FROM ${p}token_transactions WHERE user_id = :uid`,
+      { ":uid": expected.user_id }
+    );
+    if (maxExistingUserTx && Number(maxExistingUserTx.max_id) >= expected.id) {
+      throw new Error(
+        `ETL_OUT_OF_ORDER_DB_STATE: Cannot insert tx id=${expected.id} for user_id="${expected.user_id}" because higher tx id=${maxExistingUserTx.max_id} already exists`
+      );
+    }
+
+    try {
+      await db.run(
+        `INSERT INTO ${p}token_transactions
+         (id, user_id, amount, tx_type, description, ref_id, created_at, status, source, metadata, updated_at)
+         VALUES (:id, :uid, :amt, :type, :desc, :ref, :cat, :st, :src, :meta, :uat)`,
+        {
+          ":id": expected.id,
+          ":uid": expected.user_id,
+          ":amt": expected.amount,
+          ":type": expected.tx_type,
+          ":desc": expected.description,
+          ":ref": expected.ref_id,
+          ":cat": expected.created_at,
+          ":st": expected.status,
+          ":src": expected.source,
+          ":meta": expected.metadata,
+          ":uat": expected.updated_at,
+        }
+      );
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (msg.includes("UNIQUE constraint failed")) {
+        throw new Error(
+          `ETL_UNIQUE_CONSTRAINT_COLLISION [tx id=${expected.id}, ref_id="${expected.ref_id}"]: ${msg}`
+        );
+      }
+      throw new Error(`ETL_CONSTRAINT_FAILURE [tx id=${expected.id}]: ${msg}`);
+    }
+
+    insertedCount++;
+    replayedIds.push(expected.id);
+  }
+
+  return {
+    ok: true,
+    totalRows: rowsToReplay.length,
+    insertedCount,
+    skippedCount,
+    transformedCount: preview.transformedCount,
+    dailyClaimTransformedCount: preview.dailyClaimTransformedCount,
+    bonusRewardTransformedCount: preview.bonusRewardTransformedCount,
+    unchangedCount: preview.unchangedCount,
+    uniqueTargetRefIds: preview.uniqueTargetRefIds,
+    replayedIds,
+  };
+}
+
+/**
+ * Verifies that all user rows in `token_balances` match the expected baseline
+ * (`R14_BASELINE_BALANCES` by default: 10 users, 345 total seq, 2,280 total balance)
+ * and that every user satisfies `verifyUserLedgerParity`.
+ */
+export async function verifyLedgerEtlBalanceParity(
+  db,
+  expectedBalances = R14_BASELINE_BALANCES,
+  options = {}
+) {
+  const p = options.prefix || "";
+  const actualRows = await db.all(
+    `SELECT user_id, balance, seq, last_tx_id FROM ${p}token_balances ORDER BY user_id ASC`
+  );
+
+  const sortedExpected = [...expectedBalances].sort((a, b) =>
+    String(a.user_id).localeCompare(String(b.user_id))
+  );
+
+  const mismatches = [];
+  if (actualRows.length !== sortedExpected.length) {
+    mismatches.push(
+      `User count mismatch: actual=${actualRows.length}, expected=${sortedExpected.length}`
+    );
+  }
+
+  const actualMap = new Map(actualRows.map((r) => [String(r.user_id), r]));
+  let totalActualBalance = 0;
+  let totalActualSeq = 0;
+
+  for (const r of actualRows) {
+    totalActualBalance += Number(r.balance);
+    totalActualSeq += Number(r.seq);
+  }
+
+  for (const exp of sortedExpected) {
+    const uid = String(exp.user_id);
+    const act = actualMap.get(uid);
+    if (!act) {
+      mismatches.push(`Missing token_balances row for user_id="${uid}"`);
+      continue;
+    }
+    if (
+      Number(act.balance) !== Number(exp.balance) ||
+      Number(act.seq) !== Number(exp.seq) ||
+      Number(act.last_tx_id) !== Number(exp.last_tx_id)
+    ) {
+      mismatches.push(
+        `User ${uid} mismatch: actual=(balance=${act.balance}, seq=${act.seq}, last_tx_id=${act.last_tx_id}) vs expected=(balance=${exp.balance}, seq=${exp.seq}, last_tx_id=${exp.last_tx_id})`
+      );
+    }
+
+    const userParity = await verifyUserLedgerParity(db, uid, options);
+    if (!userParity.parityOk) {
+      mismatches.push(`User ${uid} failed internal ledger-to-balance trigger parity`);
+    }
+  }
+
+  const parityOk = mismatches.length === 0;
+  if (!parityOk && options.throwOnMismatch !== false) {
+    throw new Error(`ETL_BALANCE_PARITY_MISMATCH: ${mismatches.join("; ")}`);
+  }
+
+  return {
+    parityOk,
+    userCount: actualRows.length,
+    totalBalance: totalActualBalance,
+    totalSeq: totalActualSeq,
+    mismatches,
+    balances: actualRows.map((r) => ({
+      user_id: String(r.user_id),
+      balance: Number(r.balance),
+      seq: Number(r.seq),
+      last_tx_id: Number(r.last_tx_id),
+    })),
+  };
+}
+
