@@ -463,7 +463,8 @@ function buildR14CanonicalSourceDataset() {
   assert.strictEqual(singleDailyAmounts.length, 34);
 
   // Helper to populate a user's remaining IDs so their sum equals exact targetSum
-  function populateUserTransactions(userId, ids, targetRemainingSum, singleDailySlice) {
+  function populateUserTransactions(userId, ids, targetRemainingSum, singleDailySlice, debitSpecs = []) {
+    const debitByIndex = new Map(debitSpecs.map((d) => [d.index, d]));
     let sumSoFar = 0;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i];
@@ -481,6 +482,19 @@ function buildR14CanonicalSourceDataset() {
           ref_id: `daily_${dateStr}`,
           description: `Daily reward claim (${dateStr})`,
           metadata: { streak: (i % 7) + 1, claim_date: dateStr, historical_tier: "v1" },
+        });
+      } else if (!isLast && debitByIndex.has(i)) {
+        const debit = debitByIndex.get(i);
+        assert.ok(debit.amount < 0, "Debit spec amount must be negative");
+        sumSoFar += debit.amount;
+        setRow(id, {
+          user_id: userId,
+          amount: debit.amount,
+          tx_type: debit.tx_type,
+          source: debit.source,
+          ref_id: debit.ref_id || `${debit.tx_type}:${userId}:${id}`,
+          description: debit.description || `${debit.tx_type} #${id}`,
+          metadata: debit.metadata || { debit_seq: id, reason: debit.tx_type },
         });
       } else if (!isLast) {
         // Reserve at least 1 per remaining slot so the final transaction is a clean positive integer
@@ -524,13 +538,41 @@ function buildR14CanonicalSourceDataset() {
   populateUserTransactions("5223513516", ids522, 93, []);
 
   // 8729901714: total balance = 407 (4 colliding rows sum = 8 -> targetRemainingSum = 399)
-  populateUserTransactions("8729901714", ids872, 399, singleDailyItems.slice(24, 30));
+  // Includes a historical negative debit (-5 alert_spend) after accumulating positive balance
+  populateUserTransactions("8729901714", ids872, 399, singleDailyItems.slice(24, 30), [
+    {
+      index: 20,
+      amount: -5,
+      tx_type: "alert_spend",
+      source: "alert_engine",
+      description: "Extra price alert quota spend",
+      metadata: { alert_type: "price_target", cost: 5 },
+    },
+  ]);
 
   // 7489650456: total balance = 215 (5 colliding rows sum = 7 -> targetRemainingSum = 208)
   populateUserTransactions("7489650456", ids748, 208, singleDailyItems.slice(30, 34));
 
   // 831704732: total balance = 1485 (8 colliding rows sum = 38 -> targetRemainingSum = 1447)
-  populateUserTransactions("831704732", ids831, 1447, singleDailyItems.slice(0, 24));
+  // Includes two historical negative debits (-5 alert_spend, -15 vpn_purchase)
+  populateUserTransactions("831704732", ids831, 1447, singleDailyItems.slice(0, 24), [
+    {
+      index: 50,
+      amount: -5,
+      tx_type: "alert_spend",
+      source: "alert_engine",
+      description: "Extra price alert quota spend",
+      metadata: { alert_type: "percent_change", cost: 5 },
+    },
+    {
+      index: 100,
+      amount: -15,
+      tx_type: "vpn_purchase",
+      source: "reward_store",
+      description: "VPN plan purchase debit",
+      metadata: { plan_id: "vpn_7d", cost_ab: 15 },
+    },
+  ]);
 
   const sortedRows = [...rowsById.values()].sort((a, b) => a.id - b.id);
   assert.strictEqual(sortedRows.length, 345, "Canonical R14 dataset must contain 345 rows");
@@ -543,16 +585,19 @@ function buildR14CanonicalSourceDataset() {
 
 describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verification Suite", async () => {
   const {
+    MAX_ETL_EPOCH_SECONDS,
     R14_BASELINE_BALANCES,
     R14_CONFLICTING_BONUS_TX_ID,
     R14_CONFLICTING_WHEEL_TX_ID,
     R14_CONFLICTING_WHEEL_REF_ID,
+    normalizeEtlEpochTimestamp,
     transformLedgerTransactionForEtl,
     recoverOriginalLedgerRefId,
     previewLedgerEtlTransformation,
     assertLedgerEtlRowMatchesExisting,
     replayLedgerTransactionsEtl,
     verifyLedgerEtlBalanceParity,
+    verifyUserLedgerParity,
     validateCheckinMetadataStrict,
     reconstructStreakFromLedger,
     claimDailyCheckin,
@@ -581,6 +626,9 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
 
     const dailyClaims = canonicalSourceRows.filter((r) => r.tx_type === "daily_claim");
     assert.strictEqual(dailyClaims.length, 50, "Must have exactly 50 historical daily_claim rows");
+
+    const debitRows = canonicalSourceRows.filter((r) => r.amount < 0);
+    assert.strictEqual(debitRows.length, 3, "Canonical dataset includes 3 negative-amount debit rows");
   });
 
   it("2. All 345 rows pass transformation preview with 345 globally unique target ref_ids, 51 transformed rows, and 294 unchanged rows", () => {
@@ -937,4 +985,341 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
       /ETL_OUT_OF_ORDER_DB_STATE: Cannot insert tx id=8 for user_id="831704732" because higher tx id=110 already exists/
     );
   });
+
+  it("11. Negative-amount / debit coverage: valid debits update balances/seq/last_tx_id accurately, while overdraft or negative-first debits fail hard", async () => {
+    const db = createFreshInMemoryDb();
+
+    // (a) Valid credit + partial debit + full-to-zero debit + subsequent credit sequence
+    const validDebitBatch = [
+      {
+        id: 10,
+        user_id: "900001",
+        amount: 50,
+        tx_type: "welcome_bonus",
+        source: "system",
+        status: "completed",
+        ref_id: "welcome:900001",
+        description: "Initial welcome credit",
+        metadata: { step: 1 },
+        created_at: 1753660800,
+        updated_at: 1753660805,
+      },
+      {
+        id: 15,
+        user_id: "900001",
+        amount: -20,
+        tx_type: "alert_spend",
+        source: "alert_engine",
+        status: "completed",
+        ref_id: "alert_spend:900001:15",
+        description: "Price alert spend (-20)",
+        metadata: { alert_id: "a1", cost: 20 },
+        created_at: 1753664400,
+        updated_at: 1753664405,
+      },
+      {
+        id: 22,
+        user_id: "900001",
+        amount: -30,
+        tx_type: "vpn_purchase",
+        source: "reward_store",
+        status: "completed",
+        ref_id: "vpn_purchase:900001:22",
+        description: "VPN purchase spending remaining 30 AB to 0",
+        metadata: { plan: "vpn_30d", cost: 30 },
+        created_at: 1753668000,
+        updated_at: 1753668005,
+      },
+      {
+        id: 30,
+        user_id: "900001",
+        amount: 15,
+        tx_type: "daily_claim",
+        source: "daily",
+        status: "completed",
+        ref_id: "daily_2026-08-01",
+        description: "Daily claim after zero balance",
+        metadata: { streak: 3, claim_date: "2026-08-01" },
+        created_at: 1753671600,
+        updated_at: 1753671605,
+      },
+    ];
+
+    const res = await replayLedgerTransactionsEtl(db, validDebitBatch);
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.insertedCount, 4);
+    assert.strictEqual(res.transformedCount, 1); // id=30 daily_claim
+
+    // Verify balance (50 - 20 - 30 + 15 = 15), seq = 4, last_tx_id = 30
+    const parity900001 = await verifyUserLedgerParity(db, "900001");
+    assert.strictEqual(parity900001.parityOk, true);
+    assert.strictEqual(parity900001.balanceTable.balance, 15);
+    assert.strictEqual(parity900001.balanceTable.seq, 4);
+    assert.strictEqual(parity900001.balanceTable.lastTxId, 30);
+
+    // Verify persisted rows and idempotent rerun of negative-amount rows
+    const persisted = await db.all(`SELECT id, user_id, amount, tx_type, ref_id FROM token_transactions ORDER BY id ASC`);
+    assert.strictEqual(persisted.length, 4);
+    assert.strictEqual(Number(persisted[1].amount), -20);
+    assert.strictEqual(Number(persisted[2].amount), -30);
+
+    const rerunRes = await replayLedgerTransactionsEtl(db, validDebitBatch);
+    assert.strictEqual(rerunRes.insertedCount, 0);
+    assert.strictEqual(rerunRes.skippedCount, 4);
+
+    // (b) Overdraft debit (balance = 15, attempting -20 on id=40) must fail hard via SQLite CHECK (balance >= 0)
+    const overdraftBatch = [
+      ...validDebitBatch,
+      {
+        id: 40,
+        user_id: "900001",
+        amount: -20,
+        tx_type: "alert_spend",
+        source: "alert_engine",
+        status: "completed",
+        ref_id: "alert_spend:900001:40",
+        description: "Overdraft attempt (-20 > 15)",
+        metadata: {},
+        created_at: 1753675200,
+        updated_at: 1753675205,
+      },
+    ];
+
+    await assert.rejects(
+      async () => await replayLedgerTransactionsEtl(db, overdraftBatch),
+      /ETL_CONSTRAINT_FAILURE \[tx id=40\]:.*CHECK constraint failed: balance >= 0/
+    );
+
+    // Confirm failed overdraft rolled back cleanly and preserved balance = 15, seq = 4, last_tx_id = 30
+    const parityAfterOverdraft = await verifyUserLedgerParity(db, "900001");
+    assert.strictEqual(parityAfterOverdraft.parityOk, true);
+    assert.strictEqual(parityAfterOverdraft.balanceTable.balance, 15);
+    assert.strictEqual(parityAfterOverdraft.balanceTable.seq, 4);
+    assert.strictEqual(parityAfterOverdraft.balanceTable.lastTxId, 30);
+
+    // (c) Negative debit as a user's very first transaction (0 - 10 = -10 < 0) must also fail hard
+    await assert.rejects(
+      async () =>
+        await replayLedgerTransactionsEtl(db, [
+          {
+            id: 50,
+            user_id: "900002",
+            amount: -10,
+            tx_type: "alert_spend",
+            source: "alert_engine",
+            status: "completed",
+            ref_id: "alert_spend:900002:50",
+            description: "First tx negative debit",
+            metadata: {},
+            created_at: 1753678800,
+            updated_at: 1753678805,
+          },
+        ]),
+      /ETL_CONSTRAINT_FAILURE \[tx id=50\]:.*CHECK constraint failed: balance >= 0/
+    );
+  });
+
+  it("12. Timestamp normalization & millisecond rejection contract: Date, ISO string, numeric string, integer seconds, updated_at fallback, and explicit millisecond rejection", () => {
+    const expectedEpochSec = 1785242096; // 2026-07-28T12:34:56Z
+
+    // 1. Date object (sub-second ms floored to integer epoch seconds)
+    assert.strictEqual(
+      normalizeEtlEpochTimestamp(new Date("2026-07-28T12:34:56.789Z"), "created_at", 1),
+      expectedEpochSec
+    );
+
+    // 2. ISO-8601 UTC string and timezone-offset ISO string
+    assert.strictEqual(
+      normalizeEtlEpochTimestamp("2026-07-28T12:34:56.789Z", "created_at", 1),
+      expectedEpochSec
+    );
+    assert.strictEqual(
+      normalizeEtlEpochTimestamp("2026-07-28T16:04:56+03:30", "created_at", 1),
+      expectedEpochSec
+    );
+
+    // 3. Numeric string of epoch seconds (including leading/trailing whitespace)
+    assert.strictEqual(
+      normalizeEtlEpochTimestamp("1785242096", "created_at", 1),
+      expectedEpochSec
+    );
+    assert.strictEqual(
+      normalizeEtlEpochTimestamp("  1785242096  ", "created_at", 1),
+      expectedEpochSec
+    );
+
+    // 4. Numeric integer epoch seconds (including boundaries 0 and MAX_ETL_EPOCH_SECONDS)
+    assert.strictEqual(normalizeEtlEpochTimestamp(expectedEpochSec, "created_at", 1), expectedEpochSec);
+    assert.strictEqual(normalizeEtlEpochTimestamp(0, "created_at", 1), 0);
+    assert.strictEqual(
+      normalizeEtlEpochTimestamp(MAX_ETL_EPOCH_SECONDS, "created_at", 1),
+      MAX_ETL_EPOCH_SECONDS
+    );
+
+    // 5. Full row transformation with Date / ISO created_at and null / undefined updated_at fallback
+    const rowWithNullUpdatedAt = transformLedgerTransactionForEtl({
+      id: 501,
+      user_id: "831704732",
+      amount: 10,
+      tx_type: "daily_claim",
+      source: "daily",
+      status: "completed",
+      ref_id: "daily_2026-07-28",
+      created_at: "2026-07-28T12:34:56.789Z",
+      updated_at: null,
+    }).row;
+    assert.strictEqual(rowWithNullUpdatedAt.created_at, expectedEpochSec);
+    assert.strictEqual(rowWithNullUpdatedAt.updated_at, expectedEpochSec);
+
+    const rowWithDateAndIso = transformLedgerTransactionForEtl({
+      id: 502,
+      user_id: "831704732",
+      amount: 5,
+      tx_type: "wheel_reward",
+      source: "wheel",
+      status: "completed",
+      ref_id: "wheel_831704732_502",
+      created_at: new Date("2026-07-28T12:34:56.000Z"),
+      updated_at: "1785242101",
+    }).row;
+    assert.strictEqual(rowWithDateAndIso.created_at, expectedEpochSec);
+    assert.strictEqual(rowWithDateAndIso.updated_at, expectedEpochSec + 5);
+
+    // 6. Explicit rejection of numeric and numeric-string epoch milliseconds (never silently divided by 1000)
+    assert.throws(
+      () => normalizeEtlEpochTimestamp(1785242096000, "created_at", 503),
+      /ETL_EPOCH_MILLISECONDS_REJECTED: tx id=503 "created_at" value 1785242096000 exceeds maximum epoch seconds/
+    );
+    assert.throws(
+      () => normalizeEtlEpochTimestamp("1785242096000", "updated_at", 503),
+      /ETL_EPOCH_MILLISECONDS_REJECTED: tx id=503 "updated_at" numeric string "1785242096000" exceeds maximum epoch seconds/
+    );
+    assert.throws(
+      () => normalizeEtlEpochTimestamp(MAX_ETL_EPOCH_SECONDS + 1, "created_at", 503),
+      /ETL_EPOCH_MILLISECONDS_REJECTED/
+    );
+
+    // 7. Rejection of null, undefined, negative, float, NaN, malformed string, invalid Date, and >2100 Date/ISO
+    for (const invalidVal of [
+      null,
+      undefined,
+      "",
+      "   ",
+      "not-a-timestamp",
+      -1,
+      -100,
+      1785242096.5,
+      "1785242096.5",
+      "-1785242096",
+      NaN,
+      Infinity,
+      new Date("invalid"),
+      new Date("1969-12-31T23:59:59Z"),
+      new Date("2101-01-01T00:00:00Z"),
+      "2101-01-01T00:00:00Z",
+    ]) {
+      assert.throws(
+        () => normalizeEtlEpochTimestamp(invalidVal, "created_at", 504),
+        /ETL_INVALID_TIMESTAMP/
+      );
+    }
+  });
+
+  it("13. enforceInputSorted option: accepts sorted input and rejects unsorted input when enabled", async () => {
+    // (a) Sorted input accepted by previewLedgerEtlTransformation and replayLedgerTransactionsEtl
+    const sortedPreview = previewLedgerEtlTransformation(canonicalSourceRows, {
+      enforceInputSorted: true,
+    });
+    assert.strictEqual(sortedPreview.ok, true);
+    assert.strictEqual(sortedPreview.totalRows, 345);
+
+    const db = createFreshInMemoryDb();
+    const sortedReplay = await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(0, 5), {
+      enforceInputSorted: true,
+    });
+    assert.strictEqual(sortedReplay.ok, true);
+    assert.strictEqual(sortedReplay.insertedCount, 5);
+
+    // (b) Unsorted input (swap first two rows id=1 and id=2) rejected when enforceInputSorted: true
+    const swappedRows = [...canonicalSourceRows];
+    const tmp = swappedRows[0];
+    swappedRows[0] = swappedRows[1];
+    swappedRows[1] = tmp;
+
+    assert.throws(
+      () => previewLedgerEtlTransformation(swappedRows, { enforceInputSorted: true }),
+      /ETL_INPUT_ORDER_VIOLATION: Source rows are not ordered by id ASC at index 1 \(id=1 after id=2\)/
+    );
+
+    const dbUnsorted = createFreshInMemoryDb();
+    await assert.rejects(
+      async () =>
+        await replayLedgerTransactionsEtl(dbUnsorted, swappedRows, {
+          enforceInputSorted: true,
+        }),
+      /ETL_INPUT_ORDER_VIOLATION: Source rows are not ordered by id ASC at index 1 \(id=1 after id=2\)/
+    );
+
+    // Confirm 0 rows were inserted into dbUnsorted on pre-flight order rejection
+    const countRow = await dbUnsorted.get(`SELECT COUNT(*) AS cnt FROM token_transactions`);
+    assert.strictEqual(Number(countRow.cnt), 0);
+  });
+
+  it("14. interruptBeforeTxId option: halts immediately before target tx id and resumes idempotently without duplicate or skipped rows", async () => {
+    const db = createFreshInMemoryDb();
+
+    // Target interruption before tx id=123 (one of the colliding daily_claim rows).
+    // Rows id=1..122 (with id=3 absent -> 121 rows) must be inserted; id=123 and higher must not be inserted yet.
+    await assert.rejects(
+      async () =>
+        await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+          interruptBeforeTxId: 123,
+        }),
+      /ETL_REPLAY_INTERRUPTED: Simulated interruption before tx id=123 \(inserted=121, skipped=0\)/
+    );
+
+    const preResumeStats = await db.get(
+      `SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM token_transactions`
+    );
+    assert.strictEqual(Number(preResumeStats.cnt), 121, "Exactly 121 rows (id < 123) must be persisted");
+    assert.strictEqual(Number(preResumeStats.max_id), 122, "Max persisted id must be 122 before resume");
+
+    const row123BeforeResume = await db.get(`SELECT id FROM token_transactions WHERE id = 123`);
+    assert.strictEqual(row123BeforeResume, null, "Row id=123 must not be persisted prior to resume");
+
+    // Verify intermediate ledger-to-balance trigger parity holds for all users present so far
+    const partialBalances = await db.all(`SELECT user_id FROM token_balances`);
+    assert.ok(partialBalances.length > 0);
+    for (const b of partialBalances) {
+      const p = await verifyUserLedgerParity(db, b.user_id);
+      assert.strictEqual(p.parityOk, true, `User ${b.user_id} must satisfy ledger parity at interruption point`);
+    }
+
+    // Even if a retry hits the same interruptBeforeTxId=123 again, it verifies-and-skips the 121 rows and halts cleanly
+    await assert.rejects(
+      async () =>
+        await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+          interruptBeforeTxId: 123,
+        }),
+      /ETL_REPLAY_INTERRUPTED: Simulated interruption before tx id=123 \(inserted=0, skipped=121\)/
+    );
+
+    // Now resume to completion without interruption
+    const resumeRes = await replayLedgerTransactionsEtl(db, canonicalSourceRows);
+    assert.strictEqual(resumeRes.ok, true);
+    assert.strictEqual(resumeRes.skippedCount, 121, "Must verify and skip all 121 rows < 123");
+    assert.strictEqual(resumeRes.insertedCount, 224, "Must insert row 123 and all remaining rows (224 rows)");
+    assert.strictEqual(resumeRes.totalRows, 345);
+
+    const row123AfterResume = await db.get(`SELECT id, user_id, tx_type, ref_id, metadata FROM token_transactions WHERE id = 123`);
+    assert.ok(row123AfterResume, "Row id=123 must be persisted after resume");
+    assert.strictEqual(row123AfterResume.ref_id, "daily:7489650456:2026-08-26");
+    assert.strictEqual(recoverOriginalLedgerRefId(row123AfterResume), "daily_2026-08-26");
+
+    const finalParity = await verifyLedgerEtlBalanceParity(db, R14_BASELINE_BALANCES);
+    assert.strictEqual(finalParity.parityOk, true);
+    assert.strictEqual(finalParity.totalBalance, 2280);
+    assert.strictEqual(finalParity.totalSeq, 345);
+  });
 });
+

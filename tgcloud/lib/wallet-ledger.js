@@ -1067,8 +1067,36 @@ export const R14_BASELINE_BALANCES = Object.freeze([
   Object.freeze({ user_id: "8729901714", balance: 407, seq: 51, last_tx_id: 327 }),
 ]);
 
-function normalizeEtlEpochTimestamp(val, fieldName, txId) {
-  if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) {
+// Maximum accepted epoch seconds: 2100-12-31T23:59:59Z (4,133,980,799).
+// Any numeric or numeric-string value above this threshold (such as a 13-digit
+// millisecond timestamp like 1753660800000) is explicitly rejected with
+// `ETL_EPOCH_MILLISECONDS_REJECTED` rather than silently reinterpreted or stored raw.
+export const MAX_ETL_EPOCH_SECONDS = 4133980799;
+
+/**
+ * Normalizes a source timestamp (`created_at` or `updated_at`) to integer Unix epoch seconds.
+ *
+ * Accepted input contract:
+ * 1. Non-negative safe integer epoch seconds in `[0, MAX_ETL_EPOCH_SECONDS]`.
+ * 2. Numeric string of digits representing integer epoch seconds in `[0, MAX_ETL_EPOCH_SECONDS]`.
+ * 3. `Date` instance whose UTC epoch seconds fall in `[0, MAX_ETL_EPOCH_SECONDS]`.
+ * 4. ISO-8601 / RFC-2822 timestamp string (containing non-digit date delimiters such as `-`, `:`, `T`, `Z`)
+ *    parseable by `Date.parse()` whose UTC epoch seconds fall in `[0, MAX_ETL_EPOCH_SECONDS]`.
+ *
+ * Millisecond safety invariant:
+ * - Numeric or numeric-string values `> MAX_ETL_EPOCH_SECONDS` (e.g., 13-digit epoch milliseconds)
+ *   are NEVER silently divided by 1000 or stored raw; they throw `ETL_EPOCH_MILLISECONDS_REJECTED`.
+ */
+export function normalizeEtlEpochTimestamp(val, fieldName, txId) {
+  if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 0) {
+      throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has invalid numeric "${fieldName}": ${String(val)}`);
+    }
+    if (val > MAX_ETL_EPOCH_SECONDS) {
+      throw new Error(
+        `ETL_EPOCH_MILLISECONDS_REJECTED: tx id=${txId} "${fieldName}" value ${val} exceeds maximum epoch seconds (${MAX_ETL_EPOCH_SECONDS}); millisecond timestamps are forbidden`
+      );
+    }
     return val;
   }
   if (val instanceof Date) {
@@ -1076,17 +1104,40 @@ function normalizeEtlEpochTimestamp(val, fieldName, txId) {
     if (!Number.isFinite(ms) || ms < 0) {
       throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has invalid Date in "${fieldName}"`);
     }
-    return Math.floor(ms / 1000);
+    const sec = Math.floor(ms / 1000);
+    if (sec > MAX_ETL_EPOCH_SECONDS) {
+      throw new Error(
+        `ETL_INVALID_TIMESTAMP: tx id=${txId} Date in "${fieldName}" exceeds maximum supported date (2100-12-31)`
+      );
+    }
+    return sec;
   }
   if (typeof val === "string" && val.trim().length > 0) {
     const trimmed = val.trim();
-    if (/^[0-9]+$/.test(trimmed)) {
+    if (/^[+-]?[0-9]+(?:\.[0-9]+)?$/.test(trimmed)) {
+      if (!/^[0-9]+$/.test(trimmed)) {
+        throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has non-integer numeric string "${fieldName}": "${trimmed}"`);
+      }
       const n = Number(trimmed);
-      if (Number.isSafeInteger(n) && n >= 0) return n;
+      if (!Number.isSafeInteger(n) || n < 0) {
+        throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has unsafe numeric string "${fieldName}": "${trimmed}"`);
+      }
+      if (n > MAX_ETL_EPOCH_SECONDS) {
+        throw new Error(
+          `ETL_EPOCH_MILLISECONDS_REJECTED: tx id=${txId} "${fieldName}" numeric string "${trimmed}" exceeds maximum epoch seconds (${MAX_ETL_EPOCH_SECONDS}); millisecond timestamps are forbidden`
+        );
+      }
+      return n;
     }
     const parsedMs = Date.parse(trimmed);
     if (Number.isFinite(parsedMs) && parsedMs >= 0) {
-      return Math.floor(parsedMs / 1000);
+      const sec = Math.floor(parsedMs / 1000);
+      if (sec > MAX_ETL_EPOCH_SECONDS) {
+        throw new Error(
+          `ETL_INVALID_TIMESTAMP: tx id=${txId} ISO string in "${fieldName}" exceeds maximum supported date (2100-12-31)`
+        );
+      }
+      return sec;
     }
   }
   throw new Error(`ETL_INVALID_TIMESTAMP: tx id=${txId} has invalid "${fieldName}": ${String(val)}`);
