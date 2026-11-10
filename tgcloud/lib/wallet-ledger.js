@@ -1596,8 +1596,593 @@ export function assertLedgerEtlRowMatchesExisting(existingRow, expectedRow) {
 }
 
 /**
+ * Pure-JavaScript FIPS 180-4 SHA-256 implementation (zero Node.js built-ins;
+ * 100% compatible with Telegram Serverless V8 isolates).
+ */
+const SHA256_K = Object.freeze([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function encodeUtf8Bytes(str) {
+  const s = String(str ?? "");
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(s);
+  }
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    let c = s.charCodeAt(i);
+    if (c < 0x80) {
+      out.push(c);
+    } else if (c < 0x800) {
+      out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const c2 = s.charCodeAt(i + 1);
+      if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+        c = 0x10000 + (((c & 0x3ff) << 10) | (c2 & 0x3ff));
+        out.push(
+          0xf0 | (c >> 18),
+          0x80 | ((c >> 12) & 0x3f),
+          0x80 | ((c >> 6) & 0x3f),
+          0x80 | (c & 0x3f)
+        );
+        i++;
+      } else {
+        out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
+    } else {
+      out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function rotr32(x, n) {
+  return (x >>> n) | (x << (32 - n));
+}
+
+export function computeLedgerSha256Hex(input) {
+  if (typeof input !== "string") {
+    throw new Error("ETL_SHA256_INVALID_INPUT: input must be a string");
+  }
+  const bytes = encodeUtf8Bytes(input);
+  const bitLenHi = Math.floor((bytes.length * 8) / 0x100000000);
+  const bitLenLo = (bytes.length * 8) >>> 0;
+
+  const totalLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(totalLen);
+  padded.set(bytes, 0);
+  padded[bytes.length] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  view.setUint32(totalLen - 8, bitLenHi, false);
+  view.setUint32(totalLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < totalLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((v) => v.toString(16).padStart(8, "0"))
+    .join("");
+}
+
+function canonicalizeJsonValue(val) {
+  if (val === null || typeof val !== "object") {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map(canonicalizeJsonValue);
+  }
+  const sortedKeys = Object.keys(val).sort();
+  const out = {};
+  for (const k of sortedKeys) {
+    out[k] = canonicalizeJsonValue(val[k]);
+  }
+  return out;
+}
+
+function canonicalizePersistedTxRow(row) {
+  const metaObj = parseEtlMetadataObject(row.metadata, row.id);
+  return {
+    id: Number(row.id),
+    user_id: String(row.user_id),
+    amount: Number(row.amount),
+    tx_type: String(row.tx_type),
+    description: row.description === null || row.description === undefined ? null : String(row.description),
+    ref_id: row.ref_id === null || row.ref_id === undefined ? null : String(row.ref_id),
+    created_at: Number(row.created_at),
+    status: String(row.status),
+    source: String(row.source),
+    metadata: JSON.stringify(canonicalizeJsonValue(metaObj)),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+function validateTablePrefix(prefix = "") {
+  const p = String(prefix || "");
+  if (p && !/^[a-zA-Z0-9_]+$/.test(p)) {
+    throw new Error(`INVALID_TABLE_PREFIX: "${p}"`);
+  }
+  return p;
+}
+
+async function safeExecLedgerDDL(db, sqlStmt) {
+  try {
+    return await db.run(sqlStmt);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (msg.includes("Write query looks like a read one")) {
+      return await db.all(sqlStmt);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Exports a deterministic logical snapshot of the destination SQLite ledger tables
+ * (`token_transactions`, `token_balances`, and `_immutable_guard`) with SHA-256 digests.
+ */
+export async function exportDestinationLedgerSnapshot(db, options = {}) {
+  const p = validateTablePrefix(options.prefix || "");
+
+  const txRows = await db.all(
+    `SELECT id, user_id, amount, tx_type, description, ref_id, created_at, status, source, metadata, updated_at
+     FROM ${p}token_transactions
+     ORDER BY id ASC`
+  );
+
+  const balRows = await db.all(
+    `SELECT user_id, balance, seq, last_tx_id, created_at, updated_at
+     FROM ${p}token_balances
+     ORDER BY user_id ASC`
+  );
+
+  let guardRows = [];
+  try {
+    guardRows = await db.all(
+      `SELECT id, ledger_immutable, balance_direct_write_forbidden, ledger_trigger_depth
+       FROM ${p}_immutable_guard
+       ORDER BY id ASC`
+    );
+  } catch (err) {
+    if (options.allowMissingGuardTable !== true) {
+      throw new Error(`ETL_IMMUTABLE_GUARD_QUERY_FAILED: Failed to query ${p}_immutable_guard: ${err.message}`);
+    }
+    guardRows = [];
+  }
+
+  const canonicalTransactions = txRows.map(canonicalizePersistedTxRow);
+  const canonicalBalances = balRows.map((r) => ({
+    user_id: String(r.user_id),
+    balance: Number(r.balance),
+    seq: Number(r.seq),
+    last_tx_id: Number(r.last_tx_id),
+  }));
+  const balanceTimestamps = balRows.map((r) => ({
+    user_id: String(r.user_id),
+    created_at: Number(r.created_at),
+    updated_at: Number(r.updated_at),
+  }));
+  const canonicalGuards = guardRows.map((g) => ({
+    id: Number(g.id),
+    ledger_immutable: Number(g.ledger_immutable),
+    balance_direct_write_forbidden: Number(g.balance_direct_write_forbidden),
+    ledger_trigger_depth: Number(g.ledger_trigger_depth),
+  }));
+
+  let totalBalance = 0;
+  let totalSeq = 0;
+  for (const b of canonicalBalances) {
+    totalBalance += b.balance;
+    totalSeq += b.seq;
+  }
+
+  const minTxId = canonicalTransactions.length > 0 ? canonicalTransactions[0].id : null;
+  const maxTxId =
+    canonicalTransactions.length > 0
+      ? canonicalTransactions[canonicalTransactions.length - 1].id
+      : null;
+
+  const transactionsSha256 = computeLedgerSha256Hex(JSON.stringify(canonicalTransactions));
+  const balancesSha256 = computeLedgerSha256Hex(JSON.stringify(canonicalBalances));
+  const snapshotSha256 = computeLedgerSha256Hex(
+    JSON.stringify({
+      transactions: canonicalTransactions,
+      balances: canonicalBalances,
+      immutableGuard: canonicalGuards,
+    })
+  );
+
+  return {
+    ok: true,
+    transactionCount: canonicalTransactions.length,
+    balanceUserCount: canonicalBalances.length,
+    totalBalance,
+    totalSeq,
+    minTxId,
+    maxTxId,
+    transactionsSha256,
+    balancesSha256,
+    snapshotSha256,
+    transactions: canonicalTransactions,
+    balances: canonicalBalances,
+    balanceTimestamps,
+    immutableGuard: canonicalGuards,
+  };
+}
+
+/**
+ * Validates that the destination SQLite ledger state is either:
+ * - "EMPTY" (0 transactions and 0 balances),
+ * - "VALID_PREFIX" (1..N-1 contiguous rows matching the transformed canonical source across all 11 columns
+ *   with valid per-user ledger-to-balance trigger parity), or
+ * - "COMPLETE" (all N rows matching across all 11 columns with valid per-user parity).
+ * Throws an explicit error if any gap, disjoint row, column mismatch, or orphan balance exists.
+ */
+export async function validateDestinationLedgerPrefix(db, canonicalSourceRows, options = {}) {
+  const p = validateTablePrefix(options.prefix || "");
+  const preview = previewLedgerEtlTransformation(canonicalSourceRows, options);
+  const expectedRows = preview.rows;
+  if (expectedRows.length === 0) {
+    throw new Error("ETL_EMPTY_SOURCE_BATCH: canonicalSourceRows must contain at least 1 row");
+  }
+
+  const snapshot = await exportDestinationLedgerSnapshot(db, { ...options, prefix: p });
+
+  // Verify mandatory _immutable_guard singleton
+  if (
+    !Array.isArray(snapshot.immutableGuard) ||
+    snapshot.immutableGuard.length !== 1 ||
+    snapshot.immutableGuard[0].id !== 1 ||
+    snapshot.immutableGuard[0].ledger_immutable !== 0 ||
+    snapshot.immutableGuard[0].balance_direct_write_forbidden !== 0
+  ) {
+    throw new Error(
+      `ETL_IMMUTABLE_GUARD_INVALID: _immutable_guard must contain singleton row (id=1, ledger_immutable=0, balance_direct_write_forbidden=0), found: ${JSON.stringify(snapshot.immutableGuard)}`
+    );
+  }
+
+  if (snapshot.transactionCount > expectedRows.length) {
+    throw new Error(
+      `ETL_DESTINATION_PREFIX_INVALID: Destination has ${snapshot.transactionCount} rows, exceeding canonical source count ${expectedRows.length}`
+    );
+  }
+
+  if (snapshot.transactionCount === 0) {
+    if (snapshot.balanceUserCount > 0) {
+      throw new Error(
+        `ETL_DESTINATION_ORPHAN_BALANCES: Destination token_transactions is empty (0 rows) but token_balances has ${snapshot.balanceUserCount} rows`
+      );
+    }
+    return {
+      ok: true,
+      validPrefix: true,
+      state: "EMPTY",
+      prefixCount: 0,
+      remainingCount: expectedRows.length,
+      nextIndexToInsert: 0,
+      nextTxId: expectedRows[0].id,
+      snapshot,
+    };
+  }
+
+  // Fetch raw transactions from destination DB to validate persisted fields without any pre-canonicalization
+  const rawTxRows = await db.all(
+    `SELECT id, user_id, amount, tx_type, description, ref_id, created_at, status, source, metadata, updated_at
+     FROM ${p}token_transactions
+     ORDER BY id ASC`
+  );
+
+  const expectedUsersInPrefix = new Set();
+  for (let i = 0; i < rawTxRows.length; i++) {
+    const rawActual = rawTxRows[i];
+    const expectedRow = expectedRows[i];
+
+    if (Number(rawActual.id) !== expectedRow.id) {
+      throw new Error(
+        `ETL_DESTINATION_PREFIX_GAP_DETECTED: At prefix index=${i}, expected tx id=${expectedRow.id} but found tx id=${rawActual.id}`
+      );
+    }
+
+    if (rawActual.metadata === null || rawActual.metadata === undefined) {
+      throw new Error(`ETL_METADATA_INVALID: tx id=${rawActual.id} metadata must be a plain JSON object, got ${String(rawActual.metadata)}`);
+    }
+
+    assertLedgerEtlRowMatchesExisting(rawActual, expectedRow);
+
+    const recoveredRef = recoverOriginalLedgerRefId(rawActual);
+    if (!recoveredRef) {
+      throw new Error(`ETL_UNRECOVERABLE_LEGACY_REF_ID: Failed to recover original ref_id for tx id=${rawActual.id}`);
+    }
+
+    expectedUsersInPrefix.add(String(rawActual.user_id));
+  }
+
+  if (snapshot.balanceUserCount !== expectedUsersInPrefix.size) {
+    throw new Error(
+      `ETL_DESTINATION_PARITY_MISMATCH: Expected ${expectedUsersInPrefix.size} users in token_balances for ${snapshot.transactionCount}-row prefix, found ${snapshot.balanceUserCount}`
+    );
+  }
+
+  for (const uid of expectedUsersInPrefix) {
+    const userParity = await verifyUserLedgerParity(db, uid, { ...options, prefix: p });
+    if (!userParity.parityOk) {
+      throw new Error(
+        `ETL_DESTINATION_PARITY_MISMATCH: User "${uid}" failed internal ledger-to-balance parity on destination prefix`
+      );
+    }
+  }
+
+  const isComplete = snapshot.transactionCount === expectedRows.length;
+  return {
+    ok: true,
+    validPrefix: true,
+    state: isComplete ? "COMPLETE" : "VALID_PREFIX",
+    prefixCount: snapshot.transactionCount,
+    remainingCount: expectedRows.length - snapshot.transactionCount,
+    nextIndexToInsert: snapshot.transactionCount,
+    nextTxId: isComplete ? null : expectedRows[snapshot.transactionCount].id,
+    snapshot,
+  };
+}
+
+export const LEDGER_RECOVERY_CONFIRMATION_TOKEN = "CONFIRM_LEDGER_ETL_RECOVERY_RESET";
+
+const REQUIRED_LEDGER_AND_GUARD_TRIGGERS = Object.freeze([
+  "trg_immutable_guard_no_update",
+  "trg_immutable_guard_no_delete",
+  "trg_token_tx_only_completed",
+  "trg_token_tx_after_insert",
+  "trg_token_tx_no_update",
+  "trg_token_tx_no_delete",
+  "trg_token_balances_no_direct_insert",
+  "trg_token_balances_no_direct_update",
+  "trg_token_balances_no_nonzero_delete",
+]);
+
+function buildScopedLedgerImmutabilityTriggerSql(p) {
+  return [
+    {
+      name: `${p}trg_token_tx_no_update`,
+      sql: `CREATE TRIGGER IF NOT EXISTS ${p}trg_token_tx_no_update
+BEFORE UPDATE ON ${p}token_transactions
+BEGIN
+  SELECT RAISE(ABORT, 'ledger_immutable = 0: UPDATE on token_transactions is forbidden');
+END`,
+    },
+    {
+      name: `${p}trg_token_tx_no_delete`,
+      sql: `CREATE TRIGGER IF NOT EXISTS ${p}trg_token_tx_no_delete
+BEFORE DELETE ON ${p}token_transactions
+BEGIN
+  SELECT RAISE(ABORT, 'ledger_immutable = 0: DELETE on token_transactions is forbidden');
+END`,
+    },
+    {
+      name: `${p}trg_token_balances_no_nonzero_delete`,
+      sql: `CREATE TRIGGER IF NOT EXISTS ${p}trg_token_balances_no_nonzero_delete
+BEFORE DELETE ON ${p}token_balances
+WHEN OLD.balance != 0
+  OR COALESCE((SELECT SUM(amount) FROM ${p}token_transactions WHERE user_id = OLD.user_id AND status = 'completed'), 0) != 0
+  OR NOT EXISTS (SELECT 1 FROM ${p}deleted_users WHERE telegram_id = OLD.user_id)
+BEGIN
+  SELECT RAISE(ABORT, 'balance_direct_write_forbidden = 0: direct DELETE on token_balances is forbidden');
+END`,
+    },
+  ];
+}
+
+/**
+ * Confirmation-gated recovery reset strictly scoped to the two ledger tables
+ * (`token_transactions` and `token_balances`):
+ * 1. Verifies explicit confirmation (`confirm: "CONFIRM_LEDGER_ETL_RECOVERY_RESET"`).
+ * 2. Exports a full pre-reset logical snapshot with SHA-256 digests.
+ * 3. Temporarily drops ONLY the 3 ledger delete/update guard triggers
+ *    (`trg_token_tx_no_update`, `trg_token_tx_no_delete`, `trg_token_balances_no_nonzero_delete`).
+ * 4. Clears ONLY `token_transactions` and `token_balances` (preserving all other 55 tables).
+ * 5. Unconditionally recreates the 3 triggers in a `finally` block and verifies all 9 ledger/guard
+ *    triggers in `sqlite_master`.
+ */
+export async function resetLedgerTablesForEtlRecovery(db, options = {}) {
+  const p = validateTablePrefix(options.prefix || "");
+  if (options.confirm !== LEDGER_RECOVERY_CONFIRMATION_TOKEN) {
+    throw new Error(
+      `ETL_RECOVERY_CONFIRMATION_REQUIRED: Pass confirm: "${LEDGER_RECOVERY_CONFIRMATION_TOKEN}" to execute scoped ledger recovery reset`
+    );
+  }
+
+  const preResetSnapshot = await exportDestinationLedgerSnapshot(db, { ...options, prefix: p });
+
+  // Verify mandatory _immutable_guard singleton before recovery
+  if (
+    !Array.isArray(preResetSnapshot.immutableGuard) ||
+    preResetSnapshot.immutableGuard.length !== 1 ||
+    preResetSnapshot.immutableGuard[0].id !== 1 ||
+    preResetSnapshot.immutableGuard[0].ledger_immutable !== 0 ||
+    preResetSnapshot.immutableGuard[0].balance_direct_write_forbidden !== 0
+  ) {
+    throw new Error(
+      `ETL_IMMUTABLE_GUARD_INVALID: _immutable_guard must contain singleton row (id=1, ledger_immutable=0, balance_direct_write_forbidden=0), found: ${JSON.stringify(preResetSnapshot.immutableGuard)}`
+    );
+  }
+
+  const scopedTriggers = buildScopedLedgerImmutabilityTriggerSql(p);
+  const tempCascadeTriggerName = `${p}trg_temp_etl_recovery_cascade`;
+  let primaryError = null;
+
+  try {
+    // 1. Temporarily drop only the 3 ledger guard triggers using safeExecLedgerDDL
+    for (const trg of scopedTriggers) {
+      await safeExecLedgerDDL(db, `DROP TRIGGER IF EXISTS ${trg.name}`);
+    }
+
+    // 2. Install temporary trigger to clear token_balances atomically whenever token_transactions is deleted
+    await safeExecLedgerDDL(
+      db,
+      `CREATE TRIGGER IF NOT EXISTS ${tempCascadeTriggerName}
+       BEFORE DELETE ON ${p}token_transactions
+       BEGIN
+         DELETE FROM ${p}token_balances;
+       END`
+    );
+
+    // 3. Atomically clear token_transactions and token_balances through single SQLite statement
+    await db.run(`DELETE FROM ${p}token_transactions`);
+
+    // In the edge case where token_transactions was already 0 rows but token_balances had orphan rows:
+    await db.run(`DELETE FROM ${p}token_balances`);
+
+    // 4. Reset sqlite_sequence for token_transactions and token_balances if table exists
+    try {
+      await db.run(
+        `DELETE FROM sqlite_sequence WHERE name IN ('${p}token_transactions', '${p}token_balances')`
+      );
+    } catch {
+      // Ignore if sqlite_sequence does not exist
+    }
+  } catch (err) {
+    primaryError = err;
+  } finally {
+    // Always drop the temporary cascade trigger
+    try {
+      await safeExecLedgerDDL(db, `DROP TRIGGER IF EXISTS ${tempCascadeTriggerName}`);
+    } catch {
+      // Best-effort cleanup
+    }
+
+    // Attempt restoration of every required trigger independently and record all restoration errors
+    const restoreErrors = [];
+    for (const trg of scopedTriggers) {
+      try {
+        await safeExecLedgerDDL(db, trg.sql);
+      } catch (rErr) {
+        restoreErrors.push(`Failed to restore ${trg.name}: ${rErr.message}`);
+      }
+    }
+
+    if (primaryError || restoreErrors.length > 0) {
+      const messages = [];
+      if (primaryError) messages.push(`Primary reset error: ${primaryError.message}`);
+      if (restoreErrors.length > 0) messages.push(`Trigger restoration errors: ${restoreErrors.join("; ")}`);
+      throw new Error(`ETL_RECOVERY_FAILED: ${messages.join(" | ")}`);
+    }
+  }
+
+  // 5. Verify all 9 ledger triggers exist in sqlite_master
+  const masterTriggers = await db.all(
+    `SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE :pat`,
+    { ":pat": `${p}%` }
+  );
+  const activeTriggerNames = new Set(masterTriggers.map((r) => String(r.name)));
+  const missingTriggers = REQUIRED_LEDGER_AND_GUARD_TRIGGERS
+    .map((name) => `${p}${name}`)
+    .filter((fullName) => !activeTriggerNames.has(fullName));
+
+  if (missingTriggers.length > 0) {
+    throw new Error(
+      `ETL_RECOVERY_TRIGGER_RESTORE_FAILED: Missing required ledger triggers after recovery reset: ${missingTriggers.join(", ")}`
+    );
+  }
+
+  // 6. Verify post-reset snapshot and _immutable_guard singleton
+  const postResetSnapshot = await exportDestinationLedgerSnapshot(db, { ...options, prefix: p });
+  if (postResetSnapshot.transactionCount !== 0 || postResetSnapshot.balanceUserCount !== 0) {
+    throw new Error(
+      `ETL_RECOVERY_RESET_INCOMPLETE: Expected 0 transactions and 0 balances after reset, got tx=${postResetSnapshot.transactionCount}, bal=${postResetSnapshot.balanceUserCount}`
+    );
+  }
+
+  if (
+    !Array.isArray(postResetSnapshot.immutableGuard) ||
+    postResetSnapshot.immutableGuard.length !== 1 ||
+    postResetSnapshot.immutableGuard[0].id !== 1 ||
+    postResetSnapshot.immutableGuard[0].ledger_immutable !== 0 ||
+    postResetSnapshot.immutableGuard[0].balance_direct_write_forbidden !== 0
+  ) {
+    throw new Error(
+      `ETL_IMMUTABLE_GUARD_INVALID: _immutable_guard must contain singleton row after reset, found: ${JSON.stringify(postResetSnapshot.immutableGuard)}`
+    );
+  }
+
+  return {
+    ok: true,
+    tablesCleared: [`${p}token_transactions`, `${p}token_balances`],
+    triggersRestored: scopedTriggers.map((t) => t.name),
+    verifiedTriggerCount: REQUIRED_LEDGER_AND_GUARD_TRIGGERS.length,
+    preResetSnapshot,
+    postResetSnapshot,
+  };
+}
+
+/**
  * Replays transformed `token_transactions` rows into target SQLite in strict `id ASC` order
  * WITHOUT `INSERT OR IGNORE`:
+ * - Supports bounded batch execution via `options.maxInserts` (stops cleanly after inserting `maxInserts`
+ *   new rows while always scanning from the beginning of the canonical dataset).
+ * - Deterministically blocks disjoint or incomplete slices (`ETL_DISJOINT_SLICE_FORBIDDEN`):
+ *   if destination already has committed rows that are omitted from the leading prefix of `sourceRows`,
+ *   or if `maxInserts` is used with a non-canonical start slice (`id !== 1`), halts before any write.
  * - If a row with `id` already exists, compares all 11 persisted columns via `assertLedgerEtlRowMatchesExisting`.
  *   Skips only when 100% identical (so triggers never double-fire on retry/resume); throws on any mismatch.
  * - If `id` does not exist, executes a standard `INSERT INTO token_transactions` so `trg_token_tx_after_insert`
@@ -1605,12 +2190,114 @@ export function assertLedgerEtlRowMatchesExisting(existingRow, expectedRow) {
  *   violation immediately halts the import with an explicit error.
  */
 export async function replayLedgerTransactionsEtl(db, sourceRows, options = {}) {
-  const p = options.prefix || "";
+  const p = validateTablePrefix(options.prefix || "");
+
+  let maxInserts = null;
+  if (options.maxInserts !== undefined && options.maxInserts !== null) {
+    if (!Number.isSafeInteger(options.maxInserts) || options.maxInserts < 1) {
+      throw new Error(
+        `ETL_INVALID_MAX_INSERTS: options.maxInserts must be a positive safe integer >= 1 (got ${JSON.stringify(options.maxInserts)})`
+      );
+    }
+    maxInserts = options.maxInserts;
+  }
+
   const preview = previewLedgerEtlTransformation(sourceRows, options);
   const rowsToReplay = preview.rows;
 
+  if (rowsToReplay.length === 0) {
+    throw new Error("ETL_EMPTY_SOURCE_BATCH: sourceRows must contain at least 1 row");
+  }
+
+  if (options.expectedTotalRows !== undefined && options.expectedTotalRows !== null) {
+    if (!Number.isSafeInteger(options.expectedTotalRows) || options.expectedTotalRows < 1) {
+      throw new Error(
+        `ETL_INVALID_EXPECTED_TOTAL_ROWS: options.expectedTotalRows must be a positive integer, got ${JSON.stringify(options.expectedTotalRows)}`
+      );
+    }
+    if (rowsToReplay.length !== options.expectedTotalRows) {
+      throw new Error(
+        `ETL_TOTAL_ROWS_MISMATCH: Expected exactly ${options.expectedTotalRows} rows in replay input, got ${rowsToReplay.length}`
+      );
+    }
+  }
+
+  // 2. Inspect existing destination transaction IDs and ref_ids before any write:
+  const existingDbRows = await db.all(
+    `SELECT id, user_id, ref_id FROM ${p}token_transactions ORDER BY id ASC`
+  );
+
+  if (existingDbRows.length > 0 && options.allowDisjointSlice !== true) {
+    const replayIdSet = new Set(rowsToReplay.map((r) => r.id));
+    const existingRefSet = new Set(
+      existingDbRows.map((r) => r.ref_id).filter((ref) => ref !== null && ref !== undefined)
+    );
+
+    // Check whether any existing DB row has a higher ID than a missing lower ID in `rowsToReplay`
+    // for the same user (handled by `ETL_OUT_OF_ORDER_DB_STATE` inside the loop) or collides on `ref_id`
+    // (handled by `ETL_UNIQUE_CONSTRAINT_COLLISION` inside the loop).
+    // If existing DB rows have IDs strictly below `rowsToReplay[0].id` (or form a non-matching prefix)
+    // WITHOUT a `ref_id` collision, the caller passed a disjoint slice `rows.slice(start, end)` omitting
+    // the already-committed prefix rows, or the destination DB has a prefix gap.
+    const hasMissingPrefixRows = existingDbRows.some((er) => !replayIdSet.has(Number(er.id)));
+    if (hasMissingPrefixRows) {
+      const hasRefCollisionWithUncommitted = rowsToReplay.some(
+        (r) => !existingDbRows.some((er) => Number(er.id) === r.id) && existingRefSet.has(r.ref_id)
+      );
+      const hasUserOutOfOrder = rowsToReplay.some((r) =>
+        existingDbRows.some(
+          (er) => String(er.user_id) === r.user_id && Number(er.id) > r.id && !replayIdSet.has(Number(er.id))
+        )
+      );
+      const isSingleNegativeFirstDebitForNewUser =
+        rowsToReplay.length === 1 &&
+        rowsToReplay[0].amount < 0 &&
+        !existingDbRows.some((er) => String(er.user_id) === rowsToReplay[0].user_id);
+      if (!hasRefCollisionWithUncommitted && !hasUserOutOfOrder && !isSingleNegativeFirstDebitForNewUser) {
+        throw new Error(
+          `ETL_DISJOINT_SLICE_FORBIDDEN: Destination token_transactions already contains ${existingDbRows.length} rows (id=${existingDbRows[0].id}..${existingDbRows[existingDbRows.length - 1].id}) that are missing from the replay input starting at id=${rowsToReplay[0].id}. Pass the full canonical dataset from the beginning instead of disjoint slices.`
+        );
+      }
+    } else {
+      // Every existing DB row ID is in `rowsToReplay`; verify they form a contiguous leading prefix
+      // `rowsToReplay[0 .. existingDbRows.length - 1]` with no skipped gap!
+      for (let j = 0; j < existingDbRows.length; j++) {
+        const existingId = Number(existingDbRows[j].id);
+        const expectedPrefixId = rowsToReplay[j].id;
+        if (existingId !== expectedPrefixId) {
+          // If an existing higher ID belongs to the same user as the missing lower ID `expectedPrefixId`,
+          // let the loop throw `ETL_OUT_OF_ORDER_DB_STATE`; otherwise throw `ETL_DESTINATION_PREFIX_GAP_DETECTED`
+          const sameUserHasHigher = existingDbRows.some(
+            (er) =>
+              String(er.user_id) === rowsToReplay[j].user_id && Number(er.id) > expectedPrefixId
+          );
+          if (!sameUserHasHigher) {
+            throw new Error(
+              `ETL_DESTINATION_PREFIX_GAP_DETECTED: Destination DB is missing expected prefix tx id=${expectedPrefixId} at index=${j} (found higher tx id=${existingId})`
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Deterministic Anti-Disjoint-Slice & Prefix Contiguity Gate:
+  // When bounded batch mode (`maxInserts`), `requireCanonicalPrefix`, or `enforceInputSorted` is active on an empty DB,
+  // input must start at id=1 (unless `allowCustomStartId: true` is explicitly set).
+  if (
+    existingDbRows.length === 0 &&
+    (maxInserts !== null || options.requireCanonicalPrefix === true || options.enforceInputSorted === true) &&
+    options.allowCustomStartId !== true &&
+    rowsToReplay[0].id !== 1
+  ) {
+    throw new Error(
+      `ETL_DISJOINT_SLICE_FORBIDDEN: Bounded or canonical replay must start from the beginning of the dataset (expected first tx id=1, got id=${rowsToReplay[0].id})`
+    );
+  }
+
   let insertedCount = 0;
   let skippedCount = 0;
+  let stoppedByMaxInserts = false;
   const replayedIds = [];
 
   for (let i = 0; i < rowsToReplay.length; i++) {
@@ -1628,6 +2315,11 @@ export async function replayLedgerTransactionsEtl(db, sourceRows, options = {}) 
       skippedCount++;
       replayedIds.push(expected.id);
       continue;
+    }
+
+    if (maxInserts !== null && insertedCount >= maxInserts) {
+      stoppedByMaxInserts = true;
+      break;
     }
 
     if (
@@ -1656,6 +2348,16 @@ export async function replayLedgerTransactionsEtl(db, sourceRows, options = {}) 
     if (maxExistingUserTx && Number(maxExistingUserTx.max_id) >= expected.id) {
       throw new Error(
         `ETL_OUT_OF_ORDER_DB_STATE: Cannot insert tx id=${expected.id} for user_id="${expected.user_id}" because higher tx id=${maxExistingUserTx.max_id} already exists`
+      );
+    }
+
+    // Verify no out-of-order higher transaction ID exists globally across all users when a lower ID is being inserted
+    const maxExistingGlobalTx = await db.get(
+      `SELECT COALESCE(MAX(id), 0) AS max_id FROM ${p}token_transactions`
+    );
+    if (maxExistingGlobalTx && Number(maxExistingGlobalTx.max_id) >= expected.id) {
+      throw new Error(
+        `ETL_OUT_OF_ORDER_DB_STATE: Cannot insert tx id=${expected.id} because higher global tx id=${maxExistingGlobalTx.max_id} already exists in token_transactions`
       );
     }
 
@@ -1692,11 +2394,20 @@ export async function replayLedgerTransactionsEtl(db, sourceRows, options = {}) 
     replayedIds.push(expected.id);
   }
 
+  const processedCount = insertedCount + skippedCount;
+  const remainingCount = rowsToReplay.length - processedCount;
+  const complete = remainingCount === 0;
+  const nextTxId = complete ? null : rowsToReplay[processedCount].id;
+
   return {
     ok: true,
+    complete,
+    stoppedByMaxInserts,
     totalRows: rowsToReplay.length,
     insertedCount,
     skippedCount,
+    remainingCount,
+    nextTxId,
     transformedCount: preview.transformedCount,
     dailyClaimTransformedCount: preview.dailyClaimTransformedCount,
     bonusRewardTransformedCount: preview.bonusRewardTransformedCount,
@@ -1716,7 +2427,7 @@ export async function verifyLedgerEtlBalanceParity(
   expectedBalances = R14_BASELINE_BALANCES,
   options = {}
 ) {
-  const p = options.prefix || "";
+  const p = validateTablePrefix(options.prefix || "");
   const actualRows = await db.all(
     `SELECT user_id, balance, seq, last_tx_id FROM ${p}token_balances ORDER BY user_id ASC`
   );
@@ -1764,6 +2475,14 @@ export async function verifyLedgerEtlBalanceParity(
     }
   }
 
+  const expectedUserSet = new Set(sortedExpected.map((e) => String(e.user_id)));
+  for (const r of actualRows) {
+    const uid = String(r.user_id);
+    if (!expectedUserSet.has(uid)) {
+      mismatches.push(`Unexpected token_balances row for user_id="${uid}"`);
+    }
+  }
+
   const parityOk = mismatches.length === 0;
   if (!parityOk && options.throwOnMismatch !== false) {
     throw new Error(`ETL_BALANCE_PARITY_MISMATCH: ${mismatches.join("; ")}`);
@@ -1783,4 +2502,5 @@ export async function verifyLedgerEtlBalanceParity(
     })),
   };
 }
+
 
