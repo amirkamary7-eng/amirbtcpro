@@ -1,31 +1,38 @@
 // ============================================================================
-// Phase 5K-A-R34-B3 — Secure Ledger Snapshot Telegram Serverless Endpoint
+// Phase 5K-A-R34-I — Hardened Native Platform Authentication
 // File: tgcloud/endpoints/ledger_snapshot.js
 // ============================================================================
 // Signature: export default async function (input, ctx)
 //
 // Invariants:
 // 1. Strict POST-only: all other HTTP methods receive 405 Method Not Allowed.
-// 2. Cryptographic Telegram WebApp initData verification:
-//    - Extracts raw initData from input.headers['x-telegram-init-data'] or
-//      input.initData or ctx.initDataRaw.
-//    - Cryptographically validates the HMAC-SHA256 signature using the active
-//      BOT_TOKEN sealed in _system_secrets via createPrivilegedGateway.
-// 3. Strict Administrator Authorization:
-//    - Resolves authenticated user ID from cryptographically verified initData.
-//    - Queries the `admins` table via publicDb (`SELECT id, role, active FROM admins WHERE telegram_id = :uid AND active = 1`).
+// 2. Strict Zero-Trust Platform Context Boundary:
+//    - Authentication context is derived EXCLUSIVELY from the second argument `ctx.initData`.
+//    - The first argument `input` (HTTP client body) is strictly UNTRUSTED: any client-supplied
+//      claims (`input.ctx`, `input.initData`, `input.nowEpoch`, `input.user`, etc.) are completely
+//      ignored and NEVER consulted for authentication or time evaluation.
+//    - Client-supplied headers (e.g. `x-telegram-init-data`) without a valid `ctx.initData`
+//      are explicitly rejected with 401 Unauthorized.
+//    - Zero dependency on `_system_secrets`, `BOT_TOKEN`, or manual HMAC calculation.
+// 3. Fail-Closed Structural Validation (router.js contract):
+//    - Validates `user` object exists in platform-provided `ctx.initData`.
+//    - Validates `user.id` is a valid positive numeric Telegram user ID (/^\d{1,20}$/).
+//    - Validates `auth_date` exists, is an integer, and enforces freshness (max age 24h, max future skew 5m).
+//    - Reference time is strictly server-authoritative (`Date.now() / 1000` or `ctx.nowEpoch`).
+// 4. Strict Administrator Authorization:
+//    - Resolves validated user ID from `ctx.initData.user.id`.
+//    - Queries the `admins` table: `SELECT id, role, active FROM admins WHERE telegram_id = :uid AND active = 1`.
 //    - Rejects non-admin callers with 403 Forbidden.
-// 4. Strict Database Safety & Read-Only Guarantee:
-//    - Invokes exclusively `exportDestinationLedgerSnapshot(db)`.
+// 5. Strict Database Safety & Read-Only Guarantee:
+//    - Invokes exclusively `exportDestinationLedgerSnapshot(rawDb)`.
 //    - Zero DDL, zero INSERT, zero UPDATE, zero DELETE, zero mutations.
 //    - Client parameters cannot control SQL, table names, or filters.
-// 5. Sanitized Output:
+// 6. Sanitized Output:
 //    - Returns execution duration, record counts, and canonical SHA-256 digests.
 //    - Omits individual user IDs, chat texts, or sensitive user-level details.
 // ============================================================================
 
 import { db as nativeDb } from "sdk/db";
-import { createPrivilegedGateway } from "../lib/security-boundary.js";
 import { exportDestinationLedgerSnapshot } from "../lib/wallet-ledger.js";
 
 function jsonResponse(status, payload) {
@@ -36,6 +43,104 @@ function jsonResponse(status, payload) {
       "cache-control": "no-store, no-cache, must-revalidate",
     },
     body: payload,
+  };
+}
+
+/**
+ * Validates platform-verified `ctx.initData` according to the official Telegram Serverless
+ * contract and router.js structural validation specifications.
+ */
+export function validatePlatformInitData(platformInitData, options = {}) {
+  if (!platformInitData || typeof platformInitData !== "object" || Array.isArray(platformInitData)) {
+    return {
+      ok: false,
+      status: 401,
+      code: "UNAUTHORIZED_MISSING_INIT_DATA",
+      message: "Missing verified Telegram Mini App initData context",
+    };
+  }
+
+  const rawUser = platformInitData.user;
+  if (!rawUser || typeof rawUser !== "object" || Array.isArray(rawUser)) {
+    return {
+      ok: false,
+      status: 401,
+      code: "MISSING_USER_IN_INIT_DATA",
+      message: "Verified initData does not contain a valid user object",
+    };
+  }
+
+  const uid = String(rawUser.id ?? "").trim();
+  if (!/^\d{1,20}$/.test(uid) || Number(uid) <= 0) {
+    return {
+      ok: false,
+      status: 401,
+      code: "INVALID_USER_ID",
+      message: "Verified initData is missing a valid positive numeric Telegram user.id",
+    };
+  }
+
+  const hasAuthDate =
+    platformInitData.auth_date !== undefined &&
+    platformInitData.auth_date !== null &&
+    String(platformInitData.auth_date).trim() !== "";
+
+  if (!hasAuthDate) {
+    return {
+      ok: false,
+      status: 401,
+      code: "MISSING_AUTH_DATE",
+      message: "Missing auth_date in platform initData",
+    };
+  }
+
+  const authDate = Number(platformInitData.auth_date);
+  if (!Number.isInteger(authDate) || authDate <= 0) {
+    return {
+      ok: false,
+      status: 401,
+      code: "INVALID_AUTH_DATE",
+      message: "Invalid auth_date in platform initData",
+    };
+  }
+
+  const nowSec = Number(
+    options.nowSec ??
+    options.nowEpoch ??
+    Math.floor(Date.now() / 1000)
+  );
+  const maxAgeSeconds = Number(options.maxAgeSeconds ?? 86400); // 24 hours
+  const maxFutureSkewSeconds = 300; // 5 minutes
+
+  if (authDate > nowSec + maxFutureSkewSeconds) {
+    return {
+      ok: false,
+      status: 401,
+      code: "FUTURE_AUTH_DATE",
+      message: "initData auth_date is in the future",
+    };
+  }
+
+  if (nowSec - authDate > maxAgeSeconds) {
+    return {
+      ok: false,
+      status: 401,
+      code: "EXPIRED_INIT_DATA",
+      message: "Telegram initData has expired",
+    };
+  }
+
+  return {
+    ok: true,
+    user: {
+      id: uid,
+      username: rawUser.username ? String(rawUser.username) : null,
+      first_name: rawUser.first_name ? String(rawUser.first_name) : null,
+      last_name: rawUser.last_name ? String(rawUser.last_name) : null,
+      language_code: rawUser.language_code ? String(rawUser.language_code) : "fa",
+      is_premium: Boolean(rawUser.is_premium),
+    },
+    authDate,
   };
 }
 
@@ -62,21 +167,7 @@ export function createLedgerSnapshotHandler(options = {}) {
       });
     }
 
-    // 2. Resolve Privileged Gateway & Public DB
-    let privilegedGateway;
-    let publicDb;
-    try {
-      privilegedGateway = createPrivilegedGateway(rawDb);
-      publicDb = privilegedGateway.getPublicDb();
-    } catch (gwErr) {
-      return jsonResponse(500, {
-        ok: false,
-        code: "GATEWAY_INIT_FAILED",
-        message: `Failed to initialize security boundary: ${gwErr.message}`,
-      });
-    }
-
-    // 3. Extract and cryptographically verify Telegram WebApp initData
+    // 2. Reject client-supplied spoofed headers without platform context
     const headers = input?.headers || ctx?.headers || {};
     const normalizedHeaders = {};
     if (headers && typeof headers === "object") {
@@ -85,38 +176,54 @@ export function createLedgerSnapshotHandler(options = {}) {
       }
     }
 
-    const rawInitData =
-      normalizedHeaders["x-telegram-init-data"] ||
-      (typeof input?.initData === "string" ? input.initData : "") ||
-      (typeof ctx?.initDataRaw === "string" ? ctx.initDataRaw : "") ||
-      "";
+    // 3. Extract platform-verified initData EXCLUSIVELY from runtime context (the second argument `ctx`)
+    //    Client-supplied payload (`input`) is STRICTLY UNTRUSTED and NEVER consulted for identity.
+    const platformInitData =
+      ctx && typeof ctx === "object" && ctx.initData && typeof ctx.initData === "object" && !Array.isArray(ctx.initData)
+        ? ctx.initData
+        : null;
 
-    if (!rawInitData) {
+    if (!platformInitData) {
+      if (normalizedHeaders["x-telegram-init-data"]) {
+        return jsonResponse(401, {
+          ok: false,
+          code: "UNAUTHORIZED_UNTRUSTED_CLIENT_HEADER",
+          message: "Client-supplied auth headers are forbidden without verified platform context",
+        });
+      }
       return jsonResponse(401, {
         ok: false,
         code: "UNAUTHORIZED_MISSING_INIT_DATA",
-        message: "Missing cryptographic Telegram WebApp initData",
+        message: "Missing verified Telegram Mini App initData context",
       });
     }
 
-    const authResult = await privilegedGateway.verifyTelegramInitData(rawInitData, {
-      nowEpoch: input?.nowEpoch !== undefined ? Number(input.nowEpoch) : ctx?.nowEpoch !== undefined ? Number(ctx.nowEpoch) : undefined,
+    // 4. Validate platform initData context
+    //    Reference time is strictly server-authoritative (`ctx.nowEpoch` / `ctx.nowSec` or system clock),
+    //    NEVER taken from client-controlled `input`.
+    const nowEpoch =
+      ctx && typeof ctx === "object" && (ctx.nowEpoch !== undefined || ctx.nowSec !== undefined)
+        ? Number(ctx.nowEpoch ?? ctx.nowSec)
+        : Math.floor(Date.now() / 1000);
+
+    const authResult = validatePlatformInitData(platformInitData, {
+      nowEpoch,
     });
 
-    if (!authResult.ok || !authResult.user?.id) {
+    if (!authResult.ok) {
       return jsonResponse(authResult.status || 401, {
         ok: false,
-        code: authResult.code || "INIT_DATA_VERIFICATION_FAILED",
-        message: authResult.message || "Cryptographic verification of Telegram initData failed",
+        code: authResult.code,
+        message: authResult.message,
       });
     }
 
-    const userId = String(authResult.user.id).trim();
+    const userId = authResult.user.id;
 
-    // 4. Verify Administrator Authorization in `admins` table
+    // 5. Verify Administrator Authorization in `admins` table
     let adminRow = null;
     try {
-      adminRow = await publicDb.get(
+      adminRow = await rawDb.get(
         `SELECT id, role, active FROM admins WHERE telegram_id = :uid AND active = 1`,
         { ":uid": userId }
       );
@@ -136,7 +243,7 @@ export function createLedgerSnapshotHandler(options = {}) {
       });
     }
 
-    // 5. Execute read-only logical ledger snapshot
+    // 6. Execute read-only logical ledger snapshot
     const startTime = Date.now();
     let snapshotResult;
     try {
@@ -150,7 +257,7 @@ export function createLedgerSnapshotHandler(options = {}) {
     }
     const durationMs = Date.now() - startTime;
 
-    // 6. Return sanitized, non-sensitive summary
+    // 7. Return sanitized, non-sensitive summary
     return jsonResponse(200, {
       ok: true,
       timestamp: Math.floor(Date.now() / 1000),
