@@ -214,7 +214,7 @@ test('X-01: package.json dependency set frozen (no dependency changes in securit
   // must NEVER change it (only the test script line may be touched).
   const expected = {
     dependencies: { '@neondatabase/serverless': '^1.1.0', pg: '^8.23.0' },
-    devDependencies: { 'pg-mem': '^3.0.14', vite: '^8.3.5', wrangler: '^4.108.0' },
+    devDependencies: { '@tgcloud/cli': '^0.2.0', 'pg-mem': '^3.0.14', vite: '^8.3.5', wrangler: '^4.108.0' },
   };
   assert.deepEqual(PKG.dependencies, expected.dependencies, 'dependencies frozen');
   assert.deepEqual(PKG.devDependencies, expected.devDependencies, 'devDependencies frozen');

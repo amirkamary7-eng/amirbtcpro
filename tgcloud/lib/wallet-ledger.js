@@ -577,9 +577,243 @@ export async function getBalance(db, userId, options = {}) {
  * Credits tokens to a user's wallet strictly through the immutable `token_transactions` ledger.
  * Validates full operation identity (`user_id`, `+amount`, `tx_type`, `status`) on idempotent retry.
  */
+/**
+ * Inspects whether the central ledger maintenance lock is active in `app_content`.
+ * Uses strictly verified existing schema: `id`, `title`, `sections`, `version`, `updated_at`, `updated_by`.
+ */
+function resolveWalletNowSec(payload, options) {
+  const raw = options?.nowSec ?? payload?.nowSec;
+  if (raw !== undefined && raw !== null && Number.isFinite(Number(raw)) && Number(raw) > 0) {
+    return Math.floor(Number(raw));
+  }
+  return Math.floor(Date.now() / 1000);
+}
+
+export function buildWalletFenceWhereClause(p = "", uidParam = ":uid", nowParam = ":nowSec") {
+  return `NOT EXISTS (
+    SELECT 1 FROM ${p}app_content l
+    WHERE l.id = 'ledger_maintenance_lock'
+      AND UPPER(l.title) = 'LOCKED'
+      AND (
+        json_valid(l.sections) = 0
+        OR json_extract(l.sections, '$.expires_at') IS NULL
+        OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > ${nowParam}
+      )
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM ${p}app_content c
+    WHERE c.id = 'claim:acct_del:' || ${uidParam}
+      AND (
+        UPPER(c.title) = 'LOCKED'
+        OR (
+          json_valid(c.sections) = 1
+          AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+        )
+      )
+      AND (
+        json_valid(c.sections) = 0
+        OR json_extract(c.sections, '$.lease_until') IS NULL
+        OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > ${nowParam}
+      )
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM ${p}deleted_users d
+    WHERE d.telegram_id = ${uidParam}
+      AND d.cooldown_until > ${nowParam}
+  )`;
+}
+
+export async function isLedgerMaintenanceLocked(db, options = {}) {
+  const p = validateTablePrefix(options.prefix || "");
+  const row = await db.get(
+    `SELECT id, title, sections, version, updated_at, updated_by
+     FROM ${p}app_content
+     WHERE id = 'ledger_maintenance_lock'`,
+    {}
+  );
+  if (!row) {
+    return { locked: false, title: "UNLOCKED", row: null, metadata: null };
+  }
+  let metadata = null;
+  if (row.sections) {
+    try {
+      metadata = typeof row.sections === "string" ? JSON.parse(row.sections) : row.sections;
+    } catch {
+      metadata = { raw: row.sections };
+    }
+  }
+  const nowSec = resolveWalletNowSec(null, options);
+  const expiresAt = metadata && metadata.expires_at != null ? Number(metadata.expires_at) : null;
+  const leaseValid = expiresAt === null || !Number.isFinite(expiresAt) || expiresAt > nowSec;
+  const isLocked = String(row.title || "").toUpperCase() === "LOCKED" && leaseValid;
+  return {
+    locked: isLocked,
+    title: row.title,
+    row,
+    metadata,
+  };
+}
+
+/**
+ * Acquires the central ledger maintenance lock by atomically setting title='LOCKED' in `app_content`.
+ * Stores audit and target parameters in `sections` as JSON. Fail-closed.
+ */
+export async function acquireLedgerMaintenanceLock(
+  db,
+  { adminId, reason = "Ledger ETL maintenance", expectedSnapshotSha256 = null, targetTxCount = null, metadata = {}, nowSec: payloadNowSec } = {},
+  options = {}
+) {
+  const p = validateTablePrefix(options.prefix || "");
+  if (!adminId || (typeof adminId !== "string" && typeof adminId !== "number")) {
+    throw new Error("ACQUIRE_LOCK_ADMIN_REQUIRED: A valid admin Telegram ID is mandatory to acquire ledger maintenance lock");
+  }
+  const cleanAdminId = String(adminId).trim();
+  if (!/^\d{1,20}$/.test(cleanAdminId)) {
+    throw new Error(`ACQUIRE_LOCK_INVALID_ADMIN: Expected positive numeric adminId, got "${cleanAdminId}"`);
+  }
+
+  const nowSec = resolveWalletNowSec({ nowSec: payloadNowSec }, options);
+  const lockPayload = {
+    reason: String(reason || "Ledger ETL maintenance"),
+    lockedAt: nowSec,
+    lockedBy: cleanAdminId,
+    expectedSnapshotSha256: expectedSnapshotSha256 ? String(expectedSnapshotSha256) : null,
+    targetTxCount: targetTxCount != null ? Number(targetTxCount) : null,
+    ...metadata,
+  };
+  const sectionsJson = JSON.stringify(lockPayload);
+
+  const sql = `INSERT INTO ${p}app_content (id, title, sections, version, updated_at, updated_by)
+               SELECT 'ledger_maintenance_lock', 'LOCKED', :sections, '56', :nowSec, :adminId
+               FROM (SELECT 1)
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM ${p}app_content c
+                 WHERE c.id LIKE 'claim:acct_del:%'
+                   AND (
+                     UPPER(c.title) = 'LOCKED'
+                     OR (
+                       json_valid(c.sections) = 1
+                       AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+                     )
+                   )
+                   AND (
+                     json_valid(c.sections) = 0
+                     OR json_extract(c.sections, '$.lease_until') IS NULL
+                     OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :nowSec
+                   )
+               )
+               ON CONFLICT(id) DO UPDATE SET
+                 title = 'LOCKED',
+                 sections = :sections,
+                 updated_at = :nowSec,
+                 updated_by = :adminId
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM ${p}app_content c
+                 WHERE c.id LIKE 'claim:acct_del:%'
+                   AND (
+                     UPPER(c.title) = 'LOCKED'
+                     OR (
+                       json_valid(c.sections) = 1
+                       AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+                     )
+                   )
+                   AND (
+                     json_valid(c.sections) = 0
+                     OR json_extract(c.sections, '$.lease_until') IS NULL
+                     OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :nowSec
+                   )
+               )`;
+
+  const res = await db.run(sql, { ":sections": sectionsJson, ":adminId": cleanAdminId, ":nowSec": nowSec });
+  const affected = Number(res?.rowsAffected ?? res?.changes ?? (res?.rows ? res.rows.length : 0));
+  if (affected === 0) {
+    throw new Error("ACCOUNT_DELETION_CLAIM_ACTIVE: Cannot acquire ledger maintenance lock while an account deletion claim is active");
+  }
+
+  const row = (res?.rows && res.rows[0]) || (await db.get(`SELECT * FROM ${p}app_content WHERE id = 'ledger_maintenance_lock'`));
+  return {
+    ok: true,
+    locked: true,
+    lock: row,
+    metadata: lockPayload,
+  };
+}
+
+/**
+ * Releases the central ledger maintenance lock by atomically setting title='UNLOCKED' in `app_content`.
+ * Only transitions if current state is LOCKED (`WHERE id = 'ledger_maintenance_lock' AND title = 'LOCKED'`).
+ */
+export async function releaseLedgerMaintenanceLock(
+  db,
+  { adminId, reason = "ETL maintenance completed", verificationSnapshot = null, metadata = {} } = {},
+  options = {}
+) {
+  const p = validateTablePrefix(options.prefix || "");
+  if (!adminId || (typeof adminId !== "string" && typeof adminId !== "number")) {
+    throw new Error("RELEASE_LOCK_ADMIN_REQUIRED: A valid admin Telegram ID is mandatory to release ledger maintenance lock");
+  }
+  const cleanAdminId = String(adminId).trim();
+  if (!/^\d{1,20}$/.test(cleanAdminId)) {
+    throw new Error(`RELEASE_LOCK_INVALID_ADMIN: Expected positive numeric adminId, got "${cleanAdminId}"`);
+  }
+
+  const releasePayload = {
+    reason: String(reason || "ETL maintenance completed"),
+    releasedAt: Math.floor(Date.now() / 1000),
+    releasedBy: cleanAdminId,
+    verificationSnapshot: verificationSnapshot
+      ? {
+          transactionCount: verificationSnapshot.transactionCount,
+          balanceUserCount: verificationSnapshot.balanceUserCount,
+          totalBalance: verificationSnapshot.totalBalance,
+          totalSeq: verificationSnapshot.totalSeq,
+          snapshotSha256: verificationSnapshot.snapshotSha256,
+        }
+      : null,
+    ...metadata,
+  };
+  const sectionsJson = JSON.stringify(releasePayload);
+
+  const sql = `UPDATE ${p}app_content
+               SET title = 'UNLOCKED',
+                   sections = :sections,
+                   updated_at = unixepoch(),
+                   updated_by = :adminId
+               WHERE id = 'ledger_maintenance_lock' AND title = 'LOCKED'`;
+
+  const res = await db.run(sql, { ":sections": sectionsJson, ":adminId": cleanAdminId });
+  const affected = Number(res?.rowsAffected ?? res?.changes ?? (res?.rows ? res.rows.length : 0));
+  const current = await db.get(`SELECT * FROM ${p}app_content WHERE id = 'ledger_maintenance_lock'`);
+
+  if (affected === 0) {
+    if (!current || current.title !== "LOCKED") {
+      return {
+        ok: true,
+        released: false,
+        alreadyUnlocked: true,
+        lock: current,
+        metadata: releasePayload,
+      };
+    }
+    throw new Error("RELEASE_LOCK_FAILED: Failed to update lock status to UNLOCKED");
+  }
+
+  return {
+    ok: true,
+    released: true,
+    lock: current,
+    metadata: releasePayload,
+  };
+}
+
+/**
+ * Credits tokens to a user's wallet strictly through the immutable `token_transactions` ledger.
+ * Validates full operation identity (`user_id`, `+amount`, `tx_type`, `status`) on idempotent retry.
+ * Atomic conditional insert enforces that financial writes are rejected when maintenance lock or deletion fence is active.
+ */
 export async function creditTokens(
   db,
-  { userId, amount, txType = "reward", description = "", refId, status = "completed", source = "system", metadata = {} },
+  { userId, amount, txType = "reward", description = "", refId, status = "completed", source = "system", metadata = {}, nowSec: payloadNowSec },
   options = {}
 ) {
   const p = options.prefix || "";
@@ -591,26 +825,46 @@ export async function creditTokens(
   if (cleanStatus !== "completed") {
     throw new Error(`LEDGER_SETTLEMENT_REQUIRED [creditTokens]: Only completed settlements may enter token_transactions, got status="${cleanStatus}"`);
   }
+  const nowSec = resolveWalletNowSec({ nowSec: payloadNowSec }, options);
   const metaStr = typeof metadata === "string" ? metadata : JSON.stringify(metadata || {});
+  const userExistsPred = options.requireActiveUser
+    ? `EXISTS (SELECT 1 FROM ${p}users u WHERE u.telegram_id = :uid) AND `
+    : "";
+
+  const insertSql = `INSERT INTO ${p}token_transactions
+     (user_id, amount, tx_type, description, ref_id, status, source, metadata)
+     SELECT :uid, :amt, :type, :desc, :ref, 'completed', :src, :meta
+     FROM (SELECT 1)
+     WHERE ${userExistsPred}${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`;
+
+  const bindParams = {
+    ":uid": uid,
+    ":amt": posAmount,
+    ":type": cleanType,
+    ":desc": String(description || ""),
+    ":ref": cleanRefId,
+    ":src": String(source || "system"),
+    ":meta": metaStr,
+    ":nowSec": nowSec,
+  };
 
   try {
-    const res = await db.run(
-      `INSERT INTO ${p}token_transactions
-       (user_id, amount, tx_type, description, ref_id, status, source, metadata)
-       VALUES (:uid, :amt, :type, :desc, :ref, 'completed', :src, :meta)
-       RETURNING *`,
-      {
-        ":uid": uid,
-        ":amt": posAmount,
-        ":type": cleanType,
-        ":desc": String(description || ""),
-        ":ref": cleanRefId,
-        ":src": String(source || "system"),
-        ":meta": metaStr,
-      }
-    );
+    const res = await db.run(insertSql, bindParams);
+    const affected = Number(res?.rowsAffected ?? res?.changes ?? (res?.rows ? res.rows.length : 0));
+    if (affected === 0) {
+      throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+    }
 
-    const tx = res.rows && res.rows[0] ? res.rows[0] : null;
+    const tx =
+      (res?.rows && res.rows[0]) ||
+      (await db.get(
+        `SELECT * FROM ${p}token_transactions WHERE ref_id = :ref`,
+        { ":ref": cleanRefId }
+      ));
+    if (!tx) {
+      throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+    }
+
     const bal = await getBalance(db, uid, options);
     return {
       ok: true,
@@ -650,10 +904,11 @@ export async function creditTokens(
  * Debits tokens from a user's wallet strictly through the immutable `token_transactions` ledger.
  * Atomic overdraft protection is enforced by `trg_token_tx_after_insert` + `CHECK (balance >= 0)`.
  * Validates full operation identity (`user_id`, `-amount`, `tx_type`, `status`) on idempotent retry.
+ * Atomic conditional insert enforces that financial writes are rejected when maintenance lock or deletion fence is active.
  */
 export async function debitTokens(
   db,
-  { userId, amount, txType = "spend", description = "", refId, status = "completed", source = "system", metadata = {} },
+  { userId, amount, txType = "spend", description = "", refId, status = "completed", source = "system", metadata = {}, nowSec: payloadNowSec },
   options = {}
 ) {
   const p = options.prefix || "";
@@ -666,26 +921,46 @@ export async function debitTokens(
   if (cleanStatus !== "completed") {
     throw new Error(`LEDGER_SETTLEMENT_REQUIRED [debitTokens]: Only completed settlements may enter token_transactions, got status="${cleanStatus}"`);
   }
+  const nowSec = resolveWalletNowSec({ nowSec: payloadNowSec }, options);
   const metaStr = typeof metadata === "string" ? metadata : JSON.stringify(metadata || {});
+  const userExistsPred = options.requireActiveUser
+    ? `EXISTS (SELECT 1 FROM ${p}users u WHERE u.telegram_id = :uid) AND `
+    : "";
+
+  const insertSql = `INSERT INTO ${p}token_transactions
+     (user_id, amount, tx_type, description, ref_id, status, source, metadata)
+     SELECT :uid, :amt, :type, :desc, :ref, 'completed', :src, :meta
+     FROM (SELECT 1)
+     WHERE ${userExistsPred}${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`;
+
+  const bindParams = {
+    ":uid": uid,
+    ":amt": negAmount,
+    ":type": cleanType,
+    ":desc": String(description || ""),
+    ":ref": cleanRefId,
+    ":src": String(source || "system"),
+    ":meta": metaStr,
+    ":nowSec": nowSec,
+  };
 
   try {
-    const res = await db.run(
-      `INSERT INTO ${p}token_transactions
-       (user_id, amount, tx_type, description, ref_id, status, source, metadata)
-       VALUES (:uid, :amt, :type, :desc, :ref, 'completed', :src, :meta)
-       RETURNING *`,
-      {
-        ":uid": uid,
-        ":amt": negAmount,
-        ":type": cleanType,
-        ":desc": String(description || ""),
-        ":ref": cleanRefId,
-        ":src": String(source || "system"),
-        ":meta": metaStr,
-      }
-    );
+    const res = await db.run(insertSql, bindParams);
+    const affected = Number(res?.rowsAffected ?? res?.changes ?? (res?.rows ? res.rows.length : 0));
+    if (affected === 0) {
+      throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+    }
 
-    const tx = res.rows && res.rows[0] ? res.rows[0] : null;
+    const tx =
+      (res?.rows && res.rows[0]) ||
+      (await db.get(
+        `SELECT * FROM ${p}token_transactions WHERE ref_id = :ref`,
+        { ":ref": cleanRefId }
+      ));
+    if (!tx) {
+      throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+    }
+
     const bal = await getBalance(db, uid, options);
     return {
       ok: true,
@@ -737,10 +1012,11 @@ export async function debitTokens(
  */
 export async function refundTransaction(
   db,
-  { originalTxId, originalRefId, reason = "Automated refund", refId, source = "refund_engine", metadata = {} },
+  { originalTxId, originalRefId, reason = "Automated refund", refId, source = "refund_engine", metadata = {}, nowSec: payloadNowSec },
   options = {}
 ) {
   const p = options.prefix || "";
+  const nowSec = resolveWalletNowSec({ nowSec: payloadNowSec }, options);
 
   let origTx = null;
   if (originalTxId != null) {
@@ -782,16 +1058,18 @@ export async function refundTransaction(
         refundedRefId: origTx.ref_id,
         reason,
       },
+      nowSec,
     },
-    options
+    { ...options, nowSec }
   );
 
-  // Idempotently settle any matching pending_refunds row (even on retry if prior run crashed before this step)
+  // Idempotently settle any matching pending_refunds row (fenced against maintenance lock and deletion claim)
   await db.run(
     `UPDATE ${p}pending_refunds
-     SET status = 'completed', updated_at = unixepoch()
-     WHERE user_id = :uid AND status = 'pending' AND amount = :amt`,
-    { ":uid": origTx.user_id, ":amt": refundAmount }
+     SET status = 'completed', updated_at = :nowSec
+     WHERE user_id = :uid AND status = 'pending' AND amount = :amt
+       AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+    { ":uid": origTx.user_id, ":amt": refundAmount, ":nowSec": nowSec }
   );
 
   return {
@@ -814,11 +1092,12 @@ function getPreviousCalendarDateStr(dateStr) {
  */
 export async function claimDailyCheckin(
   db,
-  { userId, dayDate, claimDate, baseReward = 10, bonusReward = 0 },
+  { userId, dayDate, claimDate, baseReward = 10, bonusReward = 0, nowSec: payloadNowSec },
   options = {}
 ) {
   const p = options.prefix || "";
   const uid = String(userId);
+  const nowSec = resolveWalletNowSec({ nowSec: payloadNowSec }, options);
   const resolvedDate = String(dayDate || claimDate || "").trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(resolvedDate)) {
     throw new Error(`LEDGER_VALIDATION_ERROR [claimDailyCheckin]: Valid YYYY-MM-DD dayDate is required (got: ${resolvedDate})`);
@@ -838,23 +1117,22 @@ export async function claimDailyCheckin(
       refId,
       source: "daily_checkin",
       metadata: { dayDate: dateStr, baseReward, bonusReward },
+      nowSec,
     },
-    options
+    { ...options, nowSec }
   );
 
   if (options.simulateFailBeforeStreakUpdate) {
     throw new Error("CHECKIN_INTERRUPTED_BEFORE_STREAK_UPDATE");
   }
 
-  // Always run idempotent streak update guarded by `WHERE last_claim_date IS NULL OR last_claim_date < :dt`.
-  // Consecutive day (`last_claim_date = :yesterday`) advances `(streak_day % 7) + 1`;
-  // non-consecutive gap (`last_claim_date < :yesterday`) resets `streak_day` to 1.
-  // If a prior attempt crashed after creditTokens and before streak update, retrying
-  // receives creditRes.idempotent === true and self-heals daily_checkin_streaks!
+  // Always run idempotent streak update guarded by `WHERE (last_claim_date IS NULL OR last_claim_date < :dt)` and wallet fence.
   await db.run(
     `INSERT INTO ${p}daily_checkin_streaks
      (user_id, streak_day, last_claim_date, cycle_count, updated_at)
-     VALUES (:uid, 1, :dt, 0, unixepoch())
+     SELECT :uid, 1, :dt, 0, :nowSec
+     FROM (SELECT 1)
+     WHERE ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}
      ON CONFLICT(user_id) DO UPDATE SET
        streak_day = CASE
          WHEN ${p}daily_checkin_streaks.last_claim_date = :yesterday THEN (${p}daily_checkin_streaks.streak_day % 7) + 1
@@ -865,10 +1143,11 @@ export async function claimDailyCheckin(
          WHEN ${p}daily_checkin_streaks.last_claim_date = :yesterday AND ${p}daily_checkin_streaks.streak_day >= 7 THEN ${p}daily_checkin_streaks.cycle_count + 1
          ELSE ${p}daily_checkin_streaks.cycle_count
        END,
-       updated_at = unixepoch()
-     WHERE ${p}daily_checkin_streaks.last_claim_date IS NULL
-        OR ${p}daily_checkin_streaks.last_claim_date < :dt`,
-    { ":uid": uid, ":dt": dateStr, ":yesterday": yesterdayStr }
+       updated_at = :nowSec
+     WHERE (${p}daily_checkin_streaks.last_claim_date IS NULL
+        OR ${p}daily_checkin_streaks.last_claim_date < :dt)
+       AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+    { ":uid": uid, ":dt": dateStr, ":yesterday": yesterdayStr, ":nowSec": nowSec }
   );
 
   const streakRow = await db.get(
@@ -886,19 +1165,20 @@ export async function claimDailyCheckin(
 /**
  * Replaces PostgreSQL `claim_mission_reward` stored function with period-scoped `ref_id`
  * (`mission:${uid}:${mid}:${periodDate}`) and crash-safe recovery order:
- * 1. Upsert mission_progress with `completed = 1` (without prematurely locking `rewarded = 1`).
+ * 1. Upsert mission_progress with `completed = 1` (without prematurely locking `rewarded = 1`), fenced by wallet fence.
  * 2. Credit tokens via immutable ledger (`creditTokens`).
- * 3. Mark `rewarded = 1` in `mission_progress`.
+ * 3. Mark `rewarded = 1` in `mission_progress`, fenced by wallet fence.
  * If interrupted at any step, retrying `claimMissionReward` neither loses the reward nor double-credits.
  */
 export async function claimMissionReward(
   db,
-  { userId, missionId, category = "general", amount, rewardAmount, dailyDate, weekStart, periodKey, targetCount = 1 },
+  { userId, missionId, category = "general", amount, rewardAmount, dailyDate, weekStart, periodKey, targetCount = 1, nowSec: payloadNowSec },
   options = {}
 ) {
   const p = options.prefix || "";
   const uid = String(userId);
   const mid = String(missionId);
+  const nowSec = resolveWalletNowSec({ nowSec: payloadNowSec }, options);
   const rawAmt = amount !== undefined ? amount : rewardAmount;
   const cleanAmount = assertPositiveInteger(rawAmt, "claimMissionReward");
   const cleanWeekStart = weekStart ? String(weekStart).trim() : null;
@@ -911,24 +1191,31 @@ export async function claimMissionReward(
   const cleanTargetCount = Math.max(1, Number(targetCount) || 1);
   const refId = `mission:${uid}:${mid}:${periodDate}`;
 
-  // Step 1: Record completion without prematurely setting rewarded = 1
-  await db.run(
+  // Step 1: Record completion without prematurely setting rewarded = 1 (fenced against maintenance lock and deletion claim)
+  const step1Res = await db.run(
     `INSERT INTO ${p}mission_progress (user_id, mission_id, progress_count, target_count, completed, rewarded, daily_date, week_start, updated_at)
-     VALUES (:uid, :mid, :tc, :tc, 1, 0, :dt, :ws, unixepoch())
+     SELECT :uid, :mid, :tc, :tc, 1, 0, :dt, :ws, :nowSec
+     FROM (SELECT 1)
+     WHERE ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}
      ON CONFLICT(user_id, mission_id, daily_date) DO UPDATE SET
        progress_count = :tc,
        target_count = :tc,
        completed = 1,
        week_start = COALESCE(excluded.week_start, ${p}mission_progress.week_start),
-       updated_at = unixepoch()`,
+       updated_at = :nowSec
+     WHERE ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
     {
       ":uid": uid,
       ":mid": mid,
       ":tc": cleanTargetCount,
       ":dt": periodDate,
       ":ws": cleanWeekStart,
+      ":nowSec": nowSec,
     }
   );
+  if (Number(step1Res?.rowsAffected ?? step1Res?.changes ?? 0) === 0) {
+    throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+  }
 
   if (options.simulateFailBeforeCredit) {
     throw new Error("MISSION_INTERRUPTED_BEFORE_CREDIT");
@@ -951,15 +1238,16 @@ export async function claimMissionReward(
         weekStart: cleanWeekStart,
         periodKey: periodKey || periodDate,
       },
+      nowSec,
     },
-    options
+    { ...options, nowSec }
   );
 
   if (options.simulateFailBeforeMarkRewarded) {
     throw new Error("MISSION_INTERRUPTED_BEFORE_MARK_REWARDED");
   }
 
-  // Step 3: Mark mission_progress as rewarded = 1
+  // Step 3: Mark mission_progress as rewarded = 1 (fenced against maintenance lock and deletion claim)
   await db.run(
     `UPDATE ${p}mission_progress
      SET progress_count = :tc,
@@ -967,14 +1255,16 @@ export async function claimMissionReward(
          completed = 1,
          rewarded = 1,
          week_start = COALESCE(:ws, week_start),
-         updated_at = unixepoch()
-     WHERE user_id = :uid AND mission_id = :mid AND daily_date = :dt`,
+         updated_at = :nowSec
+     WHERE user_id = :uid AND mission_id = :mid AND daily_date = :dt
+       AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
     {
       ":uid": uid,
       ":mid": mid,
       ":tc": cleanTargetCount,
       ":dt": periodDate,
       ":ws": cleanWeekStart,
+      ":nowSec": nowSec,
     }
   );
 
@@ -2175,9 +2465,24 @@ export async function resetLedgerTablesForEtlRecovery(db, options = {}) {
   };
 }
 
+const INTERNAL_ETL_CAPABILITY = Symbol("INTERNAL_ETL_CAPABILITY");
+
+/**
+ * Authorized server-side runner for Ledger ETL Migration.
+ * Passes the unforgeable module-private `INTERNAL_ETL_CAPABILITY` Symbol to `replayLedgerTransactionsEtl`.
+ * This runner remains dormant: it is not invoked during standard runtime or mapped to any public route.
+ */
+export async function runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, options = {}) {
+  return await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    ...options,
+    __capability: INTERNAL_ETL_CAPABILITY,
+  });
+}
+
 /**
  * Replays transformed `token_transactions` rows into target SQLite in strict `id ASC` order
  * WITHOUT `INSERT OR IGNORE`:
+ * - Enforces mandatory unforgeable in-memory `INTERNAL_ETL_CAPABILITY` Symbol.
  * - Supports bounded batch execution via `options.maxInserts` (stops cleanly after inserting `maxInserts`
  *   new rows while always scanning from the beginning of the canonical dataset).
  * - Deterministically blocks disjoint or incomplete slices (`ETL_DISJOINT_SLICE_FORBIDDEN`):
@@ -2190,6 +2495,10 @@ export async function resetLedgerTablesForEtlRecovery(db, options = {}) {
  *   violation immediately halts the import with an explicit error.
  */
 export async function replayLedgerTransactionsEtl(db, sourceRows, options = {}) {
+  if (!options || options.__capability !== INTERNAL_ETL_CAPABILITY) {
+    throw new Error("ETL_CAPABILITY_FORBIDDEN: Direct or unauthorized call to replayLedgerTransactionsEtl is strictly prohibited");
+  }
+
   const p = validateTablePrefix(options.prefix || "");
 
   let maxInserts = null;
@@ -2362,10 +2671,32 @@ export async function replayLedgerTransactionsEtl(db, sourceRows, options = {}) 
     }
 
     try {
-      await db.run(
+      const etlInsRes = await db.run(
         `INSERT INTO ${p}token_transactions
          (id, user_id, amount, tx_type, description, ref_id, created_at, status, source, metadata, updated_at)
-         VALUES (:id, :uid, :amt, :type, :desc, :ref, :cat, :st, :src, :meta, :uat)`,
+         SELECT :id, :uid, :amt, :type, :desc, :ref, :cat, :st, :src, :meta, :uat
+         FROM (SELECT 1)
+         WHERE NOT EXISTS (
+           SELECT 1 FROM ${p}app_content c
+           WHERE c.id = 'claim:acct_del:' || :uid
+             AND (
+               UPPER(c.title) = 'LOCKED'
+               OR (
+                 json_valid(c.sections) = 1
+                 AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+               )
+             )
+             AND (
+               json_valid(c.sections) = 0
+               OR json_extract(c.sections, '$.lease_until') IS NULL
+               OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > unixepoch()
+             )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM ${p}deleted_users d
+           WHERE d.telegram_id = :uid
+             AND d.cooldown_until > unixepoch()
+         )`,
         {
           ":id": expected.id,
           ":uid": expected.user_id,
@@ -2380,8 +2711,16 @@ export async function replayLedgerTransactionsEtl(db, sourceRows, options = {}) 
           ":uat": expected.updated_at,
         }
       );
+      if (Number(etlInsRes?.rowsAffected ?? etlInsRes?.changes ?? 0) === 0) {
+        throw new Error(
+          `ETL_FENCE_REJECTED [tx id=${expected.id}, user_id="${expected.user_id}"]: Active account deletion claim or tombstone cooldown blocked ETL replay`
+        );
+      }
     } catch (err) {
       const msg = String(err?.message || err);
+      if (msg.includes("ETL_FENCE_REJECTED")) {
+        throw err;
+      }
       if (msg.includes("UNIQUE constraint failed")) {
         throw new Error(
           `ETL_UNIQUE_CONSTRAINT_COLLISION [tx id=${expected.id}, ref_id="${expected.ref_id}"]: ${msg}`

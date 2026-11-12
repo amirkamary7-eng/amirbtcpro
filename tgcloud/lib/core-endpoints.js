@@ -599,6 +599,87 @@ export function createCoreEndpointHandlers({
     };
   }
 
+  function buildUserFenceSql(uidParam = ":uid", nowParam = ":nowSec") {
+    return `NOT EXISTS (
+      SELECT 1 FROM ${p}app_content c
+      WHERE c.id = 'claim:acct_del:' || ${uidParam}
+        AND (
+          UPPER(c.title) = 'LOCKED'
+          OR (
+            json_valid(c.sections) = 1
+            AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+          )
+        )
+        AND (
+          json_valid(c.sections) = 0
+          OR json_extract(c.sections, '$.lease_until') IS NULL
+          OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > ${nowParam}
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM ${p}app_content l
+      WHERE l.id = 'ledger_maintenance_lock'
+        AND UPPER(l.title) = 'LOCKED'
+        AND (
+          json_valid(l.sections) = 0
+          OR json_extract(l.sections, '$.expires_at') IS NULL
+          OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > ${nowParam}
+        )
+    )`;
+  }
+
+  function buildActiveUserAndTombstoneFenceSql(uidParam = ":uid", nowParam = ":nowSec") {
+    return `EXISTS (
+      SELECT 1 FROM ${p}users u WHERE u.telegram_id = ${uidParam}
+    )
+    AND ${buildUserFenceSql(uidParam, nowParam)}
+    AND NOT EXISTS (
+      SELECT 1 FROM ${p}deleted_users d
+      WHERE d.telegram_id = ${uidParam}
+        AND d.cooldown_until > ${nowParam}
+    )`;
+  }
+
+  function buildDualUserFenceSql(uidParam = ":uid", invParam = ":inv", nowParam = ":nowSec") {
+    return `EXISTS (
+      SELECT 1 FROM ${p}users u WHERE u.telegram_id = ${uidParam}
+    )
+    AND EXISTS (
+      SELECT 1 FROM ${p}users u2 WHERE u2.telegram_id = ${invParam}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM ${p}app_content c
+      WHERE c.id IN ('claim:acct_del:' || ${uidParam}, 'claim:acct_del:' || ${invParam})
+        AND (
+          UPPER(c.title) = 'LOCKED'
+          OR (
+            json_valid(c.sections) = 1
+            AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+          )
+        )
+        AND (
+          json_valid(c.sections) = 0
+          OR json_extract(c.sections, '$.lease_until') IS NULL
+          OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > ${nowParam}
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM ${p}app_content l
+      WHERE l.id = 'ledger_maintenance_lock'
+        AND UPPER(l.title) = 'LOCKED'
+        AND (
+          json_valid(l.sections) = 0
+          OR json_extract(l.sections, '$.expires_at') IS NULL
+          OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > ${nowParam}
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM ${p}deleted_users d
+      WHERE d.telegram_id IN (${uidParam}, ${invParam})
+        AND d.cooldown_until > ${nowParam}
+    )`;
+  }
+
   async function ensureUserRecord(db, userObj, options = {}) {
     assertPublicDbProxyEnforced(db, "ensureUserRecord");
     const uid = String(userObj.id || userObj.telegram_id || userObj.user_id);
@@ -614,13 +695,16 @@ export function createCoreEndpointHandlers({
     if (markMiniAppOpened) {
       await db.run(
         `INSERT INTO ${p}users (telegram_id, username, first_name, last_name, lang, last_active_at, mini_app_opened_at)
-         VALUES (:uid, :un, :fn, :ln, :lang, :nowSec, :nowSec)
+         SELECT :uid, :un, :fn, :ln, :lang, :nowSec, :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildUserFenceSql(":uid", ":nowSec")}
          ON CONFLICT(telegram_id) DO UPDATE SET
            username = COALESCE(:un, ${p}users.username),
            first_name = COALESCE(:fn, ${p}users.first_name),
            last_name = COALESCE(:ln, ${p}users.last_name),
            last_active_at = :nowSec,
-           mini_app_opened_at = :nowSec`,
+           mini_app_opened_at = :nowSec
+         WHERE ${buildUserFenceSql(":uid", ":nowSec")}`,
         {
           ":uid": uid,
           ":un": username,
@@ -633,12 +717,15 @@ export function createCoreEndpointHandlers({
     } else {
       await db.run(
         `INSERT INTO ${p}users (telegram_id, username, first_name, last_name, lang, last_active_at, mini_app_opened_at)
-         VALUES (:uid, :un, :fn, :ln, :lang, :nowSec, NULL)
+         SELECT :uid, :un, :fn, :ln, :lang, :nowSec, NULL
+         FROM (SELECT 1)
+         WHERE ${buildUserFenceSql(":uid", ":nowSec")}
          ON CONFLICT(telegram_id) DO UPDATE SET
            username = COALESCE(:un, ${p}users.username),
            first_name = COALESCE(:fn, ${p}users.first_name),
            last_name = COALESCE(:ln, ${p}users.last_name),
-           last_active_at = :nowSec`,
+           last_active_at = :nowSec
+         WHERE ${buildUserFenceSql(":uid", ":nowSec")}`,
         {
           ":uid": uid,
           ":un": username,
@@ -796,7 +883,7 @@ export function createCoreEndpointHandlers({
           user_id: uid,
           channel_joined: joined,
           start_payload: startPayload || null,
-          queued_notification_id: queued.id,
+          queued_notification_id: queued.item?.id ?? queued.id ?? null,
         });
       }
 
@@ -837,20 +924,27 @@ export function createCoreEndpointHandlers({
           { ":inv": rawRef }
         );
         const tombstone = await ctx.db.get(
-          `SELECT telegram_id, cooldown_until FROM ${p}deleted_users WHERE telegram_id = :uid`,
-          { ":uid": uid }
+          `SELECT telegram_id, cooldown_until FROM ${p}deleted_users WHERE telegram_id IN (:uid, :inv) AND cooldown_until > :nowSec`,
+          { ":uid": uid, ":inv": rawRef, ":nowSec": nowSec }
         );
-        const pairHash = await computeSha256Hex(`${rawRef}:${uid}`);
+        const pairHashForward = await computeSha256Hex(`${rawRef}:${uid}`);
+        const pairHashReverse = await computeSha256Hex(`${uid}:${rawRef}`);
         const pairAlreadyClaimed = await ctx.db.get(
-          `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash = :ph`,
-          { ":ph": pairHash }
+          `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash IN (:ph1, :ph2) LIMIT 1`,
+          { ":ph1": pairHashForward, ":ph2": pairHashReverse }
+        );
+        const reciprocalExisting = await ctx.db.get(
+          `SELECT id FROM ${p}referrals WHERE inviter_id = :uid AND invitee_id = :inv LIMIT 1`,
+          { ":uid": uid, ":inv": rawRef }
         );
 
-        if (inviterRow && !tombstone && !pairAlreadyClaimed) {
+        if (inviterRow && !tombstone && !pairAlreadyClaimed && !reciprocalExisting) {
           const ins = await ctx.db.run(
             `INSERT OR IGNORE INTO ${p}referrals (inviter_id, invitee_id, channel_verified, rewarded, status, source)
-             VALUES (:inv, :uid, 0, 0, 'pending', 'miniapp_bootstrap')`,
-            { ":inv": rawRef, ":uid": uid }
+             SELECT :inv, :uid, 0, 0, 'pending', 'miniapp_bootstrap'
+             FROM (SELECT 1)
+             WHERE ${buildDualUserFenceSql(":uid", ":inv", ":nowSec")}`,
+            { ":inv": rawRef, ":uid": uid, ":nowSec": nowSec }
           );
           referralAttributed = Number(ins?.rowsAffected || 0) > 0;
         }
@@ -880,10 +974,14 @@ export function createCoreEndpointHandlers({
       if (lang !== "fa" && lang !== "en") {
         return ctx.json({ status: "error", code: "INVALID_LANG", message: "lang must be 'fa' or 'en'" }, 400);
       }
-      await ensureUserRecord(ctx.db, ctx.user);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
       await ctx.db.run(
-        `UPDATE ${p}users SET lang = :lang WHERE telegram_id = :uid`,
-        { ":lang": lang, ":uid": uid }
+        `UPDATE ${p}users
+         SET lang = :lang, updated_at = :nowSec
+         WHERE telegram_id = :uid
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":lang": lang, ":uid": uid, ":nowSec": nowSec }
       );
       const updated = await ctx.db.get(
         `SELECT telegram_id, username, first_name, last_name, lang, channel_joined, is_premium
@@ -908,6 +1006,16 @@ export function createCoreEndpointHandlers({
       const uid = String(ctx.user.id);
       const res = await privilegedGateway.executeUserAccountDeletion(uid);
       if (!res.ok) {
+        if (res.reason === "LEDGER_MAINTENANCE_LOCKED" || res.code === "LEDGER_MAINTENANCE_LOCKED") {
+          return ctx.json(
+            {
+              status: "error",
+              code: "LEDGER_MAINTENANCE_LOCKED",
+              message: res.message || "Account deletion suspended during maintenance",
+            },
+            503
+          );
+        }
         return ctx.json({ status: "error", code: res.reason || "DELETE_FAILED", message: "User not found" }, 404);
       }
       return ctx.json({
@@ -1010,15 +1118,17 @@ export function createCoreEndpointHandlers({
         status === "member" ||
         (status === "restricted" && isMemberFlag);
 
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       let joined = false;
       if (apiConfirmedMember) {
         const upd = await ctx.db.run(
           `UPDATE ${p}users
            SET channel_joined = 1,
-               channel_verified_at = COALESCE(channel_verified_at, unixepoch()),
-               updated_at = unixepoch()
-           WHERE telegram_id = :uid`,
-          { ":uid": uid }
+               channel_verified_at = COALESCE(channel_verified_at, :nowSec),
+               updated_at = :nowSec
+           WHERE telegram_id = :uid
+             AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":uid": uid, ":nowSec": nowSec }
         );
         if (Number(upd?.rowsAffected || 0) === 1) {
           joined = true;
@@ -1027,8 +1137,11 @@ export function createCoreEndpointHandlers({
         joined = false;
         if (Number(existingRow?.channel_joined || 0) === 1) {
           await ctx.db.run(
-            `UPDATE ${p}users SET channel_joined = 0, updated_at = unixepoch() WHERE telegram_id = :uid`,
-            { ":uid": uid }
+            `UPDATE ${p}users
+             SET channel_joined = 0, updated_at = :nowSec
+             WHERE telegram_id = :uid
+               AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+            { ":uid": uid, ":nowSec": nowSec }
           );
         }
       }
@@ -1040,6 +1153,7 @@ export function createCoreEndpointHandlers({
           { ":uid": uid }
         );
         if (pendingRef && Number(pendingRef.rewarded) === 0) {
+          const inviterId = String(pendingRef.inviter_id);
           const emergencyCtrl = await ctx.db
             .get(
               `SELECT disable_referral_rewards, disable_reward_engine
@@ -1053,62 +1167,102 @@ export function createCoreEndpointHandlers({
           if (referralRewardsDisabled) {
             await ctx.db.run(
               `UPDATE ${p}referrals
-               SET channel_verified = 1, updated_at = unixepoch()
-               WHERE id = :id AND rewarded = 0`,
-              { ":id": pendingRef.id }
+               SET channel_verified = 1, updated_at = :nowSec
+               WHERE id = :id
+                 AND invitee_id = :uid
+                 AND inviter_id = :inv
+                 AND rewarded = 0
+                 AND ${buildDualUserFenceSql(":uid", ":inv", ":nowSec")}`,
+              { ":id": pendingRef.id, ":uid": uid, ":inv": inviterId, ":nowSec": nowSec }
             );
           } else {
             const interruptStage = ctx.simulateReferralInterruption || ctx.body?.__test_interrupt_referral || null;
 
-            // Step 1: Record channel verification without prematurely locking rewarded = 1
-            await ctx.db.run(
+            // Step 12A: Record channel verification without prematurely locking rewarded = 1 (fenced for both :uid and :inv)
+            const upd12a = await ctx.db.run(
               `UPDATE ${p}referrals
-               SET channel_verified = 1, status = 'verified', updated_at = unixepoch()
-               WHERE id = :id AND rewarded = 0`,
-              { ":id": pendingRef.id }
+               SET channel_verified = 1, status = 'verified', updated_at = :nowSec
+               WHERE id = :id
+                 AND invitee_id = :uid
+                 AND inviter_id = :inv
+                 AND rewarded = 0
+                 AND ${buildDualUserFenceSql(":uid", ":inv", ":nowSec")}`,
+              { ":id": pendingRef.id, ":uid": uid, ":inv": inviterId, ":nowSec": nowSec }
             );
+            if (Number(upd12a?.rowsAffected ?? upd12a?.changes ?? 0) === 0) {
+              const checkRef = await ctx.db.get(
+                `SELECT id, rewarded FROM ${p}referrals WHERE id = :id`,
+                { ":id": pendingRef.id }
+              );
+              if (!checkRef || Number(checkRef.rewarded) === 0) {
+                throw new Error("REFERRAL_SETTLEMENT_FENCED_AT_12A");
+              }
+            }
 
             if (interruptStage === "before_credit_tokens") {
               throw new Error("REFERRAL_INTERRUPTED_BEFORE_CREDIT_TOKENS");
             }
 
-            // Step 2: Credit inviter in immutable ledger (idempotent on UNIQUE ref_id)
+            // Step 12B: Credit inviter in immutable ledger (idempotent on UNIQUE ref_id, fenced for active user/claim/ETL/tombstone)
             await creditTokens(
               ctx.db,
               {
-                userId: String(pendingRef.inviter_id),
+                userId: inviterId,
                 amount: 50,
                 txType: "referral",
-                refId: `referral:${pendingRef.inviter_id}:${uid}`,
+                refId: `referral:${inviterId}:${uid}`,
                 description: `Referral reward for invitee ${uid}`,
                 source: "referral_engine",
               },
-              { prefix: p }
+              { prefix: p, requireActiveUser: true }
             );
 
             if (interruptStage === "after_credit_tokens") {
               throw new Error("REFERRAL_INTERRUPTED_AFTER_CREDIT_TOKENS");
             }
 
-            // Step 3: Record permanent anti-abuse pair hash
-            const pairHash = await computeSha256Hex(`${pendingRef.inviter_id}:${uid}`);
+            // Step 12C: Record permanent anti-abuse pair hash with ON CONFLICT(pair_hash) DO NOTHING + post-SELECT verification
+            const pairHash = await computeSha256Hex(`${inviterId}:${uid}`);
             await ctx.db.run(
-              `INSERT OR IGNORE INTO ${p}claimed_referral_pairs (pair_hash, claim_type, created_at)
-               VALUES (:ph, 'pair', unixepoch())`,
+              `INSERT INTO ${p}claimed_referral_pairs (pair_hash, claim_type, created_at)
+               SELECT :ph, 'pair', :nowSec
+               FROM (SELECT 1)
+               WHERE ${buildDualUserFenceSql(":uid", ":inv", ":nowSec")}
+               ON CONFLICT(pair_hash) DO NOTHING`,
+              { ":ph": pairHash, ":uid": uid, ":inv": inviterId, ":nowSec": nowSec }
+            );
+            const verifiedPairRow = await ctx.db.get(
+              `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash = :ph`,
               { ":ph": pairHash }
             );
+            if (!verifiedPairRow) {
+              throw new Error("REFERRAL_SETTLEMENT_FENCED_AT_12C");
+            }
 
             if (interruptStage === "before_mark_rewarded") {
               throw new Error("REFERRAL_INTERRUPTED_BEFORE_MARK_REWARDED");
             }
 
-            // Step 4: Finalize referral row as rewarded = 1
-            await ctx.db.run(
+            // Step 12D: Finalize referral row as rewarded = 1 (fenced for both :uid and :inv)
+            const upd12d = await ctx.db.run(
               `UPDATE ${p}referrals
-               SET channel_verified = 1, rewarded = 1, status = 'active', updated_at = unixepoch()
-               WHERE id = :id AND rewarded = 0`,
-              { ":id": pendingRef.id }
+               SET channel_verified = 1, rewarded = 1, status = 'active', updated_at = :nowSec
+               WHERE id = :id
+                 AND invitee_id = :uid
+                 AND inviter_id = :inv
+                 AND rewarded = 0
+                 AND ${buildDualUserFenceSql(":uid", ":inv", ":nowSec")}`,
+              { ":id": pendingRef.id, ":uid": uid, ":inv": inviterId, ":nowSec": nowSec }
             );
+            if (Number(upd12d?.rowsAffected ?? upd12d?.changes ?? 0) === 0) {
+              const finalRef = await ctx.db.get(
+                `SELECT id, rewarded FROM ${p}referrals WHERE id = :id`,
+                { ":id": pendingRef.id }
+              );
+              if (!finalRef || Number(finalRef.rewarded) !== 1) {
+                throw new Error("REFERRAL_SETTLEMENT_FENCED_AT_12D");
+              }
+            }
 
             if (interruptStage === "after_mark_rewarded") {
               throw new Error("REFERRAL_INTERRUPTED_AFTER_MARK_REWARDED");
@@ -1166,13 +1320,28 @@ export function createCoreEndpointHandlers({
         );
       }
 
-      await ensureUserRecord(ctx.db, ctx.user);
-      await ctx.db.run(`DELETE FROM ${p}watchlist_items WHERE user_id = :uid`, { ":uid": uid });
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+      await ctx.db.run(
+        `DELETE FROM ${p}watchlist_items
+         WHERE user_id = :uid
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
       for (let i = 0; i < deduped.length; i++) {
-        await ctx.db.run(
-          `INSERT INTO ${p}watchlist_items (user_id, symbol, position) VALUES (:uid, :sym, :pos)`,
-          { ":uid": uid, ":sym": deduped[i], ":pos": i }
+        const ins = await ctx.db.run(
+          `INSERT INTO ${p}watchlist_items (user_id, symbol, position)
+           SELECT :uid, :sym, :pos
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":uid": uid, ":sym": deduped[i], ":pos": i, ":nowSec": nowSec }
         );
+        if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
+          return ctx.json(
+            { status: "error", code: "WATCHLIST_WRITE_FENCED", message: "Watchlist update blocked by active maintenance or account deletion" },
+            503
+          );
+        }
       }
 
       return ctx.json({
@@ -1213,11 +1382,13 @@ export function createCoreEndpointHandlers({
         );
       }
 
-      await ensureUserRecord(ctx.db, ctx.user);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
 
       // Atomic check-and-insert in a single SQLite statement:
       // 1. Prevents duplicate (user_id, symbol) rows under concurrent requests (F-01).
       // 2. Enforces maxWatchlist capacity inside the same atomic INSERT ... SELECT ... WHERE (F-02).
+      // 3. Enforces R33 active user, deletion claim, ETL lock, and tombstone cooldown fences.
       const insRes = await ctx.db.run(
         `INSERT INTO ${p}watchlist_items (user_id, symbol, position)
          SELECT
@@ -1231,8 +1402,9 @@ export function createCoreEndpointHandlers({
          AND (
            SELECT COUNT(DISTINCT UPPER(symbol)) FROM ${p}watchlist_items
            WHERE user_id = :uid
-         ) < :maxLimit`,
-        { ":uid": uid, ":sym": cleanSymbol, ":maxLimit": maxWatchlist }
+         ) < :maxLimit
+         AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":sym": cleanSymbol, ":maxLimit": maxWatchlist, ":nowSec": nowSec }
       );
 
       const inserted = Number(insRes?.rowsAffected || 0) > 0;
@@ -1263,9 +1435,15 @@ export function createCoreEndpointHandlers({
             watchlist: updatedSymbols,
           });
         }
+        if (updatedSymbols.length >= maxWatchlist) {
+          return ctx.json(
+            { status: "error", code: "WATCHLIST_LIMIT_EXCEEDED", message: `Maximum ${maxWatchlist} symbols allowed` },
+            400
+          );
+        }
         return ctx.json(
-          { status: "error", code: "WATCHLIST_LIMIT_EXCEEDED", message: `Maximum ${maxWatchlist} symbols allowed` },
-          400
+          { status: "error", code: "WATCHLIST_WRITE_FENCED", message: "Watchlist update blocked by active maintenance or account deletion" },
+          503
         );
       }
 
@@ -1313,24 +1491,41 @@ export function createCoreEndpointHandlers({
         );
       }
 
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+
+      // Step 13D-1: Fenced single-statement DELETE
       const delRes = await ctx.db.run(
-        `DELETE FROM ${p}watchlist_items WHERE user_id = :uid AND UPPER(symbol) = :sym`,
-        { ":uid": uid, ":sym": cleanSymbol }
+        `DELETE FROM ${p}watchlist_items
+         WHERE user_id = :uid
+           AND UPPER(symbol) = :sym
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":sym": cleanSymbol, ":nowSec": nowSec }
       );
       const removed = Number(delRes?.rowsAffected || 0) > 0;
+
+      // Step 13D-2: Single-statement atomic reindexing (0..N-1) fenced against user/claim/ETL/tombstone
+      if (removed) {
+        await ctx.db.run(
+          `UPDATE ${p}watchlist_items
+           SET position = (
+             SELECT COUNT(*)
+             FROM ${p}watchlist_items AS w2
+             WHERE w2.user_id = ${p}watchlist_items.user_id
+               AND (
+                 w2.position < ${p}watchlist_items.position
+                 OR (w2.position = ${p}watchlist_items.position AND w2.id < ${p}watchlist_items.id)
+               )
+           )
+           WHERE user_id = :uid
+             AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":uid": uid, ":nowSec": nowSec }
+        );
+      }
 
       const remainingRows = await ctx.db.all(
         `SELECT id, symbol FROM ${p}watchlist_items WHERE user_id = :uid ORDER BY position ASC, id ASC`,
         { ":uid": uid }
       );
-      if (removed && remainingRows && remainingRows.length > 0) {
-        for (let i = 0; i < remainingRows.length; i++) {
-          await ctx.db.run(
-            `UPDATE ${p}watchlist_items SET position = :pos WHERE id = :id AND user_id = :uid`,
-            { ":pos": i, ":id": remainingRows[i].id, ":uid": uid }
-          );
-        }
-      }
       const updatedSymbols = (remainingRows || []).map((r) => String(r.symbol).toUpperCase());
 
       if (!removed) {
@@ -1794,21 +1989,30 @@ export function createCoreEndpointHandlers({
         }
       }
 
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       let insertedAlert = null;
       const alertId = String(ctx.body?.id || `alt_${Date.now()}_${Math.floor(Math.random() * 10000)}`);
       try {
         const ins = await ctx.db.run(
           `INSERT INTO ${p}price_alerts (id, user_id, symbol, price, direction, status)
-           VALUES (:id, :uid, :sym, :pr, :dir, 'active')`,
-          { ":id": alertId, ":uid": uid, ":sym": symbol, ":pr": price, ":dir": direction }
+           SELECT :id, :uid, :sym, :pr, :dir, 'active'
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":id": alertId, ":uid": uid, ":sym": symbol, ":pr": price, ":dir": direction, ":nowSec": nowSec }
         );
+        if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
+          throw new Error("PRICE_ALERT_CREATE_FENCED: Alert creation blocked by active maintenance or account deletion");
+        }
         await ctx.db.run(
           `INSERT INTO ${p}alert_quota (user_id, alert_type, used_count, quota_date)
-           VALUES (:uid, 'price_target', 1, :dt)
+           SELECT :uid, 'price_target', 1, :dt
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
            ON CONFLICT(user_id, alert_type, quota_date) DO UPDATE SET
              used_count = ${p}alert_quota.used_count + 1,
-             updated_at = unixepoch()`,
-          { ":uid": uid, ":dt": todayStr }
+             updated_at = unixepoch()
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":uid": uid, ":dt": todayStr, ":nowSec": nowSec }
         );
         insertedAlert = await ctx.db.get(
           `SELECT id, user_id, symbol, price, direction, status, created_at FROM ${p}price_alerts WHERE id = :id`,
@@ -1826,6 +2030,16 @@ export function createCoreEndpointHandlers({
             { prefix: p }
           );
         }
+        if (String(err?.message || "").includes("PRICE_ALERT_CREATE_FENCED")) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "PRICE_ALERT_CREATE_FENCED",
+              message: "Alert creation blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
         throw err;
       }
 
@@ -1840,9 +2054,13 @@ export function createCoreEndpointHandlers({
       assertPublicDbProxyEnforced(ctx.db, "DELETE /api/alerts/:id");
       const uid = String(ctx.user.id);
       const cleanAlertId = String(alertId);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       const res = await ctx.db.run(
-        `DELETE FROM ${p}price_alerts WHERE id = :id AND user_id = :uid`,
-        { ":id": cleanAlertId, ":uid": uid }
+        `DELETE FROM ${p}price_alerts
+         WHERE id = :id
+           AND user_id = :uid
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":id": cleanAlertId, ":uid": uid, ":nowSec": nowSec }
       );
       if (!res?.rowsAffected) {
         return ctx.json({ status: "error", code: "ALERT_NOT_FOUND", message: "Alert not found" }, 404);
@@ -1874,20 +2092,30 @@ export function createCoreEndpointHandlers({
         return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "Invalid ticket title or body" }, 400);
       }
 
-      const userRow = await ensureUserRecord(ctx.db, ctx.user);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const userRow = await ensureUserRecord(ctx.db, ctx.user, { nowSec });
       const ticketId = `tkt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-      await ctx.db.run(
+      const tktIns = await ctx.db.run(
         `INSERT INTO ${p}tickets (id, user_id, user_name, title, body, status)
-         VALUES (:id, :uid, :uname, :title, :body, 'open')`,
+         SELECT :id, :uid, :uname, :title, :body, 'open'
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
         {
           ":id": ticketId,
           ":uid": uid,
-          ":uname": userRow.username || userRow.first_name || uid,
+          ":uname": userRow?.username || userRow?.first_name || uid,
           ":title": title,
           ":body": bodyText,
+          ":nowSec": nowSec,
         }
       );
+      if (Number(tktIns?.rowsAffected ?? tktIns?.changes ?? 0) === 0) {
+        return ctx.json(
+          { status: "error", code: "TICKET_WRITE_FENCED", message: "Ticket creation blocked by active maintenance or account deletion" },
+          503
+        );
+      }
 
       const ticket = await ctx.db.get(`SELECT * FROM ${p}tickets WHERE id = :id`, { ":id": ticketId });
       const hydrated = {
@@ -2145,7 +2373,9 @@ export function createCoreEndpointHandlers({
           );
         }
 
-        // Stage 1 & 2 + F-2J-03: Single-statement guarded INSERT with COALESCE(sender_id, '') Unique Index conflict target.
+        const replyNowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+        const ticketOwnerId = String(priorTicket.user_id);
+        // Stage 1 & 2 + F-2J-03 + R33: Single-statement guarded INSERT with COALESCE(sender_id, '') Unique Index conflict target and user/ETL/claim fence.
         const ins = await ctx.db.run(
           `INSERT INTO ${p}ticket_replies (ticket_id, sender_type, sender_id, message, idempotency_key)
            SELECT :tid, :stype, :sid, :msg, :ikey
@@ -2155,6 +2385,7 @@ export function createCoreEndpointHandlers({
                AND (:isAdmin = 1 OR user_id = :uid)
                AND (:isAdmin = 1 OR LOWER(COALESCE(status, 'open')) != 'closed')
            )
+           AND ${buildActiveUserAndTombstoneFenceSql(":ownerUid", ":nowSec")}
            ON CONFLICT (ticket_id, sender_type, COALESCE(sender_id, ''), idempotency_key)
            WHERE idempotency_key IS NOT NULL
            DO NOTHING`,
@@ -2166,6 +2397,8 @@ export function createCoreEndpointHandlers({
             ":ikey": idempotencyKey,
             ":isAdmin": isAdmin ? 1 : 0,
             ":uid": uid,
+            ":ownerUid": ticketOwnerId,
+            ":nowSec": replyNowSec,
           }
         );
 
@@ -2276,6 +2509,7 @@ export function createCoreEndpointHandlers({
       //   a compensating DELETE on `UPDATE` error or when `rowsUpdated === 0`.
       // - During Forward-Recovery (`idempotentReplayed === true`), NEVER overwrite a ticket whose status is `'closed'`.
       let updRes;
+      const updNowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       try {
         updRes = await ctx.db.run(
           `UPDATE ${p}tickets
@@ -2283,13 +2517,16 @@ export function createCoreEndpointHandlers({
            WHERE id = :tid
              AND (:isAdmin = 1 OR user_id = :uid)
              AND (:isReplay = 0 OR LOWER(COALESCE(status, 'open')) != 'closed')
-             AND (:isAdmin = 1 OR LOWER(COALESCE(status, 'open')) != 'closed')`,
+             AND (:isAdmin = 1 OR LOWER(COALESCE(status, 'open')) != 'closed')
+             AND ${buildActiveUserAndTombstoneFenceSql(":ownerUid", ":nowSec")}`,
           {
             ":status": nextStatus,
             ":tid": targetTicketId,
             ":isAdmin": isAdmin ? 1 : 0,
             ":isReplay": idempotentReplayed ? 1 : 0,
             ":uid": uid,
+            ":ownerUid": String(priorTicket.user_id),
+            ":nowSec": updNowSec,
           }
         );
       } catch (updErr) {
@@ -2529,12 +2766,24 @@ export function createCoreEndpointHandlers({
     async handleDeleteTicket(ctx, ticketId) {
       assertPublicDbProxyEnforced(ctx.db, "DELETE /api/tickets/:id");
       const uid = String(ctx.user.id);
+      const cleanId = String(ticketId || "").trim();
       const ticket = await ctx.db.get(
-        `SELECT id, user_id FROM ${p}tickets WHERE id = :id`,
-        { ":id": Number(ticketId) }
+        `SELECT id, user_id FROM ${p}tickets WHERE id = :id OR CAST(id AS TEXT) = :id`,
+        { ":id": cleanId }
       );
       if (!ticket || (String(ticket.user_id) !== uid && !ctx.isAdmin)) {
         return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
+      }
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const fenceCheck = await ctx.db.get(
+        `SELECT 1 AS ok FROM (SELECT 1) WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": String(ticket.user_id), ":nowSec": nowSec }
+      );
+      if (!fenceCheck) {
+        return ctx.json(
+          { status: "error", code: "TICKET_DELETE_FENCED", message: "Ticket deletion blocked by active maintenance or account deletion" },
+          503
+        );
       }
       await cascadeDeleteTicket(ctx.db, ticket.id, { prefix: p });
       return ctx.json({ status: "success", deleted: true, id: ticket.id });
@@ -2711,11 +2960,34 @@ export function createCoreEndpointHandlers({
         });
       }
 
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       const ins = await ctx.db.run(
         `INSERT INTO ${p}promo_campaign_registrations (campaign_id, telegram_id)
-         VALUES (:cid, :uid)`,
-        { ":cid": camp.id, ":uid": uid }
+         SELECT :cid, :uid
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+         ON CONFLICT(campaign_id, telegram_id) DO NOTHING`,
+        { ":cid": camp.id, ":uid": uid, ":nowSec": nowSec }
       );
+      if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
+        const afterReg = await ctx.db.get(
+          `SELECT id, registered_at FROM ${p}promo_campaign_registrations
+           WHERE campaign_id = :cid AND telegram_id = :uid`,
+          { ":cid": camp.id, ":uid": uid }
+        );
+        if (afterReg) {
+          return ctx.json({
+            status: "success",
+            already_registered: true,
+            registration_id: afterReg.id,
+            registered_at: afterReg.registered_at,
+          });
+        }
+        return ctx.json(
+          { status: "error", code: "CAMPAIGN_REGISTER_FENCED", message: "Campaign registration blocked by active maintenance or account deletion" },
+          503
+        );
+      }
 
       return ctx.json({
         status: "success",
@@ -2868,12 +3140,19 @@ export function createCoreEndpointHandlers({
         { prefix: p }
       );
 
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const ownershipId = `uco_${uid}_${cosmeticId}`;
       try {
-        await ctx.db.run(
-          `INSERT INTO ${p}user_cosmetic_ownership (user_id, cosmetic_id, tokens_spent, is_active)
-           VALUES (:uid, :cid, :cost, 1)`,
-          { ":uid": uid, ":cid": cosmeticId, ":cost": cost }
+        const ownIns = await ctx.db.run(
+          `INSERT INTO ${p}user_cosmetic_ownership (id, user_id, cosmetic_id, tokens_spent, is_active)
+           SELECT :oid, :uid, :cid, :cost, 1
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":oid": ownershipId, ":uid": uid, ":cid": cosmeticId, ":cost": cost, ":nowSec": nowSec }
         );
+        if (Number(ownIns?.rowsAffected ?? ownIns?.changes ?? 0) === 0) {
+          throw new Error("COSMETIC_OWNERSHIP_FENCED: Ownership grant blocked by active maintenance or account deletion");
+        }
       } catch (err) {
         await refundTransaction(
           ctx.db,
@@ -2923,23 +3202,30 @@ export function createCoreEndpointHandlers({
     async handleMarkNotificationRead(ctx, notifId) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/notifications/:id/read");
       const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       await ctx.db.run(
         `UPDATE ${p}notifications
-         SET read_status = 1, read_at = unixepoch()
-         WHERE id = :id AND user_id = :uid`,
-        { ":id": Number(notifId), ":uid": uid }
+         SET read_status = 1, read_at = :nowSec
+         WHERE (id = :idStr OR CAST(id AS TEXT) = :idStr)
+           AND user_id = :uid
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":idStr": String(notifId), ":uid": uid, ":nowSec": nowSec }
       );
-      return ctx.json({ status: "success", id: Number(notifId), read: true });
+      return ctx.json({ status: "success", id: /^\d+$/.test(String(notifId)) ? Number(notifId) : String(notifId), read: true });
     },
 
     async handleDeleteNotification(ctx, notifId) {
       assertPublicDbProxyEnforced(ctx.db, "DELETE /api/notifications/:id");
       const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       await ctx.db.run(
-        `DELETE FROM ${p}notifications WHERE id = :id AND user_id = :uid`,
-        { ":id": Number(notifId), ":uid": uid }
+        `DELETE FROM ${p}notifications
+         WHERE (id = :idStr OR CAST(id AS TEXT) = :idStr)
+           AND user_id = :uid
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":idStr": String(notifId), ":uid": uid, ":nowSec": nowSec }
       );
-      return ctx.json({ status: "success", id: Number(notifId), deleted: true });
+      return ctx.json({ status: "success", id: /^\d+$/.test(String(notifId)) ? Number(notifId) : String(notifId), deleted: true });
     },
 
     // ── 13. VIP Membership ───────────────────────────────────────────────────
@@ -2972,17 +3258,36 @@ export function createCoreEndpointHandlers({
     async handleAcceptMembershipRules(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/membership/accept-rules");
       const uid = String(ctx.user.id);
-      await ensureUserRecord(ctx.db, ctx.user);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
       const rules = await ctx.db.get(
         `SELECT version FROM ${p}membership_rules WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
       );
       const version = Number(rules?.version || 1);
       const id = `mra_${uid}_v${version}`;
-      await ctx.db.run(
+      const ins = await ctx.db.run(
         `INSERT OR IGNORE INTO ${p}membership_rule_acceptances (id, telegram_id, rules_version, accepted_at)
-         VALUES (:id, :uid, :ver, unixepoch())`,
-        { ":id": id, ":uid": uid, ":ver": version }
+         SELECT :id, :uid, :ver, :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":id": id, ":uid": uid, ":ver": version, ":nowSec": nowSec }
       );
+      if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
+        const existingAcceptance = await ctx.db.get(
+          `SELECT id FROM ${p}membership_rule_acceptances WHERE id = :id AND telegram_id = :uid`,
+          { ":id": id, ":uid": uid }
+        );
+        if (!existingAcceptance) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "MEMBERSHIP_RULES_FENCED",
+              message: "Membership rules acceptance blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+      }
       return ctx.json({ status: "success", accepted: true, rules_version: version });
     },
 
@@ -3250,11 +3555,14 @@ export function createCoreEndpointHandlers({
     async handleMarkAllNotificationsRead(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/notifications/read-all");
       const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       await ctx.db.run(
         `UPDATE ${p}notifications
-         SET read_status = 1, read_at = unixepoch()
-         WHERE user_id = :uid AND read_status = 0`,
-        { ":uid": uid }
+         SET read_status = 1, read_at = :nowSec
+         WHERE user_id = :uid
+           AND read_status = 0
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":nowSec": nowSec }
       );
       return ctx.json({ status: "success", read_all: true });
     },
@@ -3434,17 +3742,26 @@ export function createCoreEndpointHandlers({
     async handleSubmitMembershipRequest(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/membership/request");
       const uid = String(ctx.user.id);
-      await ensureUserRecord(ctx.db, ctx.user);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
       const exchangeUid = String(ctx.body?.exchange_uid || ctx.body?.uid || "").trim();
       if (!exchangeUid) {
         return ctx.json({ status: "error", code: "MISSING_UID", message: "exchange_uid is required" }, 400);
       }
       const reqId = `mreq_${uid}_${Date.now()}`;
-      await ctx.db.run(
+      const ins = await ctx.db.run(
         `INSERT INTO ${p}membership_requests (id, telegram_id, exchange_uid, status, created_at, updated_at)
-         VALUES (:id, :uid, :exuid, 'PENDING', unixepoch(), unixepoch())`,
-        { ":id": reqId, ":uid": uid, ":exuid": exchangeUid }
+         SELECT :id, :uid, :exuid, 'PENDING', :nowSec, :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":id": reqId, ":uid": uid, ":exuid": exchangeUid, ":nowSec": nowSec }
       );
+      if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
+        return ctx.json(
+          { status: "error", code: "MEMBERSHIP_REQUEST_FENCED", message: "Membership request blocked by active maintenance or account deletion" },
+          503
+        );
+      }
       return ctx.json({
         status: "success",
         request_id: reqId,
@@ -3490,9 +3807,16 @@ export function createCoreEndpointHandlers({
     async handleS2sAlertTrigger(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/internal/s2s/alerts/trigger");
       const body = ctx.body || {};
-      const alertId = String(body.alert_id);
-      const triggerPrice = Number(body.trigger_price);
-      const triggerRef = String(body.trigger_ref || `trig_${alertId}_${Date.now()}`);
+      const alertId = String(body.alert_id || "").trim();
+      const triggerPrice = Number(body.trigger_price ?? body.observed_price ?? body.current_price ?? 0);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+
+      // Stable, time-independent trigger reference (never derived from Date.now() or nowSec)
+      const requestedTriggerRef =
+        typeof body.trigger_ref === "string" && body.trigger_ref.trim().length > 0
+          ? body.trigger_ref.trim()
+          : null;
+      const candidateTriggerRef = requestedTriggerRef || `trig_alert_${alertId}`;
 
       const alert = await ctx.db.get(
         `SELECT * FROM ${p}price_alerts WHERE id = :id`,
@@ -3501,53 +3825,153 @@ export function createCoreEndpointHandlers({
       if (!alert) {
         return ctx.json({ status: "error", code: "ALERT_NOT_FOUND", message: "Alert not found" }, 404);
       }
-      if (alert.status === "triggered" && alert.trigger_ref === triggerRef) {
-        return ctx.json({ status: "success", idempotent: true, alert_id: alertId });
-      }
 
-      await ctx.db.run(
+      const alertUid = String(alert.user_id);
+      const s2sInterruptStage = ctx.simulateS2sInterrupt || body.__test_interrupt_s2s || null;
+
+      // Step 14C-1: Atomic first-trigger claim on price_alerts (WHERE status = 'active' + R33 fences)
+      const upd14c1 = await ctx.db.run(
         `UPDATE ${p}price_alerts
          SET status = 'triggered',
-             triggered_at = unixepoch(),
+             triggered_at = :nowSec,
              last_trigger_price = :tp,
              trigger_ref = :tref,
-             updated_at = unixepoch()
-         WHERE id = :id`,
-        { ":id": alertId, ":tp": triggerPrice, ":tref": triggerRef }
-      );
-
-      await ctx.db.run(
-        `INSERT INTO ${p}notifications (user_id, type, title, message, priority, category, channel, status)
-         VALUES (:uid, 'price_alert', :title, :msg, 'high', 'market', 'telegram', 'pending')`,
+             updated_at = :nowSec
+         WHERE id = :id
+           AND user_id = :uid
+           AND status = 'active'
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
         {
-          ":uid": String(alert.user_id),
-          ":title": `هشدار قیمت ${alert.symbol}`,
-          ":msg": `${alert.symbol} به قیمت ${triggerPrice} رسید.`,
+          ":id": alertId,
+          ":uid": alertUid,
+          ":tp": triggerPrice,
+          ":tref": candidateTriggerRef,
+          ":nowSec": nowSec,
         }
       );
 
+      let effectiveTriggerRef = candidateTriggerRef;
+      let alreadyTriggeredWithSameRef = false;
+
+      if (Number(upd14c1?.rowsAffected ?? upd14c1?.changes ?? 0) === 0) {
+        const currentAlert = await ctx.db.get(
+          `SELECT * FROM ${p}price_alerts WHERE id = :id`,
+          { ":id": alertId }
+        );
+        if (!currentAlert) {
+          return ctx.json({ status: "error", code: "ALERT_NOT_FOUND", message: "Alert not found" }, 404);
+        }
+        if (currentAlert.status === "triggered") {
+          const persistedRef = String(currentAlert.trigger_ref || `trig_alert_${alertId}`);
+          if (requestedTriggerRef !== null && persistedRef !== requestedTriggerRef) {
+            return ctx.json(
+              {
+                status: "error",
+                code: "TRIGGER_REF_CONFLICT",
+                message: "Alert was already triggered with a different trigger_ref",
+                alert_id: alertId,
+                trigger_ref: persistedRef,
+                existing_trigger_ref: persistedRef,
+              },
+              409
+            );
+          }
+          effectiveTriggerRef = persistedRef;
+          alreadyTriggeredWithSameRef = true;
+        } else {
+          return ctx.json(
+            {
+              status: "error",
+              code: "ALERT_TRIGGER_FENCED",
+              message: "Alert trigger blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+      }
+
+      if (s2sInterruptStage === "before_14c2") {
+        throw new Error("S2S_INTERRUPTED_BEFORE_14C2");
+      }
+
+      // Step 14C-2: Deterministic, idempotent, fenced notification row insertion
+      const notifId = `notif:price_alert:${alertId}:${effectiveTriggerRef}`;
+      const ins14c2 = await ctx.db.run(
+        `INSERT INTO ${p}notifications
+           (id, user_id, type, title, message, priority, category, channel, status, created_at)
+         SELECT
+           :nid, :uid, 'price_alert', :title, :msg, 'high', 'market', 'telegram', 'pending', :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+         ON CONFLICT(id) DO NOTHING`,
+        {
+          ":nid": notifId,
+          ":uid": alertUid,
+          ":title": `هشدار قیمت ${alert.symbol}`,
+          ":msg": `${alert.symbol} به قیمت ${triggerPrice} رسید.`,
+          ":nowSec": nowSec,
+        }
+      );
+
+      const persistedNotif = await ctx.db.get(
+        `SELECT id FROM ${p}notifications WHERE id = :nid AND user_id = :uid`,
+        { ":nid": notifId, ":uid": alertUid }
+      );
+      if (!persistedNotif) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "ALERT_NOTIFICATION_FENCED",
+            message: "Alert notification blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+      const notifDeduplicated = Number(ins14c2?.rowsAffected ?? ins14c2?.changes ?? 0) === 0;
+
+      if (s2sInterruptStage === "before_14c3") {
+        throw new Error("S2S_INTERRUPTED_BEFORE_14C3");
+      }
+
+      // Step 14C-3: Deterministic, idempotent, fenced notification_queue insertion
       const queued = await enqueueNotification(
         ctx.db,
         {
-          userId: String(alert.user_id),
+          userId: alertUid,
+          dedupKey: `price_alert:${alertId}:${effectiveTriggerRef}`,
           channel: "telegram",
           priority: "high",
+          nowSec,
           payload: {
             type: "price_alert_triggered",
             alert_id: alertId,
             symbol: alert.symbol,
             target_price: alert.price,
             trigger_price: triggerPrice,
+            trigger_ref: effectiveTriggerRef,
           },
         },
         { prefix: p }
       );
 
+      if (!queued || !queued.ok || !queued.item) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "ALERT_QUEUE_FENCED",
+            message: "Alert delivery queue blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
       return ctx.json({
         status: "success",
-        idempotent: false,
+        idempotent: Boolean(alreadyTriggeredWithSameRef && notifDeduplicated && queued.deduplicated),
         alert_id: alertId,
-        queued_notification_id: queued.id,
+        trigger_ref: effectiveTriggerRef,
+        notification_id: notifId,
+        queued_notification_id: queued.item?.id ?? queued.id ?? null,
       });
     },
 

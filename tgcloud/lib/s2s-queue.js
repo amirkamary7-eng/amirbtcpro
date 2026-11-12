@@ -73,32 +73,95 @@ export async function verifyAndClaimS2sNonce(
 
 export async function enqueueNotification(
   db,
-  { userId, type = "general", message, dedupKey = null, channel = "mini_app", priority = "medium", maxAttempts = 3, nextRetryAt = null },
+  {
+    userId,
+    type = "general",
+    message,
+    payload = null,
+    dedupKey = null,
+    channel = "mini_app",
+    priority = "medium",
+    maxAttempts = 3,
+    maxRetries = null,
+    nextRetryAt = null,
+    nowSec = null,
+  },
   options = {}
 ) {
   const p = options.prefix || "";
   const uid = String(userId);
-  const notifId = dedupKey ? String(dedupKey).trim() : `notif:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
-  const payloadStr = JSON.stringify({ type, message: String(message || "") });
+  const effectiveNowSec = Number.isFinite(Number(nowSec)) && Number(nowSec) > 0
+    ? Math.floor(Number(nowSec))
+    : Math.floor(Date.now() / 1000);
+  const notifId = dedupKey
+    ? String(dedupKey).trim()
+    : `notif:${effectiveNowSec}:${Math.random().toString(36).slice(2, 8)}`;
+  const effectiveMaxAttempts = Number(maxAttempts ?? maxRetries ?? 3);
+  const payloadStr =
+    payload !== null && payload !== undefined
+      ? typeof payload === "string"
+        ? payload
+        : JSON.stringify(payload)
+      : JSON.stringify({ type, message: String(message || "") });
 
   const res = await db.run(
     `INSERT OR IGNORE INTO ${p}notification_queue
      (notification_id, user_id, channel, priority, status, attempts, max_attempts, next_retry_at, payload, created_at)
-     VALUES (:nid, :uid, :ch, :pri, 'pending', 0, :maxA, :nextR, :pay, unixepoch())
-     RETURNING *`,
+     SELECT :nid, :uid, :ch, :pri, 'pending', 0, :maxA, :nextR, :pay, :nowSec
+     FROM (SELECT 1)
+     WHERE EXISTS (
+       SELECT 1 FROM ${p}users u WHERE u.telegram_id = :uid
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM ${p}app_content c
+       WHERE c.id = 'claim:acct_del:' || :uid
+         AND (
+           UPPER(c.title) = 'LOCKED'
+           OR (
+             json_valid(c.sections) = 1
+             AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+           )
+         )
+         AND (
+           json_valid(c.sections) = 0
+           OR json_extract(c.sections, '$.lease_until') IS NULL
+           OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :nowSec
+         )
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM ${p}app_content l
+       WHERE l.id = 'ledger_maintenance_lock'
+         AND UPPER(l.title) = 'LOCKED'
+         AND (
+           json_valid(l.sections) = 0
+           OR json_extract(l.sections, '$.expires_at') IS NULL
+           OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :nowSec
+         )
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM ${p}deleted_users d
+       WHERE d.telegram_id = :uid
+         AND d.cooldown_until > :nowSec
+     )`,
     {
       ":nid": notifId,
       ":uid": uid,
       ":ch": String(channel),
       ":pri": String(priority),
-      ":maxA": Number(maxAttempts),
+      ":maxA": effectiveMaxAttempts,
       ":nextR": nextRetryAt != null ? Number(nextRetryAt) : null,
       ":pay": payloadStr,
+      ":nowSec": effectiveNowSec,
     }
   );
 
   if (res && Array.isArray(res.rows) && res.rows.length > 0) {
-    return { ok: true, deduplicated: false, item: res.rows[0] };
+    return {
+      ok: true,
+      id: res.rows[0]?.id ?? null,
+      deduplicated: false,
+      item: res.rows[0],
+    };
   }
 
   const existing = await db.get(
@@ -107,14 +170,25 @@ export async function enqueueNotification(
   );
 
   if (!existing) {
-    return { ok: false, deduplicated: false, item: null, error: "NOTIFICATION_NOT_PERSISTED" };
+    return {
+      ok: false,
+      fenced: true,
+      id: null,
+      deduplicated: false,
+      item: null,
+      error: "NOTIFICATION_NOT_PERSISTED",
+    };
   }
 
-  const hasRowsArray = Boolean(res && Array.isArray(res.rows));
   const insertedCount = Number(res?.rowsAffected ?? res?.changes ?? 0);
-  const deduplicated = hasRowsArray ? true : insertedCount === 0;
+  const deduplicated = insertedCount === 0;
 
-  return { ok: true, deduplicated, item: existing };
+  return {
+    ok: true,
+    id: existing.id ?? null,
+    deduplicated,
+    item: existing,
+  };
 }
 
 /**
