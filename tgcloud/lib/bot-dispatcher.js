@@ -651,9 +651,36 @@ async function upsertTelegramUser(db, p, user, nowSec, updateId) {
   );
   const isNewUser = !existing;
 
-  await db.run(
+  const upsertRes = await db.run(
     `INSERT INTO ${p}users (telegram_id, username, first_name, last_name, lang, last_active_at, bot_joined_at, is_premium, created_at, updated_at, created_by_update_id)
-     VALUES (:uid, :un, :fn, :ln, :lang, :now, :now, :prem, :now, :now, :createdByUpdateId)
+     SELECT :uid, :un, :fn, :ln, :lang, :now, :now, :prem, :now, :now, :createdByUpdateId
+     FROM (SELECT 1)
+     WHERE NOT EXISTS (
+       SELECT 1 FROM ${p}app_content c
+       WHERE c.id = 'claim:acct_del:' || :uid
+         AND (
+           UPPER(c.title) = 'LOCKED'
+           OR (
+             json_valid(c.sections) = 1
+             AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+           )
+         )
+         AND (
+           json_valid(c.sections) = 0
+           OR json_extract(c.sections, '$.lease_until') IS NULL
+           OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :now
+         )
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM ${p}app_content l
+       WHERE l.id = 'ledger_maintenance_lock'
+         AND UPPER(l.title) = 'LOCKED'
+         AND (
+           json_valid(l.sections) = 0
+           OR json_extract(l.sections, '$.expires_at') IS NULL
+           OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :now
+         )
+     )
      ON CONFLICT(telegram_id) DO UPDATE SET
        username = COALESCE(:un, ${p}users.username),
        first_name = COALESCE(:fn, ${p}users.first_name),
@@ -661,7 +688,33 @@ async function upsertTelegramUser(db, p, user, nowSec, updateId) {
        last_active_at = :now,
        bot_joined_at = COALESCE(${p}users.bot_joined_at, :now),
        is_premium = :prem,
-       updated_at = :now`,
+       updated_at = :now
+     WHERE NOT EXISTS (
+       SELECT 1 FROM ${p}app_content c
+       WHERE c.id = 'claim:acct_del:' || :uid
+         AND (
+           UPPER(c.title) = 'LOCKED'
+           OR (
+             json_valid(c.sections) = 1
+             AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+           )
+         )
+         AND (
+           json_valid(c.sections) = 0
+           OR json_extract(c.sections, '$.lease_until') IS NULL
+           OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :now
+         )
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM ${p}app_content l
+       WHERE l.id = 'ledger_maintenance_lock'
+         AND UPPER(l.title) = 'LOCKED'
+         AND (
+           json_valid(l.sections) = 0
+           OR json_extract(l.sections, '$.expires_at') IS NULL
+           OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :now
+         )
+     )`,
     {
       ":uid": user.id,
       ":un": user.username,
@@ -673,6 +726,9 @@ async function upsertTelegramUser(db, p, user, nowSec, updateId) {
       ":createdByUpdateId": updateId,
     }
   );
+  if (Number(upsertRes?.rowsAffected ?? upsertRes?.changes ?? 0) === 0) {
+    throw new Error("USER_UPSERT_FENCED: Active deletion claim or ledger maintenance lock blocked user upsert");
+  }
 
   const userRow = await db.get(
     `SELECT telegram_id, username, first_name, last_name, lang, channel_joined, is_premium, created_at, updated_at, created_by_update_id
@@ -691,7 +747,7 @@ async function upsertTelegramUser(db, p, user, nowSec, updateId) {
  * - Rejects self-referral (`inviterId === userId`).
  * - Preserves attribution across retries of the creating `update_id` (`isEligibleForStartReferral`).
  * - Requires inviter to exist in `users`.
- * - Rejects deleted/tombstoned accounts (`deleted_users`).
+ * - Rejects deleted/tombstoned accounts (`deleted_users`) and active deletion claims / maintenance locks for both users.
  * - Rejects previously claimed reciprocal/historical pairs (`claimed_referral_pairs` SHA-256 hash).
  * - Avoids broad `INSERT OR IGNORE` by catching only unique constraint conflicts on `referrals.invitee_id`.
  */
@@ -700,7 +756,8 @@ async function attributeStartReferralIfEligible(
   p,
   userId,
   startParam,
-  isEligibleForStartReferral
+  isEligibleForStartReferral,
+  nowSec = Math.floor(Date.now() / 1000)
 ) {
   if (!startParam) return { attributed: false, reason: null };
   const match = /^ref_(\d+)$/i.exec(String(startParam).trim());
@@ -743,8 +800,8 @@ async function attributeStartReferralIfEligible(
   }
 
   const tombstone = await db.get(
-    `SELECT telegram_id FROM ${p}deleted_users WHERE telegram_id = :uid`,
-    { ":uid": userId }
+    `SELECT telegram_id FROM ${p}deleted_users WHERE telegram_id IN (:uid, :inv) AND cooldown_until > :now LIMIT 1`,
+    { ":uid": userId, ":inv": inviterId, ":now": nowSec }
   );
   if (tombstone) {
     return { attributed: false, reason: "TOMBSTONE_COOLDOWN" };
@@ -771,12 +828,46 @@ async function attributeStartReferralIfEligible(
   try {
     const ins = await db.run(
       `INSERT INTO ${p}referrals (inviter_id, invitee_id, channel_verified, rewarded, status, source)
-       VALUES (:inv, :uid, 0, 0, 'pending', 'bot_start')`,
-      { ":inv": inviterId, ":uid": userId }
+       SELECT :inv, :uid, 0, 0, 'pending', 'bot_start'
+       FROM (SELECT 1)
+       WHERE EXISTS (SELECT 1 FROM ${p}users u WHERE u.telegram_id = :uid)
+         AND EXISTS (SELECT 1 FROM ${p}users u2 WHERE u2.telegram_id = :inv)
+         AND NOT EXISTS (
+           SELECT 1 FROM ${p}app_content c
+           WHERE c.id IN ('claim:acct_del:' || :uid, 'claim:acct_del:' || :inv)
+             AND (
+               UPPER(c.title) = 'LOCKED'
+               OR (
+                 json_valid(c.sections) = 1
+                 AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+               )
+             )
+             AND (
+               json_valid(c.sections) = 0
+               OR json_extract(c.sections, '$.lease_until') IS NULL
+               OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :now
+             )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM ${p}app_content l
+           WHERE l.id = 'ledger_maintenance_lock'
+             AND UPPER(l.title) = 'LOCKED'
+             AND (
+               json_valid(l.sections) = 0
+               OR json_extract(l.sections, '$.expires_at') IS NULL
+               OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :now
+             )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM ${p}deleted_users d
+           WHERE d.telegram_id IN (:uid, :inv)
+             AND d.cooldown_until > :now
+         )`,
+      { ":inv": inviterId, ":uid": userId, ":now": nowSec }
     );
     const check = hasVerifiedSingleRowAffected(ins);
     if (!check.verified || check.count !== 1) {
-      throw new Error("REFERRAL_INSERT_UNVERIFIED_ROWS_AFFECTED");
+      return { attributed: false, reason: "REFERRAL_ATTRIBUTION_FENCED" };
     }
     return {
       attributed: true,
@@ -1607,7 +1698,8 @@ async function executeClaimedUpdateLogic({
             p,
             user.id,
             startParam,
-            isEligibleForStartReferral
+            isEligibleForStartReferral,
+            nowSec
           );
         }
       } else if (/^\/help(?:@\S+)?(?:\s|$)/i.test(text)) {
@@ -1781,7 +1873,40 @@ async function executeClaimedUpdateLogic({
       if (apiConfirmedMember) {
         try {
           const updateJoinRes = await db.run(
-            `UPDATE ${p}users SET channel_joined = 1, channel_verified_at = :now, updated_at = :now WHERE telegram_id = :uid`,
+            `UPDATE ${p}users
+             SET channel_joined = 1, channel_verified_at = :now, updated_at = :now
+             WHERE telegram_id = :uid
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${p}app_content c
+                 WHERE c.id = 'claim:acct_del:' || :uid
+                   AND (
+                     UPPER(c.title) = 'LOCKED'
+                     OR (
+                       json_valid(c.sections) = 1
+                       AND json_extract(c.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+                     )
+                   )
+                   AND (
+                     json_valid(c.sections) = 0
+                     OR json_extract(c.sections, '$.lease_until') IS NULL
+                     OR CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :now
+                   )
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${p}app_content l
+                 WHERE l.id = 'ledger_maintenance_lock'
+                   AND UPPER(l.title) = 'LOCKED'
+                   AND (
+                     json_valid(l.sections) = 0
+                     OR json_extract(l.sections, '$.expires_at') IS NULL
+                     OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :now
+                   )
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${p}deleted_users d
+                 WHERE d.telegram_id = :uid
+                   AND d.cooldown_until > :now
+               )`,
             { ":now": nowSec, ":uid": user.id }
           );
           const joinWriteCheck = hasVerifiedSingleRowAffected(updateJoinRes);

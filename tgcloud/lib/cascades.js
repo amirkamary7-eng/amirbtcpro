@@ -199,7 +199,16 @@ export async function cascadeDeleteWheelSpin(db, spinId, options = {}) {
 export async function cascadeDeleteUser(db, telegramId, options = {}) {
   const p = options.prefix || "";
   const uid = String(telegramId);
-  const deletionEpoch = Math.floor(Date.now() / 1000);
+  const rawEpoch = options.nowSec ?? options.deletionEpoch;
+  const deletionEpoch = Number.isFinite(Number(rawEpoch)) && Number(rawEpoch) > 0
+    ? Math.floor(Number(rawEpoch))
+    : Math.floor(Date.now() / 1000);
+  const leaseDurationSec = Math.max(5, Number(options.leaseDurationSec || 30));
+  const leaseUntil = deletionEpoch + leaseDurationSec;
+  const claimOwner = String(
+    options.claimOwner || `del_${uid}_${deletionEpoch}_${Math.random().toString(36).slice(2, 8)}`
+  );
+  const claimId = `claim:acct_del:${uid}`;
   const tombstoneId = options.tombstoneId || `deleted:${uid}`;
   const failAfterStep = options.failAfterStep || null;
 
@@ -216,8 +225,180 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     return { ok: false, reason: "USER_NOT_FOUND", telegramId: uid };
   }
 
+  // Preflight: Fail-closed server-side maintenance lock check BEFORE any mutation
+  const lockRow = await db.get(
+    `SELECT id, title, sections FROM ${p}app_content WHERE id = 'ledger_maintenance_lock'`,
+    {}
+  );
+  if (lockRow && String(lockRow.title || "").toUpperCase() === "LOCKED") {
+    let lockMeta = null;
+    try {
+      lockMeta = typeof lockRow.sections === "string" ? JSON.parse(lockRow.sections) : lockRow.sections;
+    } catch {
+      lockMeta = null;
+    }
+    const exp = lockMeta && lockMeta.expires_at != null ? Number(lockMeta.expires_at) : null;
+    if (exp === null || !Number.isFinite(exp) || exp > deletionEpoch) {
+      return {
+        ok: false,
+        reason: "LEDGER_MAINTENANCE_LOCKED",
+        code: "LEDGER_MAINTENANCE_LOCKED",
+        message: "Financial and account deletion operations are suspended during active maintenance",
+      };
+    }
+  }
+
   if (options.failBeforePreconditions) {
     throw new Error("CASCADE_PRECONDITION_FAILED: Simulated precondition failure before any mutation");
+  }
+
+  const activeEtlLockExistsSql = `EXISTS (
+    SELECT 1 FROM ${p}app_content l
+    WHERE l.id = 'ledger_maintenance_lock'
+      AND UPPER(l.title) = 'LOCKED'
+      AND (
+        json_valid(l.sections) = 0
+        OR json_extract(l.sections, '$.expires_at') IS NULL
+        OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :nowSec
+      )
+  )`;
+
+  const activeClaimOwnershipFenceSql = `EXISTS (
+    SELECT 1 FROM ${p}app_content c
+    WHERE c.id = :claimId
+      AND UPPER(c.title) = 'LOCKED'
+      AND json_valid(c.sections) = 1
+      AND json_extract(c.sections, '$.owner') = :owner
+      AND CAST(json_extract(c.sections, '$.generation') AS INTEGER) = :gen
+      AND CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :nowSec
+  )`;
+
+  // Step 0: Atomic claim acquisition / expired-lease takeover in app_content (`claim:acct_del:<uid>`)
+  const claimAcquireRes = await db.run(
+    `INSERT INTO ${p}app_content (id, title, sections, version, updated_at, updated_by)
+     SELECT :claimId, 'LOCKED',
+       json_object(
+         'owner', :owner,
+         'generation', 1,
+         'state', 'PENDING',
+         'lease_until', :leaseUntil,
+         'uid', :uid
+       ),
+       '56', :nowSec, :owner
+     FROM (SELECT 1)
+     WHERE NOT ${activeEtlLockExistsSql}
+     ON CONFLICT(id) DO UPDATE SET
+       title = 'LOCKED',
+       sections = json_object(
+         'owner', :owner,
+         'generation', COALESCE(
+           CASE WHEN json_valid(${p}app_content.sections) = 1
+             THEN CAST(json_extract(${p}app_content.sections, '$.generation') AS INTEGER)
+             ELSE 0
+           END,
+           0
+         ) + 1,
+         'state', 'PENDING',
+         'lease_until', :leaseUntil,
+         'uid', :uid
+       ),
+       updated_at = :nowSec,
+       updated_by = :owner
+     WHERE (
+       UPPER(${p}app_content.title) != 'LOCKED'
+       OR (
+         json_valid(${p}app_content.sections) = 1
+         AND json_extract(${p}app_content.sections, '$.lease_until') IS NOT NULL
+         AND CAST(json_extract(${p}app_content.sections, '$.lease_until') AS INTEGER) <= :nowSec
+       )
+       OR (
+         json_valid(${p}app_content.sections) = 1
+         AND json_extract(${p}app_content.sections, '$.owner') = :owner
+       )
+     )
+     AND NOT ${activeEtlLockExistsSql}`,
+    {
+      ":claimId": claimId,
+      ":owner": claimOwner,
+      ":leaseUntil": leaseUntil,
+      ":uid": uid,
+      ":nowSec": deletionEpoch,
+    }
+  );
+
+  if (Number(claimAcquireRes?.rowsAffected ?? claimAcquireRes?.changes ?? 0) === 0) {
+    const activeLockNow = await db.get(
+      `SELECT id, title FROM ${p}app_content l
+       WHERE l.id = 'ledger_maintenance_lock'
+         AND UPPER(l.title) = 'LOCKED'
+         AND (
+           json_valid(l.sections) = 0
+           OR json_extract(l.sections, '$.expires_at') IS NULL
+           OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :nowSec
+         )`,
+      { ":nowSec": deletionEpoch }
+    );
+    if (activeLockNow) {
+      return {
+        ok: false,
+        reason: "LEDGER_MAINTENANCE_LOCKED",
+        code: "LEDGER_MAINTENANCE_LOCKED",
+        message: "Financial and account deletion operations are suspended during active maintenance",
+      };
+    }
+    return {
+      ok: false,
+      reason: "ACCOUNT_DELETION_IN_PROGRESS",
+      code: "ACCOUNT_DELETION_IN_PROGRESS",
+      message: "Account deletion is already in progress for this user",
+    };
+  }
+
+  const claimRow = await db.get(
+    `SELECT id, title, sections FROM ${p}app_content WHERE id = :claimId`,
+    { ":claimId": claimId }
+  );
+  let claimGeneration = 1;
+  try {
+    const parsedClaim = claimRow?.sections ? JSON.parse(claimRow.sections) : null;
+    if (parsedClaim && Number.isFinite(Number(parsedClaim.generation))) {
+      claimGeneration = Number(parsedClaim.generation);
+    }
+  } catch {
+    claimGeneration = 1;
+  }
+
+  const claimBindParams = {
+    ":claimId": claimId,
+    ":owner": claimOwner,
+    ":gen": claimGeneration,
+    ":nowSec": deletionEpoch,
+  };
+
+  function buildClaimLostResult() {
+    return {
+      ok: false,
+      reason: "ACCOUNT_DELETION_CLAIM_LOST",
+      code: "ACCOUNT_DELETION_CLAIM_LOST",
+      message: "Account deletion claim lease expired or generation was superseded by another worker",
+      telegramId: uid,
+      claimOwner,
+      claimGeneration,
+    };
+  }
+
+  async function isClaimStillOwned() {
+    const owned = await db.get(
+      `SELECT id FROM ${p}app_content c
+       WHERE c.id = :claimId
+         AND UPPER(c.title) = 'LOCKED'
+         AND json_valid(c.sections) = 1
+         AND json_extract(c.sections, '$.owner') = :owner
+         AND CAST(json_extract(c.sections, '$.generation') AS INTEGER) = :gen
+         AND CAST(json_extract(c.sections, '$.lease_until') AS INTEGER) > :nowSec`,
+      claimBindParams
+    );
+    return Boolean(owned);
   }
 
   // Step 1: Preserve anti-abuse referral pairs in claimed_referral_pairs using SHA-256 hex digest
@@ -227,11 +408,19 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
   );
   for (const r of refRows) {
     const pairHash = await computeSha256Hex(`${r.inviter_id}:${r.invitee_id}`);
-    await db.run(
+    const pairRes = await db.run(
       `INSERT OR IGNORE INTO ${p}claimed_referral_pairs (pair_hash, claim_type, created_at)
-       VALUES (:ph, 'pair', unixepoch())`,
-      { ":ph": pairHash }
+       SELECT :ph, 'pair', :nowSec
+       FROM (SELECT 1)
+       WHERE ${activeClaimOwnershipFenceSql}`,
+      { ":ph": pairHash, ...claimBindParams }
     );
+    if (Number(pairRes?.rowsAffected ?? pairRes?.changes ?? 0) === 0 && !(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
+  }
+  if (!(await isClaimStillOwned())) {
+    return buildClaimLostResult();
   }
   if (failAfterStep === "record_referral_hashes") {
     throw new Error("CASCADE_INTERRUPTED_AT_record_referral_hashes");
@@ -239,52 +428,79 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
 
   // Step 2: Record resumable tombstone in deleted_users (preserving previous_inviter_id on retries)
   const refAsInvitee = refRows.find((r) => String(r.invitee_id) === uid);
-  await db.run(
+  const tombRes = await db.run(
     `INSERT INTO ${p}deleted_users (telegram_id, previous_inviter_id, deleted_at, cooldown_until)
-     VALUES (:uid, :prevInv, unixepoch(), unixepoch() + 1296000)
+     SELECT :uid, :prevInv, :nowSec, :nowSec + 1296000
+     FROM (SELECT 1)
+     WHERE ${activeClaimOwnershipFenceSql}
      ON CONFLICT(telegram_id) DO UPDATE SET
        previous_inviter_id = COALESCE(excluded.previous_inviter_id, ${p}deleted_users.previous_inviter_id),
-       deleted_at = unixepoch(),
-       cooldown_until = unixepoch() + 1296000`,
+       deleted_at = :nowSec,
+       cooldown_until = :nowSec + 1296000
+     WHERE ${activeClaimOwnershipFenceSql}`,
     {
       ":uid": uid,
       ":prevInv": refAsInvitee ? refAsInvitee.inviter_id : null,
+      ...claimBindParams,
     }
   );
+  if (Number(tombRes?.rowsAffected ?? tombRes?.changes ?? 0) === 0 || !(await isClaimStillOwned())) {
+    return buildClaimLostResult();
+  }
   if (failAfterStep === "record_tombstone") {
     throw new Error("CASCADE_INTERRUPTED_AT_record_tombstone");
   }
 
   // Step 3: Nullify all nullable foreign keys pointing to users.telegram_id or user's membership_requests
-  await db.run(
-    `UPDATE ${p}membership_users SET approved_by = NULL WHERE approved_by = :uid`,
-    { ":uid": uid }
-  );
-  await db.run(
-    `UPDATE ${p}membership_requests SET reviewed_by = NULL WHERE reviewed_by = :uid`,
-    { ":uid": uid }
-  );
-  await db.run(
-    `UPDATE ${p}analyses SET author_id = NULL WHERE author_id = :uid`,
-    { ":uid": uid }
-  );
-  await db.run(
+  const fkNullifyStatements = [
+    `UPDATE ${p}membership_users
+     SET approved_by = NULL
+     WHERE approved_by = :uid
+       AND ${activeClaimOwnershipFenceSql}`,
+    `UPDATE ${p}membership_requests
+     SET reviewed_by = NULL
+     WHERE reviewed_by = :uid
+       AND ${activeClaimOwnershipFenceSql}`,
+    `UPDATE ${p}analyses
+     SET author_id = NULL
+     WHERE author_id = :uid
+       AND ${activeClaimOwnershipFenceSql}`,
     `UPDATE ${p}membership_rule_acceptances
      SET request_id = NULL
-     WHERE request_id IN (SELECT id FROM ${p}membership_requests WHERE telegram_id = :uid)`,
-    { ":uid": uid }
-  );
+     WHERE request_id IN (SELECT id FROM ${p}membership_requests WHERE telegram_id = :uid)
+       AND ${activeClaimOwnershipFenceSql}`,
+  ];
+  for (const fkSql of fkNullifyStatements) {
+    const fkRes = await db.run(fkSql, { ":uid": uid, ...claimBindParams });
+    if (Number(fkRes?.rowsAffected ?? fkRes?.changes ?? 0) === 0 && !(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
+  }
+  if (!(await isClaimStillOwned())) {
+    return buildClaimLostResult();
+  }
   if (failAfterStep === "nullify_fks") {
     throw new Error("CASCADE_INTERRUPTED_AT_nullify_fks");
   }
 
   // Step 4: Delete nested grandchildren and non-financial child tables BEFORE touching balances
-  await db.run(
-    `DELETE FROM ${p}ticket_replies WHERE ticket_id IN (SELECT id FROM ${p}tickets WHERE user_id = :uid)`,
-    { ":uid": uid }
-  );
-  await db.run(`DELETE FROM ${p}wheel_history WHERE user_id = :uid`, { ":uid": uid });
-  await db.run(`DELETE FROM ${p}wheel_spins WHERE user_id = :uid`, { ":uid": uid });
+  const preChildStatements = [
+    `DELETE FROM ${p}ticket_replies
+     WHERE ticket_id IN (SELECT id FROM ${p}tickets WHERE user_id = :uid)
+       AND ${activeClaimOwnershipFenceSql}`,
+    `DELETE FROM ${p}wheel_history
+     WHERE user_id = :uid
+       AND ${activeClaimOwnershipFenceSql}`,
+    `DELETE FROM ${p}wheel_spins
+     WHERE user_id = :uid
+       AND ${activeClaimOwnershipFenceSql}`,
+  ];
+  for (const preSql of preChildStatements) {
+    const preRes = await db.run(preSql, { ":uid": uid, ...claimBindParams });
+    if (Number(preRes?.rowsAffected ?? preRes?.changes ?? 0) === 0 && !(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
+  }
 
   const childDeletes = [
     ["tickets", "user_id"],
@@ -296,6 +512,7 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     ["membership_users", "telegram_id"],
     ["mission_progress", "user_id"],
     ["notification_settings", "user_id"],
+    ["notification_queue", "user_id"],
     ["notifications", "user_id"],
     ["pending_refunds", "user_id"],
     ["price_alerts", "user_id"],
@@ -307,15 +524,28 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
 
   const deletedChildCounts = {};
   for (const [tbl, col] of childDeletes) {
-    const r = await db.run(`DELETE FROM ${p}${tbl} WHERE ${col} = :uid`, { ":uid": uid });
+    const r = await db.run(
+      `DELETE FROM ${p}${tbl}
+       WHERE ${col} = :uid
+         AND ${activeClaimOwnershipFenceSql}`,
+      { ":uid": uid, ...claimBindParams }
+    );
     deletedChildCounts[tbl] = r.rowsAffected || 0;
+    if (deletedChildCounts[tbl] === 0 && !(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
   }
 
   const refDel = await db.run(
-    `DELETE FROM ${p}referrals WHERE inviter_id = :uid OR invitee_id = :uid`,
-    { ":uid": uid }
+    `DELETE FROM ${p}referrals
+     WHERE (inviter_id = :uid OR invitee_id = :uid)
+       AND ${activeClaimOwnershipFenceSql}`,
+    { ":uid": uid, ...claimBindParams }
   );
   deletedChildCounts.referrals = refDel.rowsAffected || 0;
+  if (!(await isClaimStillOwned())) {
+    return buildClaimLostResult();
+  }
 
   if (failAfterStep === "delete_children") {
     throw new Error("CASCADE_INTERRUPTED_AT_delete_children");
@@ -330,17 +560,61 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
   if (balRow && Number(balRow.balance) > 0) {
     burnedBalance = Number(balRow.balance);
     const burnRefId = `acct_deletion_burn:${uid}:${Number(balRow.seq)}`;
-    await db.run(
+    // Atomic lock + claim ownership check: only insert if ledger is NOT locked and caller still holds unexpired claim generation
+    const burnInsertRes = await db.run(
       `INSERT OR IGNORE INTO ${p}token_transactions (user_id, amount, tx_type, description, ref_id, status, source, metadata)
-       VALUES (:uid, :amt, 'account_deletion_burn', 'Zero balance prior to account deletion', :ref, 'completed', 'system_cascade', :meta)`,
+       SELECT :uid, :amt, 'account_deletion_burn', 'Zero balance prior to account deletion', :ref, 'completed', 'system_cascade', :meta
+       WHERE NOT ${activeEtlLockExistsSql}
+         AND ${activeClaimOwnershipFenceSql}`,
       {
         ":uid": uid,
         ":amt": -burnedBalance,
         ":ref": burnRefId,
-        ":meta": JSON.stringify({ tombstoneId, burnedBalance, deletedAt: deletionEpoch }),
+        ":meta": JSON.stringify({ tombstoneId, burnedBalance, deletedAt: deletionEpoch, claimGeneration }),
+        ...claimBindParams,
       }
     );
+
+    // If zero rows affected, verify whether lock was active or claim was lost or ref_id was already present
+    if (!burnInsertRes || (burnInsertRes.rowsAffected || burnInsertRes.changes || 0) === 0) {
+      const activeLock = await db.get(
+        `SELECT id, title FROM ${p}app_content l
+         WHERE l.id = 'ledger_maintenance_lock'
+           AND UPPER(l.title) = 'LOCKED'
+           AND (
+             json_valid(l.sections) = 0
+             OR json_extract(l.sections, '$.expires_at') IS NULL
+             OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :nowSec
+           )`,
+        { ":nowSec": deletionEpoch }
+      );
+      if (activeLock) {
+        await db.run(
+          `UPDATE ${p}app_content
+           SET title = 'UNLOCKED',
+               sections = json_set(sections, '$.state', 'ABORTED', '$.lease_until', :nowSec),
+               updated_at = :nowSec
+           WHERE id = :claimId
+             AND json_valid(sections) = 1
+             AND json_extract(sections, '$.owner') = :owner
+             AND CAST(json_extract(sections, '$.generation') AS INTEGER) = :gen`,
+          claimBindParams
+        );
+        return {
+          ok: false,
+          reason: "LEDGER_MAINTENANCE_LOCKED",
+          code: "LEDGER_MAINTENANCE_LOCKED",
+          message: "Financial and account deletion operations are suspended during active maintenance",
+        };
+      }
+      if (!(await isClaimStillOwned())) {
+        return buildClaimLostResult();
+      }
+    }
   } else {
+    if (!(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
     const priorBurnTx = await db.get(
       `SELECT amount FROM ${p}token_transactions WHERE user_id = :uid AND tx_type = 'account_deletion_burn' ORDER BY id DESC LIMIT 1`,
       { ":uid": uid }
@@ -363,7 +637,9 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     const res = await db.run(
       `INSERT OR IGNORE INTO ${p}token_transactions_archive
        (original_tx_id, account_tombstone_id, amount, tx_type, source, status, description, ref_id, metadata, original_created_at, archived_at)
-       VALUES (:origId, :tomb, :amt, :type, :src, :st, :desc, :ref, :meta, :origCreated, unixepoch())`,
+       SELECT :origId, :tomb, :amt, :type, :src, :st, :desc, :ref, :meta, :origCreated, :nowSec
+       FROM (SELECT 1)
+       WHERE ${activeClaimOwnershipFenceSql}`,
       {
         ":origId": tx.id,
         ":tomb": tombstoneId,
@@ -375,9 +651,17 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
         ":ref": tx.ref_id,
         ":meta": JSON.stringify({ scrubbed: true }),
         ":origCreated": tx.created_at,
+        ...claimBindParams,
       }
     );
-    archivedTransactions += res.rowsAffected || 0;
+    const affected = Number(res?.rowsAffected ?? res?.changes ?? 0);
+    if (affected === 0 && !(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
+    archivedTransactions += affected;
+  }
+  if (!(await isClaimStillOwned())) {
+    return buildClaimLostResult();
   }
   if (archivedTransactions === 0 && userTxs.length > 0) {
     const existingArch = await db.get(
@@ -390,19 +674,83 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     throw new Error("CASCADE_INTERRUPTED_AT_archive_ledger");
   }
 
-  // Step 7: Delete token_balances row (permitted because balance === 0, ledger sum === 0, and deleted_users tombstone exists)
-  await db.run(`DELETE FROM ${p}token_balances WHERE user_id = :uid`, { ":uid": uid });
+  // Step 7: Delete token_balances row (guarded against active ledger maintenance lock and claim ownership)
+  const delBalRes = await db.run(
+    `DELETE FROM ${p}token_balances
+     WHERE user_id = :uid
+       AND NOT ${activeEtlLockExistsSql}
+       AND ${activeClaimOwnershipFenceSql}`,
+    { ":uid": uid, ...claimBindParams }
+  );
+  if (!delBalRes || (delBalRes.rowsAffected || delBalRes.changes || 0) === 0) {
+    const remainingBal = await db.get(
+      `SELECT user_id FROM ${p}token_balances WHERE user_id = :uid`,
+      { ":uid": uid }
+    );
+    if (remainingBal) {
+      const activeLock = await db.get(
+        `SELECT id, title FROM ${p}app_content l
+         WHERE l.id = 'ledger_maintenance_lock'
+           AND UPPER(l.title) = 'LOCKED'
+           AND (
+             json_valid(l.sections) = 0
+             OR json_extract(l.sections, '$.expires_at') IS NULL
+             OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :nowSec
+           )`,
+        { ":nowSec": deletionEpoch }
+      );
+      if (activeLock) {
+        return {
+          ok: false,
+          reason: "LEDGER_MAINTENANCE_LOCKED",
+          code: "LEDGER_MAINTENANCE_LOCKED",
+          message: "Financial and account deletion operations are suspended during active maintenance",
+        };
+      }
+    }
+    if (!(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
+  }
   if (failAfterStep === "delete_balance_row") {
     throw new Error("CASCADE_INTERRUPTED_AT_delete_balance_row");
   }
 
-  // Step 8: Delete parent user record
-  const userDel = await db.run(`DELETE FROM ${p}users WHERE telegram_id = :uid`, { ":uid": uid });
+  // Step 8: Delete parent user record (fenced by claim ownership, generation, and lease)
+  const userDel = await db.run(
+    `DELETE FROM ${p}users
+     WHERE telegram_id = :uid
+       AND ${activeClaimOwnershipFenceSql}`,
+    { ":uid": uid, ...claimBindParams }
+  );
+  if (Number(userDel?.rowsAffected ?? userDel?.changes ?? 0) === 0 && !(await isClaimStillOwned())) {
+    return buildClaimLostResult();
+  }
+
+  // Step 9: Mark deletion claim COMPLETED and release active lease
+  const completeRes = await db.run(
+    `UPDATE ${p}app_content
+     SET title = 'COMPLETED',
+         sections = json_set(sections, '$.state', 'COMPLETED', '$.lease_until', :nowSec),
+         updated_at = :nowSec
+     WHERE id = :claimId
+       AND UPPER(title) = 'LOCKED'
+       AND json_valid(sections) = 1
+       AND json_extract(sections, '$.owner') = :owner
+       AND CAST(json_extract(sections, '$.generation') AS INTEGER) = :gen
+       AND CAST(json_extract(sections, '$.lease_until') AS INTEGER) > :nowSec`,
+    claimBindParams
+  );
+  if (Number(completeRes?.rowsAffected ?? completeRes?.changes ?? 0) === 0) {
+    return buildClaimLostResult();
+  }
 
   return {
     ok: true,
     resumedFromTombstone: !user && Boolean(existingTombstone),
     telegramId: uid,
+    claimOwner,
+    claimGeneration,
     burnedBalance,
     archivedTransactions,
     deletedUserRows: userDel.rowsAffected || 0,
