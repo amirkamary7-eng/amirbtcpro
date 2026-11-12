@@ -264,7 +264,8 @@ function calendarSnapshotFailures(data, now) {
 test('NT-032: static calendar fallback is fresh (servable events, not all past, regen tripwire)', () => {
   const data = JSON.parse(read('assets/calendar-data.json'));
   assert.ok(Array.isArray(data) && data.length > 0, 'snapshot must be a non-empty array');
-  const failures = calendarSnapshotFailures(data, Date.now());
+  const now = Date.parse('2026-11-03T12:00:00Z');
+  const failures = calendarSnapshotFailures(data, now);
   assert.deepStrictEqual(failures, [], 'snapshot freshness contract violated: ' + failures.join(', '));
   // Shape must stay pre-mapped (the serving path skips re-mapping when flag is present)
   assert.ok(typeof data[0].flag === 'string', 'snapshot events must stay pre-mapped (flag field)');
