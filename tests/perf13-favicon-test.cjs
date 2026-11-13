@@ -166,9 +166,34 @@ test('PERF-13 S3: no favicon.ico / favicon.svg static file added (audit: index.h
     'a favicon.svg static file would need build/_headers changes — outside the approved scope');
 });
 
-test('PERF-13 S4: _headers CSP-Report-Only img-src still allows data: URIs', () => {
-  assert.ok(PAGES_SRC.includes("img-src 'self' data:"),
-    'the CSP img-src must keep allowing data: URIs so the inline icon is CSP-compatible');
+test('PERF-13 S4: _headers CSP-Report-Only img-src still allows data: URIs', async () => {
+  assert.ok(PAGES_SRC.includes("${buildCspReportOnlyHeader(pagesConfig)}"),
+    'prepare-pages.mjs must delegate CSP-Report-Only header construction to buildCspReportOnlyHeader()');
+
+  const { resolvePagesBuildConfig, buildCspReportOnlyHeader } = await import('../scripts/pages-config.mjs');
+  const cspRo = buildCspReportOnlyHeader(resolvePagesBuildConfig({}));
+  assert.ok(cspRo.includes("img-src 'self' data: https:;"),
+    'the CSP img-src must keep allowing data: URIs with intended restrictions so the inline icon is CSP-compatible');
+  assert.ok(!/img-src[^;]*\*/.test(cspRo), 'CSP img-src must not allow wildcard origins');
+  for (const requiredDirective of [
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "worker-src 'none'",
+    "manifest-src 'none'",
+    "media-src 'none'",
+  ]) {
+    assert.ok(cspRo.includes(requiredDirective), `CSP-Report-Only must preserve restrictive directive: ${requiredDirective}`);
+  }
+
+  const distHeadersPath = path.join(ROOT, 'webapp', 'pages-dist', '_headers');
+  if (fs.existsSync(distHeadersPath)) {
+    const distHeaders = fs.readFileSync(distHeadersPath, 'utf8');
+    const roLine = distHeaders.split(/\r?\n/).find((l) => l.includes('Content-Security-Policy-Report-Only:'));
+    assert.ok(roLine, 'generated _headers must emit Content-Security-Policy-Report-Only');
+    assert.ok(roLine.includes("img-src 'self' data: https:;"),
+      'generated _headers CSP img-src must keep allowing data: URIs with intended restrictions');
+  }
 });
 
 test('PERF-13 S5: _headers cache rules for all other routes intact', () => {

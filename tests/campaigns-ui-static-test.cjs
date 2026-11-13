@@ -17,7 +17,7 @@
  *   3. The two EXISTING hero slides are preserved byte-for-byte
  *      at the contract level: slide 0 → banner-premium.webp +
  *      MembershipApp.open(); slide 1 → banner-channel.webp +
- *      t.me/amir_btc_2024 link (no regression on the current
+ *      safe openOfficialChannel handler without hardcoded Prod link (no regression on the current
  *      banners' appearance or behavior).
  *   4. Slider behavior is preserved: app.js still discovers slides
  *      dynamically (querySelectorAll('.hero-slide')) and dashboard.css
@@ -168,12 +168,13 @@ test('index.html: existing slide 0 (premium) preserved', () => {
   assert.match(slide0, /data-i18n="premium_activate"/, 'slide 0 CTA keeps its i18n key');
 });
 
-test('index.html: existing slide 1 (channel) preserved', () => {
-  const slide1 = HTML.match(/<div class="hero-slide" data-slide="1"[\s\S]*?<\/div>\s*<\/div>/)?.[0] || '';
+test('index.html: existing slide 1 (channel) preserved without hardcoded Production link', () => {
+  const slide1 = HTML.match(/<div class="hero-slide[^"]*" data-slide="1"[\s\S]*?<\/div>/)?.[0] || '';
   assert.ok(slide1, 'slide 1 block must exist');
   assert.match(slide1, /assets\/banner-channel\.webp/, 'slide 1 keeps banner-channel.webp');
   assert.match(slide1, /hero-slide-img hero-slide-img--cover/, 'slide 1 keeps its original img class');
-  assert.match(slide1, /t\.me\/amir_btc_2024/, 'slide 1 keeps the channel link');
+  assert.doesNotMatch(slide1, /amir_btc_2024/i, 'slide 1 must not hardcode Production channel link');
+  assert.match(slide1, /openOfficialChannel\(\)/, 'slide 1 delegates safely to openOfficialChannel()');
   assert.match(slide1, /data-i18n="join_channel"/, 'slide 1 CTA keeps its i18n key');
 });
 

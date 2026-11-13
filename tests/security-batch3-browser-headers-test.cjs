@@ -340,17 +340,35 @@ test('B3-SRC-12: CSP-Report-Only carries the full policy minimums (HD-1)', () =>
   }
 });
 
-test('B3-SRC-13: CSP-RO connect-src is WORKER_API_URL-aware (effectiveWorkerApiOrigin)', () => {
-  assert.ok(/function\s+effectiveWorkerApiOrigin\s*\(/.test(PREPARE_SRC), 'helper must exist');
+test('B3-SRC-13: Telegram-only CSP-RO connect-src excludes implicit Production and .workers.dev origins', () => {
+  assert.ok(/resolvePagesBuildConfig/.test(PREPARE_SRC), 'build script must use resolvePagesBuildConfig from pages-config.mjs');
+  assert.ok(!PREPARE_SRC.includes('amir-btc-assistant-api-production'), 'build script must not hardcode Production Worker fallback');
+  assert.ok(!PREPARE_SRC.includes('api.amirbtc.com'), 'build script must not hardcode Production API host');
   const ro = headerValue('Content-Security-Policy-Report-Only');
   const connect = ro.split('connect-src ')[1].split(';')[0];
+  assert.ok(connect.includes("'self'"), 'self origin must remain allowed');
   assert.ok(connect.includes('https://scanner.tradingview.com'), 'TradingView scanner allowed');
-  assert.ok(/https:\/\/[a-z0-9.-]+\.workers\.dev/.test(connect), 'a concrete worker origin (no env → hardcoded default)');
+  assert.ok(!/\.workers\.dev/.test(connect), 'no implicit .workers.dev origin when WORKER_API_URL is unset');
+  assert.ok(!connect.includes('amir-btc-assistant-api-production'), 'no Production Worker origin in CSP-RO');
+  assert.ok(!connect.includes('api.amirbtc.com'), 'no Production API origin in CSP-RO');
 });
 
-test('B3-SRC-14: prepare-pages build script uses effectiveWorkerApiOrigin() in the CSP-RO line', () => {
+test('B3-SRC-14: prepare-pages delegates CSP-RO construction to pages-config and supports explicit staging config fail-closed', async () => {
   const idx = PREPARE_SRC.indexOf('Content-Security-Policy-Report-Only:');
   assert.ok(idx > -1, 'CSP-RO line must exist in the build script');
   const line = PREPARE_SRC.slice(idx, idx + 400);
-  assert.ok(line.includes('${effectiveWorkerApiOrigin()}'), 'worker origin must come from the helper');
+  assert.ok(line.includes('${buildCspReportOnlyHeader(pagesConfig)}'), 'CSP-RO header must come from buildCspReportOnlyHeader(pagesConfig)');
+
+  const pagesCfg = await import('../scripts/pages-config.mjs');
+  const stagingCfg = pagesCfg.resolvePagesBuildConfig({
+    WORKER_API_URL: 'https://amir-btc-assistant-api-staging.amirkamari9939.workers.dev',
+  });
+  const stagingRo = pagesCfg.buildCspReportOnlyHeader(stagingCfg);
+  assert.ok(stagingRo.includes("object-src 'none'") && stagingRo.includes("worker-src 'none'"));
+  assert.ok(stagingRo.includes("connect-src 'self' https://amir-btc-assistant-api-staging.amirkamari9939.workers.dev https://scanner.tradingview.com"));
+
+  assert.throws(
+    () => pagesCfg.resolvePagesBuildConfig({ WORKER_API_URL: 'https://amir-btc-assistant-api-production.amirkamari9939.workers.dev' }),
+    /FORBIDDEN_PRODUCTION_WORKER_API_URL/,
+  );
 });
