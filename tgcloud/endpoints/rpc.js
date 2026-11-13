@@ -24,6 +24,10 @@ import {
   createTelegramServerlessApp,
   TRUSTED_PLATFORM_AUTH_SYMBOL,
 } from "../lib/router.js";
+import {
+  resolveStagingConfig,
+  getDefaultStagingConfig,
+} from "../lib/staging-config.js";
 
 export const MAX_RPC_BODY_BYTES = 262144; // 256 KB
 
@@ -348,6 +352,7 @@ export function createRpcEndpointHandler(options = {}) {
   let cachedDbRef = null;
   let cachedPrefix = null;
   let cachedApiRef = null;
+  let cachedConfigKey = null;
 
   function getServerlessApp(runtimeCtx) {
     const effectiveDb = options.rawDb || runtimeCtx?.db || nativeDb;
@@ -357,28 +362,40 @@ export function createRpcEndpointHandler(options = {}) {
       (typeof nativeFetch === "function" ? nativeFetch : typeof fetch !== "undefined" ? fetch : null);
     const effectiveApi = options.apiClient || runtimeCtx?.api || nativeApi || null;
     const effectivePrefix = options.prefix ?? runtimeCtx?.prefix ?? "";
+    const resolvedConfig = resolveStagingConfig(options, runtimeCtx);
+    const configKey = JSON.stringify([
+      resolvedConfig.telegramAppId,
+      resolvedConfig.webAppUrl,
+      resolvedConfig.requiredChannel,
+      resolvedConfig.botUsername,
+      resolvedConfig.cloudflareBaseUrl,
+    ]);
 
     if (
       !cachedApp ||
       cachedDbRef !== effectiveDb ||
       cachedPrefix !== effectivePrefix ||
-      cachedApiRef !== effectiveApi
+      cachedApiRef !== effectiveApi ||
+      cachedConfigKey !== configKey
     ) {
       cachedApp = createTelegramServerlessApp({
         rawDb: effectiveDb,
         prefix: effectivePrefix,
         adminTelegramIds: options.adminTelegramIds || [],
-        cloudflareBaseUrl: options.cloudflareBaseUrl || "https://api.amirbtc.com",
+        cloudflareBaseUrl: resolvedConfig.cloudflareBaseUrl,
         fetchImpl: effectiveFetch,
         apiClient: effectiveApi,
         maxWatchlist: options.maxWatchlist || 50,
-        requiredChannel: options.requiredChannel || "@amir_BTC_2024",
-        webAppUrl: options.webAppUrl || "https://app8755978320.tgcloud.ai/",
+        requiredChannel: resolvedConfig.requiredChannel,
+        botUsername: resolvedConfig.botUsername,
+        webAppUrl: resolvedConfig.webAppUrl,
+        telegramAppId: resolvedConfig.telegramAppId,
         nowMs: options.nowMs || null,
       });
       cachedDbRef = effectiveDb;
       cachedPrefix = effectivePrefix;
       cachedApiRef = effectiveApi;
+      cachedConfigKey = configKey;
     }
     return cachedApp;
   }
@@ -468,7 +485,7 @@ export function createRpcEndpointHandler(options = {}) {
   };
 }
 
-const defaultRpcHandler = createRpcEndpointHandler();
+const defaultRpcHandler = createRpcEndpointHandler(getDefaultStagingConfig());
 
 export default async function (input, ctx) {
   return await defaultRpcHandler(input, ctx);

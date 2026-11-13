@@ -20,6 +20,7 @@ import {
 import { createSqliteQueryBridge } from "./sql-adapter.js";
 import { createCloudflareBridge } from "./cloudflare-bridge.js";
 import { createCoreEndpointHandlers } from "./core-endpoints.js";
+import { resolveStagingConfig } from "./staging-config.js";
 
 const CORS_HEADERS = Object.freeze({
   "Access-Control-Allow-Origin": "*",
@@ -205,12 +206,14 @@ export function createTelegramServerlessApp({
   rawDb,
   prefix = "",
   adminTelegramIds = [],
-  cloudflareBaseUrl = "https://api.amirbtc.com",
+  cloudflareBaseUrl,
   fetchImpl = null,
   apiClient = null,
   maxWatchlist = 50,
-  requiredChannel = "@amir_BTC_2024",
-  webAppUrl = "https://app8755978320.tgcloud.ai/",
+  requiredChannel,
+  botUsername,
+  webAppUrl,
+  telegramAppId,
   nowMs = null,
 }) {
   if (!rawDb || typeof rawDb !== "object") {
@@ -225,11 +228,19 @@ export function createTelegramServerlessApp({
   const publicDb = privilegedGateway.getPublicDb();
   assertPublicDbProxyEnforced(publicDb, "createTelegramServerlessApp.init");
 
+  const stagingConfig = resolveStagingConfig({
+    cloudflareBaseUrl,
+    requiredChannel,
+    botUsername,
+    webAppUrl,
+    telegramAppId,
+  });
+
   const sqlBridge = createSqliteQueryBridge(publicDb);
   const cloudflareBridge = createCloudflareBridge({
     privilegedGateway,
     publicDb,
-    cloudflareBaseUrl,
+    cloudflareBaseUrl: stagingConfig.cloudflareBaseUrl,
     fetchImpl: fetchImpl || (typeof fetch !== "undefined" ? fetch : null),
     prefix: p,
   });
@@ -240,8 +251,10 @@ export function createTelegramServerlessApp({
     apiClient,
     prefix: p,
     maxWatchlist,
-    requiredChannel,
-    webAppUrl,
+    requiredChannel: stagingConfig.requiredChannel,
+    botUsername: stagingConfig.botUsername,
+    webAppUrl: stagingConfig.webAppUrl,
+    telegramAppId: stagingConfig.telegramAppId,
     nowMs,
   });
 

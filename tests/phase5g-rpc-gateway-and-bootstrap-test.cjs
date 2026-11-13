@@ -654,7 +654,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     }
   });
 
-  it("13. [CRIT-01 + HIGH-01] Channel membership verification: rejects client channel_joined/simulate_join, verifies via getChatMember on @amir_BTC_2024, awards 50 AB referral once, and returns both joined & channel_joined", async () => {
+  it("13. [CRIT-01 + HIGH-01] Channel membership verification: rejects client channel_joined/simulate_join, verifies via getChatMember on explicit test requiredChannel, awards 50 AB referral once, and returns both joined & channel_joined", async () => {
     const sqlite = new DatabaseSync(":memory:");
     const rawDb = createSqliteSdkAdapter(sqlite);
     const { migrateUp } = await import("../tgcloud/lib/migration-runner.js");
@@ -672,7 +672,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
       },
     };
 
-    const rpcHandler = createRpcEndpointHandler({ rawDb, apiClient: mockApiClient });
+    const rpcHandler = createRpcEndpointHandler({ rawDb, apiClient: mockApiClient, requiredChannel: "@test_channel" });
     const nowSec = Math.floor(Date.now() / 1000);
 
     const inviterInitData = {
@@ -704,7 +704,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(spoofBodyRes.status, 200);
     assert.strictEqual(spoofBodyRes.body.joined, false);
     assert.strictEqual(spoofBodyRes.body.channel_joined, false);
-    assert.strictEqual(spoofBodyRes.body.required_channel, "@amir_BTC_2024");
+    assert.strictEqual(spoofBodyRes.body.required_channel, "@test_channel");
     assert.strictEqual((await getBalance(rawDb, "100001")).balance, 0);
 
     // (2) Spoofing simulate_join=1 in query string or input.query when getChatMember says "left" MUST NOT verify or pay referral
@@ -728,6 +728,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     const directApp = (await import("../tgcloud/lib/router.js")).createTelegramServerlessApp({
       rawDb,
       apiClient: mockApiClient,
+      requiredChannel: "@test_channel",
     });
     const { TRUSTED_PLATFORM_AUTH_SYMBOL } = await import("../tgcloud/lib/router.js");
     const directRes = await directApp.handleRequest({
@@ -751,8 +752,8 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(verifiedJoinRes.status, 200);
     assert.strictEqual(verifiedJoinRes.body.joined, true);
     assert.strictEqual(verifiedJoinRes.body.channel_joined, true);
-    assert.strictEqual(verifiedJoinRes.body.required_channel, "@amir_BTC_2024");
-    assert.strictEqual(getChatMemberCalls[getChatMemberCalls.length - 1].chat_id, "@amir_BTC_2024");
+    assert.strictEqual(verifiedJoinRes.body.required_channel, "@test_channel");
+    assert.strictEqual(getChatMemberCalls[getChatMemberCalls.length - 1].chat_id, "@test_channel");
     assert.strictEqual(getChatMemberCalls[getChatMemberCalls.length - 1].user_id, 100002);
 
     const inviteeDbAfter = await rawDb.get(`SELECT channel_joined FROM users WHERE telegram_id = '100002'`);
@@ -1455,7 +1456,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
         return { status: "member" };
       },
     };
-    const rpcHandler = createRpcEndpointHandler({ rawDb, apiClient: mockApiClient });
+    const rpcHandler = createRpcEndpointHandler({ rawDb, apiClient: mockApiClient, requiredChannel: "@test_channel" });
     const nowSec = Math.floor(Date.now() / 1000);
 
     const inviterInit = {
@@ -1560,7 +1561,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     };
 
     // (1) Missing apiClient -> returns 503 MEMBERSHIP_VERIFICATION_UNAVAILABLE, joined: false, zero referral payout
-    const rpcNoApi = createRpcEndpointHandler({ rawDb, apiClient: null });
+    const rpcNoApi = createRpcEndpointHandler({ rawDb, apiClient: null, requiredChannel: "@test_channel" });
     await rpcNoApi({ method: "POST", path: "/api/users/bootstrap", body: {} }, { initData: inviterInit });
     await rpcNoApi({ method: "POST", path: "/api/users/bootstrap", body: {} }, { initData: inviteeInit });
 
@@ -1590,7 +1591,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
         return null;
       },
     };
-    const rpcDynamic = createRpcEndpointHandler({ rawDb, apiClient: dynamicApiClient });
+    const rpcDynamic = createRpcEndpointHandler({ rawDb, apiClient: dynamicApiClient, requiredChannel: "@test_channel" });
 
     const errorRes = await rpcDynamic(
       { method: "GET", path: "/api/check-join" },

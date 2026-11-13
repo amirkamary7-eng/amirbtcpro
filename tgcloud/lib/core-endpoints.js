@@ -10,6 +10,7 @@
 // ============================================================================
 
 import { assertPublicDbProxyEnforced } from "./security-boundary.js";
+import { resolveStagingConfig, buildChannelJoinUrl } from "./staging-config.js";
 import {
   getBalance,
   creditTokens,
@@ -276,11 +277,23 @@ export function createCoreEndpointHandlers({
   apiClient = null,
   prefix = "",
   maxWatchlist = 50,
-  requiredChannel = "@amir_BTC_2024",
-  webAppUrl = "https://app8755978320.tgcloud.ai/",
+  requiredChannel,
+  botUsername,
+  webAppUrl,
+  telegramAppId,
   nowMs: configuredNowMs = null,
 }) {
   const p = prefix || "";
+  const stagingConfig = resolveStagingConfig({
+    requiredChannel,
+    botUsername,
+    webAppUrl,
+    telegramAppId,
+  });
+  const targetChannel = stagingConfig.requiredChannel;
+  const cleanBotUsername = stagingConfig.botUsername;
+  const targetWebAppUrl = stagingConfig.webAppUrl;
+  const targetAppId = stagingConfig.telegramAppId;
 
   function resolveCurrentMs(ctx) {
     if (ctx && Number.isFinite(Number(ctx.nowMs)) && Number(ctx.nowMs) > 0) {
@@ -791,6 +804,10 @@ export function createCoreEndpointHandlers({
       is_premium: isPremium,
       wallet_balance: walletBalance,
       wallet_changed: false,
+      telegram_app_id: targetAppId || null,
+      web_app_url: targetWebAppUrl || null,
+      bot_username: cleanBotUsername || null,
+      required_channel: targetChannel || null,
       ...extra,
     };
   }
@@ -813,6 +830,8 @@ export function createCoreEndpointHandlers({
       return ctx.json({
         status: "ok",
         runtime: "telegram-serverless",
+        telegram_app_id: targetAppId || null,
+        web_app_url: targetWebAppUrl || null,
         bot_configured: Boolean(botConfigured),
         database_ready: Number(probe?.ready) === 1,
         redis_ready: true,
@@ -843,27 +862,45 @@ export function createCoreEndpointHandlers({
       if (text.startsWith("/start")) {
         const parts = text.split(/\s+/);
         const startPayload = parts[1] || "";
-        const joined = Number(userRow?.channel_joined || 0) === 1;
+        // Fail closed: if requiredChannel is not configured, DB channel_joined = 1 cannot claim membership
+        const joined = Boolean(targetChannel) && Number(userRow?.channel_joined || 0) === 1;
+        const joinUrl = buildChannelJoinUrl(targetChannel);
 
         const notificationPayload = joined
           ? {
               type: "bot_welcome",
               chat_id: uid,
               text: "به دستیار هوشمند AmirBTC خوش آمدید! برای ورود روی دکمه زیر بزنید.",
-              reply_markup: {
-                inline_keyboard: [[{ text: "ورود به مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
-              },
+              ...(targetWebAppUrl
+                ? {
+                    reply_markup: {
+                      inline_keyboard: [[{ text: "ورود به مینی‌اپ AmirBTC", web_app: { url: targetWebAppUrl } }]],
+                    },
+                  }
+                : {}),
             }
-          : {
-              type: "bot_mandatory_join",
-              chat_id: uid,
-              text: `برای استفاده از AmirBTC ابتدا در کانال رسمی ${requiredChannel} عضو شوید.`,
-              reply_markup: {
-                inline_keyboard: [
-                  [{ text: "عضویت در کانال", url: `https://t.me/${requiredChannel.replace(/^@/, "")}` }],
-                ],
-              },
-            };
+          : targetChannel
+            ? {
+                type: "bot_mandatory_join",
+                chat_id: uid,
+                text: joinUrl
+                  ? `برای استفاده از AmirBTC ابتدا در کانال رسمی ${targetChannel} عضو شوید.`
+                  : "برای استفاده از AmirBTC ابتدا در کانال رسمی عضو شوید.",
+                ...(joinUrl
+                  ? {
+                      reply_markup: {
+                        inline_keyboard: [
+                          [{ text: "عضویت در کانال", url: joinUrl }],
+                        ],
+                      },
+                    }
+                  : {}),
+              }
+            : {
+                type: "bot_mandatory_join_unconfigured",
+                chat_id: uid,
+                text: "⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است و بررسی عضویت در دسترس نیست.",
+              };
 
         const queued = await enqueueNotification(
           ctx.db,
@@ -1032,9 +1069,21 @@ export function createCoreEndpointHandlers({
       const uid = String(ctx.user.id);
       await ensureUserRecord(ctx.db, ctx.user);
 
-      const targetChannel = requiredChannel.startsWith("@")
-        ? requiredChannel
-        : `@${requiredChannel}`;
+      if (!targetChannel) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "CHANNEL_VERIFICATION_DISABLED",
+            message: "Required channel is not configured for this environment",
+            channel_joined: false,
+            joined: false,
+            verified: false,
+            from_db: false,
+            required_channel: null,
+          },
+          503
+        );
+      }
 
       const existingRow = await ctx.db.get(
         `SELECT channel_joined FROM ${p}users WHERE telegram_id = :uid`,

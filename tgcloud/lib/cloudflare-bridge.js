@@ -15,11 +15,16 @@
 // ============================================================================
 
 import { assertPublicDbProxyEnforced } from "./security-boundary.js";
+import { validateCloudflareBaseUrl as validateStagingCloudflareBaseUrl } from "./staging-config.js";
+
+export function validateCloudflareBaseUrl(rawUrl) {
+  return validateStagingCloudflareBaseUrl(rawUrl);
+}
 
 export function createCloudflareBridge({
   privilegedGateway,
   publicDb,
-  cloudflareBaseUrl = "https://api.amirbtc.com",
+  cloudflareBaseUrl = null,
   fetchImpl = null,
   prefix = "",
 }) {
@@ -29,9 +34,17 @@ export function createCloudflareBridge({
   }
 
   const p = prefix || "";
+  const validatedBaseUrl = validateCloudflareBaseUrl(cloudflareBaseUrl);
   const effectiveFetch = fetchImpl || (typeof fetch !== "undefined" ? fetch : null);
 
   async function callCloudflareS2s({ method = "POST", path, action, payload = null, timeoutMs = 8000 }) {
+    if (!validatedBaseUrl) {
+      return {
+        ok: false,
+        status: 503,
+        data: { code: "CLOUDFLARE_S2S_DISABLED", message: "Cloudflare S2S base URL is not configured" },
+      };
+    }
     if (typeof effectiveFetch !== "function") {
       return {
         ok: false,
@@ -58,7 +71,7 @@ export function createCloudflareBridge({
     }
 
     try {
-      const targetUrl = `${cloudflareBaseUrl.replace(/\/+$/, "")}${path}`;
+      const targetUrl = `${validatedBaseUrl}${path}`;
       const res = await effectiveFetch(targetUrl, {
         method: normalizedMethod,
         headers: {
@@ -90,7 +103,7 @@ export function createCloudflareBridge({
     assertPublicDbProxyEnforced(publicDb, "cloudflareBridge.getFarsiNews");
     const safeLimit = Math.max(1, Math.min(50, Number(limit) || 20));
 
-    if (refreshFromCloudflare && typeof effectiveFetch === "function") {
+    if (refreshFromCloudflare && validatedBaseUrl && typeof effectiveFetch === "function") {
       try {
         const remote = await callCloudflareS2s({
           method: "GET",

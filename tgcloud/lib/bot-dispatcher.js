@@ -11,14 +11,22 @@
 import { db as nativeDb } from "sdk/db";
 import { api as nativeApi } from "sdk/api";
 import { computeSha256Hex } from "./cascades.js";
+import {
+  DEFAULT_REQUIRED_CHANNEL as STAGING_DEFAULT_REQUIRED_CHANNEL,
+  TELEGRAM_TEST_WEBAPP_URL,
+  normalizeRequiredChannelHandle as normalizeStagingChannelHandle,
+  buildChannelJoinUrl,
+  validateWebAppUrl,
+  resolveStagingConfig,
+} from "./staging-config.js";
 
 export const DEFAULT_LEASE_TIMEOUT_SECONDS = 300;
 export const DEFAULT_MAX_UPDATE_ATTEMPTS = 3;
 export const DEFAULT_SWEEP_BATCH_LIMIT = 25;
 export const MAX_SAFE_RETRY_AFTER_SECONDS = 31536000;
 export const RATE_LIMIT_RETRY_AFTER_PREFIX = "TELEGRAM_API_RATE_LIMIT:429:retry_after=";
-export const DEFAULT_REQUIRED_CHANNEL = "@amir_BTC_2024";
-export const DEFAULT_WEBAPP_URL = "https://app8755978320.tgcloud.ai/";
+export const DEFAULT_REQUIRED_CHANNEL = STAGING_DEFAULT_REQUIRED_CHANNEL;
+export const DEFAULT_WEBAPP_URL = TELEGRAM_TEST_WEBAPP_URL;
 export const DEFAULT_MENU_BUTTON_TEXT = "OPEN App";
 
 const AMBIGUOUS_ERROR_PREFIX = "AMBIGUOUS_TELEGRAM_DELIVERY:";
@@ -1554,22 +1562,25 @@ async function handleAdminRecoverUpdateCommand({
  * Normalizes a required Telegram channel identifier to `@username` (or numeric chat_id).
  */
 export function normalizeRequiredChannelHandle(requiredChannel = DEFAULT_REQUIRED_CHANNEL) {
-  const raw = String(requiredChannel || DEFAULT_REQUIRED_CHANNEL).trim();
-  if (!raw) return DEFAULT_REQUIRED_CHANNEL;
-  if (/^-?\d+$/.test(raw)) return raw;
-  return raw.startsWith("@") ? raw : `@${raw}`;
+  return normalizeStagingChannelHandle(requiredChannel);
 }
 
 /**
  * Builds the mandatory channel join-gate inline keyboard (`https://t.me/<channel>` + `check_join`).
+ * Returns null if no valid required channel is configured.
+ * Numeric chat IDs never produce invalid `https://t.me/-100...` links.
  */
 export function buildJoinGateReplyMarkup(requiredChannel = DEFAULT_REQUIRED_CHANNEL) {
-  const cleanChannel = normalizeRequiredChannelHandle(requiredChannel).replace(/^@/, "");
+  const normalized = normalizeRequiredChannelHandle(requiredChannel);
+  if (!normalized) return null;
+  const rows = [];
+  const joinUrl = buildChannelJoinUrl(normalized);
+  if (joinUrl) {
+    rows.push([{ text: "📢 عضویت در کانال", url: joinUrl }]);
+  }
+  rows.push([{ text: "✅ عضو شدم — ورود به اپلیکیشن", callback_data: "check_join" }]);
   return {
-    inline_keyboard: [
-      [{ text: "📢 عضویت در کانال", url: `https://t.me/${cleanChannel}` }],
-      [{ text: "✅ عضو شدم — ورود به اپلیکیشن", callback_data: "check_join" }],
-    ],
+    inline_keyboard: rows,
   };
 }
 
@@ -1589,7 +1600,10 @@ export async function syncMenuButton(
   if (!apiClient || typeof apiClient.setChatMenuButton !== "function") {
     return { ok: false, skipped: true, reason: "METHOD_NOT_AVAILABLE" };
   }
-  const targetUrl = String(webAppUrl || DEFAULT_WEBAPP_URL).trim();
+  const targetUrl = validateWebAppUrl(webAppUrl);
+  if (!targetUrl) {
+    return { ok: false, skipped: true, reason: "WEBAPP_URL_NOT_CONFIGURED" };
+  }
   const buttonText = String(text || DEFAULT_MENU_BUTTON_TEXT).trim();
   const params = {
     menu_button: {
@@ -1616,32 +1630,45 @@ export async function syncMenuButton(
  * Builds the `/start` inline keyboard and message payload matching AmirBTC's contract.
  */
 export function buildStartMessageParams({ chatId, firstName, isJoined, requiredChannel, webAppUrl, startParam }) {
-  const cleanChannel = normalizeRequiredChannelHandle(requiredChannel).replace(/^@/, "");
-  let targetWebAppUrl = String(webAppUrl || DEFAULT_WEBAPP_URL);
-  if (startParam) {
+  const normalizedChannel = normalizeRequiredChannelHandle(requiredChannel);
+  const cleanChannel = normalizedChannel && normalizedChannel.startsWith("@") ? normalizedChannel.slice(1) : null;
+  const baseWebAppUrl = webAppUrl === undefined ? DEFAULT_WEBAPP_URL : validateWebAppUrl(webAppUrl);
+  let targetWebAppUrl = baseWebAppUrl;
+  if (targetWebAppUrl && startParam) {
     const sep = targetWebAppUrl.includes("?") ? "&" : "?";
     targetWebAppUrl = `${targetWebAppUrl}${sep}startapp=${encodeURIComponent(startParam)}`;
   }
 
   if (!isJoined) {
+    if (!normalizedChannel) {
+      return {
+        chat_id: chatId,
+        text: "👋 به دستیار هوشمند امیر بی‌تی‌سی خوش آمدید!\n\n⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است و بررسی عضویت در دسترس نیست.",
+      };
+    }
     return {
       chat_id: chatId,
-      text: `👋 به دستیار هوشمند امیر بی‌تی‌سی خوش آمدید!\n\n📌 برای استفاده از امکانات برنامه، ابتدا در کانال رسمی @${cleanChannel} عضو شوید.`,
-      reply_markup: buildJoinGateReplyMarkup(requiredChannel),
+      text: cleanChannel
+        ? `👋 به دستیار هوشمند امیر بی‌تی‌سی خوش آمدید!\n\n📌 برای استفاده از امکانات برنامه، ابتدا در کانال رسمی @${cleanChannel} عضو شوید.`
+        : "👋 به دستیار هوشمند امیر بی‌تی‌سی خوش آمدید!\n\n📌 برای استفاده از امکانات برنامه، ابتدا در کانال رسمی عضو شوید.",
+      reply_markup: buildJoinGateReplyMarkup(normalizedChannel),
     };
   }
+
+  const inlineKeyboard = [];
+  if (targetWebAppUrl) {
+    inlineKeyboard.push([{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: targetWebAppUrl } }]);
+  }
+  inlineKeyboard.push([
+    { text: "📊 واچ‌لیست بازار", callback_data: "nav_watchlist" },
+    { text: "🎁 پاداش روزانه", callback_data: "nav_checkin" },
+  ]);
 
   return {
     chat_id: chatId,
     text: `👋 سلام ${firstName || "تریدر عزیز"}! به دستیار هوشمند AmirBTC خوش آمدید.\n\n🚀 برای شروع، مینی‌اپ را باز کنید:`,
     reply_markup: {
-      inline_keyboard: [
-        [{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: targetWebAppUrl } }],
-        [
-          { text: "📊 واچ‌لیست بازار", callback_data: "nav_watchlist" },
-          { text: "🎁 پاداش روزانه", callback_data: "nav_checkin" },
-        ],
-      ],
+      inline_keyboard: inlineKeyboard,
     },
   };
 }
@@ -1736,15 +1763,17 @@ async function executeClaimedUpdateLogic({
   // ── Phase B: Telegram Bot API Dispatch (`sdk/api`) ────────────────────────
   if (updateType === "message") {
     const chatId = message.chat.id;
-    const isJoined = Number(userRow?.channel_joined || 0) === 1;
-    const cleanChannel = normalizeRequiredChannelHandle(requiredChannel).replace(/^@/, "");
+    const normalizedChannel = normalizeRequiredChannelHandle(requiredChannel);
+    const cleanChannel = normalizedChannel && normalizedChannel.startsWith("@") ? normalizedChannel.slice(1) : null;
+    // Fail closed: if no valid requiredChannel is configured, DB channel_joined = 1 cannot override disabled verification
+    const isJoined = Boolean(normalizedChannel) && Number(userRow?.channel_joined || 0) === 1;
 
     if (command === "/start") {
       const msgParams = buildStartMessageParams({
         chatId,
         firstName: user.first_name,
         isJoined,
-        requiredChannel,
+        requiredChannel: normalizedChannel,
         webAppUrl,
         startParam,
       });
@@ -1761,7 +1790,7 @@ async function executeClaimedUpdateLogic({
         state,
         options,
       });
-      if (isJoined) {
+      if (isJoined && webAppUrl) {
         await syncMenuButton(apiClient, { webAppUrl });
       }
       return {
@@ -1770,6 +1799,7 @@ async function executeClaimedUpdateLogic({
         command: "/start",
         userId: user.id,
         channelJoined: isJoined,
+        ...(normalizedChannel ? {} : { disabled: true }),
         startParam,
         referralAttributed: referralResult.attributed,
       };
@@ -1789,12 +1819,22 @@ async function executeClaimedUpdateLogic({
           chat_id: chatId,
           text: isJoined
             ? "📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و ورود به مینی‌اپ\n• /help — نمایش این راهنما\n• برای دریافت پاداش روزانه و مدیریت هشدارهای قیمت از دکمه مینی‌اپ استفاده کنید."
-            : `📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و بررسی عضویت\n• /help — نمایش این راهنما\n📌 برای ورود به مینی‌اپ، ابتدا در کانال رسمی @${cleanChannel} عضو شوید.`,
-          reply_markup: isJoined
-            ? {
-                inline_keyboard: [[{ text: "🚀 ورود به مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
-              }
-            : buildJoinGateReplyMarkup(requiredChannel),
+            : normalizedChannel
+              ? (cleanChannel
+                  ? `📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و بررسی عضویت\n• /help — نمایش این راهنما\n📌 برای ورود به مینی‌اپ، ابتدا در کانال رسمی @${cleanChannel} عضو شوید.`
+                  : "📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و بررسی عضویت\n• /help — نمایش این راهنما\n📌 برای ورود به مینی‌اپ، ابتدا در کانال رسمی عضو شوید.")
+              : "📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و بررسی وضعیت\n• /help — نمایش این راهنما\n⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است.",
+          ...(isJoined
+            ? (webAppUrl
+                ? {
+                    reply_markup: {
+                      inline_keyboard: [[{ text: "🚀 ورود به مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
+                    },
+                  }
+                : {})
+            : normalizedChannel
+              ? { reply_markup: buildJoinGateReplyMarkup(normalizedChannel) }
+              : {}),
         },
         state,
         options,
@@ -1805,6 +1845,7 @@ async function executeClaimedUpdateLogic({
         command: "/help",
         userId: user.id,
         channelJoined: isJoined,
+        ...(normalizedChannel ? {} : { disabled: true }),
       };
     }
 
@@ -1821,12 +1862,22 @@ async function executeClaimedUpdateLogic({
         chat_id: chatId,
         text: isJoined
           ? "🤖 برای استفاده از امکانات دستیار هوشمند AmirBTC، از دستور /start یا دکمه زیر استفاده کنید:"
-          : `📌 برای استفاده از امکانات دستیار هوشمند AmirBTC، ابتدا در کانال رسمی @${cleanChannel} عضو شوید:`,
-        reply_markup: isJoined
-          ? {
-              inline_keyboard: [[{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
-            }
-          : buildJoinGateReplyMarkup(requiredChannel),
+          : normalizedChannel
+            ? (cleanChannel
+                ? `📌 برای استفاده از امکانات دستیار هوشمند AmirBTC، ابتدا در کانال رسمی @${cleanChannel} عضو شوید:`
+                : "📌 برای استفاده از امکانات دستیار هوشمند AmirBTC، ابتدا در کانال رسمی عضو شوید:")
+            : "⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است و بررسی عضویت در دسترس نیست.",
+        ...(isJoined
+          ? (webAppUrl
+              ? {
+                  reply_markup: {
+                    inline_keyboard: [[{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
+                  },
+                }
+              : {})
+          : normalizedChannel
+            ? { reply_markup: buildJoinGateReplyMarkup(normalizedChannel) }
+            : {}),
       },
       state,
       options,
@@ -1838,6 +1889,7 @@ async function executeClaimedUpdateLogic({
       command: "non_command_message",
       userId: user.id,
       channelJoined: isJoined,
+      ...(normalizedChannel ? {} : { disabled: true }),
     };
   }
 
@@ -1849,6 +1901,34 @@ async function executeClaimedUpdateLogic({
   const targetChannel = normalizeRequiredChannelHandle(requiredChannel);
 
   if (cbData === "check_join") {
+    // Fail closed: if no valid requiredChannel is configured, verification is always disabled regardless of DB state
+    if (!targetChannel) {
+      await invokeFencedTelegramSideEffect({
+        db,
+        apiClient,
+        p,
+        updateId,
+        claimToken,
+        nowSec,
+        leaseTimeoutSeconds,
+        method: "answerCallbackQuery",
+        params: {
+          callback_query_id: cbId,
+          text: "⚠️ بررسی عضویت در حال حاضر غیرفعال است (کانال پیکربندی نشده است).",
+          show_alert: true,
+        },
+        state,
+        options,
+      });
+      return {
+        handled: true,
+        updateType: "callback_query",
+        callbackData: cbData,
+        userId: user.id,
+        channelJoined: false,
+        disabled: true,
+      };
+    }
     let isMember = Number(userRow?.channel_joined || 0) === 1;
     if (!isMember && typeof apiClient?.getChatMember === "function") {
       let apiConfirmedMember = false;
@@ -1942,7 +2022,7 @@ async function executeClaimedUpdateLogic({
       });
 
       let editedMarkup = false;
-      if (messageId && typeof apiClient?.editMessageReplyMarkup === "function") {
+      if (messageId && typeof apiClient?.editMessageReplyMarkup === "function" && webAppUrl) {
         const editRes = await invokeFencedTelegramSideEffect({
           db,
           apiClient,
@@ -1978,16 +2058,22 @@ async function executeClaimedUpdateLogic({
           params: {
             chat_id: chatId,
             text: "✅ عضویت شما در کانال رسمی تأیید شد.",
-            reply_markup: {
-              inline_keyboard: [[{ text: "🚀 باز کردن مینی‌اپ", web_app: { url: webAppUrl } }]],
-            },
+            ...(webAppUrl
+              ? {
+                  reply_markup: {
+                    inline_keyboard: [[{ text: "🚀 باز کردن مینی‌اپ", web_app: { url: webAppUrl } }]],
+                  },
+                }
+              : {}),
           },
           state,
           options,
         });
       }
 
-      await syncMenuButton(apiClient, { webAppUrl });
+      if (webAppUrl) {
+        await syncMenuButton(apiClient, { webAppUrl });
+      }
     } else {
       await invokeFencedTelegramSideEffect({
         db,
@@ -2017,7 +2103,8 @@ async function executeClaimedUpdateLogic({
     };
   }
 
-  const isJoinedForCallback = Number(userRow?.channel_joined || 0) === 1;
+  // Fail closed: if targetChannel is not configured, pre-existing channel_joined = 1 must not override disabled verification
+  const isJoinedForCallback = Boolean(targetChannel) && Number(userRow?.channel_joined || 0) === 1;
 
   if (cbData === "nav_checkin") {
     await invokeFencedTelegramSideEffect({
@@ -2031,7 +2118,11 @@ async function executeClaimedUpdateLogic({
       method: "answerCallbackQuery",
       params: {
         callback_query_id: cbId,
-        text: isJoinedForCallback ? "🎁 بخش پاداش روزانه" : "❌ ابتدا عضو کانال رسمی شوید.",
+        text: isJoinedForCallback
+          ? "🎁 بخش پاداش روزانه"
+          : targetChannel
+            ? "❌ ابتدا عضو کانال رسمی شوید."
+            : "⚠️ بررسی عضویت در حال حاضر غیرفعال است (کانال پیکربندی نشده است).",
         show_alert: !isJoinedForCallback,
       },
       state,
@@ -2050,12 +2141,22 @@ async function executeClaimedUpdateLogic({
         chat_id: chatId,
         text: isJoinedForCallback
           ? "🎁 برای دریافت پاداش حضور روزانه (AB Token)، مینی‌اپ AmirBTC را باز کنید:"
-          : `📌 برای دسترسی به بخش پاداش روزانه، ابتدا در کانال رسمی @${targetChannel.replace(/^@/, "")} عضو شوید:`,
-        reply_markup: isJoinedForCallback
-          ? {
-              inline_keyboard: [[{ text: "💎 ورود به بخش پاداش روزانه", web_app: { url: webAppUrl } }]],
-            }
-          : buildJoinGateReplyMarkup(requiredChannel),
+          : targetChannel
+            ? (targetChannel.startsWith("@")
+                ? `📌 برای دسترسی به بخش پاداش روزانه، ابتدا در کانال رسمی @${targetChannel.slice(1)} عضو شوید:`
+                : "📌 برای دسترسی به بخش پاداش روزانه، ابتدا در کانال رسمی عضو شوید:")
+            : "⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است.",
+        ...(isJoinedForCallback
+          ? (webAppUrl
+              ? {
+                  reply_markup: {
+                    inline_keyboard: [[{ text: "💎 ورود به بخش پاداش روزانه", web_app: { url: webAppUrl } }]],
+                  },
+                }
+              : {})
+          : targetChannel
+            ? { reply_markup: buildJoinGateReplyMarkup(targetChannel) }
+            : {}),
       },
       state,
       options,
@@ -2066,6 +2167,7 @@ async function executeClaimedUpdateLogic({
       callbackData: cbData,
       userId: user.id,
       channelJoined: isJoinedForCallback,
+      ...(targetChannel ? {} : { disabled: true }),
     };
   }
 
@@ -2081,7 +2183,11 @@ async function executeClaimedUpdateLogic({
       method: "answerCallbackQuery",
       params: {
         callback_query_id: cbId,
-        text: isJoinedForCallback ? "📊 واچ‌لیست بازار" : "❌ ابتدا عضو کانال رسمی شوید.",
+        text: isJoinedForCallback
+          ? "📊 واچ‌لیست بازار"
+          : targetChannel
+            ? "❌ ابتدا عضو کانال رسمی شوید."
+            : "⚠️ بررسی عضویت در حال حاضر غیرفعال است (کانال پیکربندی نشده است).",
         show_alert: !isJoinedForCallback,
       },
       state,
@@ -2100,12 +2206,22 @@ async function executeClaimedUpdateLogic({
         chat_id: chatId,
         text: isJoinedForCallback
           ? "📊 واچ‌لیست لحظه‌ای ارزهای دیجیتال در مینی‌اپ AmirBTC فعال است:"
-          : `📌 برای مشاهده واچ‌لیست بازار، ابتدا در کانال رسمی @${targetChannel.replace(/^@/, "")} عضو شوید:`,
-        reply_markup: isJoinedForCallback
-          ? {
-              inline_keyboard: [[{ text: "📊 مشاهده واچ‌لیست", web_app: { url: webAppUrl } }]],
-            }
-          : buildJoinGateReplyMarkup(requiredChannel),
+          : targetChannel
+            ? (targetChannel.startsWith("@")
+                ? `📌 برای مشاهده واچ‌لیست بازار، ابتدا در کانال رسمی @${targetChannel.slice(1)} عضو شوید:`
+                : "📌 برای مشاهده واچ‌لیست بازار، ابتدا در کانال رسمی عضو شوید:")
+            : "⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است.",
+        ...(isJoinedForCallback
+          ? (webAppUrl
+              ? {
+                  reply_markup: {
+                    inline_keyboard: [[{ text: "📊 مشاهده واچ‌لیست", web_app: { url: webAppUrl } }]],
+                  },
+                }
+              : {})
+          : targetChannel
+            ? { reply_markup: buildJoinGateReplyMarkup(targetChannel) }
+            : {}),
       },
       state,
       options,
@@ -2116,6 +2232,7 @@ async function executeClaimedUpdateLogic({
       callbackData: cbData,
       userId: user.id,
       channelJoined: isJoinedForCallback,
+      ...(targetChannel ? {} : { disabled: true }),
     };
   }
 
@@ -2162,8 +2279,9 @@ export async function dispatchTelegramUpdate(payload, ctx = {}, options = {}) {
       : ctx?.nowSec !== undefined
         ? Number(ctx.nowSec)
         : Math.floor(Date.now() / 1000);
-  const requiredChannel = options.requiredChannel || ctx?.requiredChannel || DEFAULT_REQUIRED_CHANNEL;
-  const webAppUrl = options.webAppUrl || ctx?.webAppUrl || DEFAULT_WEBAPP_URL;
+  const stagingConfig = resolveStagingConfig(options, ctx);
+  const requiredChannel = stagingConfig.requiredChannel;
+  const webAppUrl = stagingConfig.webAppUrl;
   const expectedType = options.expectedType || null;
 
   if (!Number.isSafeInteger(nowSec) || nowSec <= 0) {
