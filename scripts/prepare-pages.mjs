@@ -9,6 +9,11 @@ import { fileURLToPath } from 'node:url';
 // of window.* properties), so all global function names referenced by inline HTML
 // event handlers (onclick="toggleNotificationPanel()", etc.) remain callable.
 import esbuild from 'esbuild';
+import {
+  resolvePagesBuildConfig,
+  applyApiBaseToHtml,
+  buildCspReportOnlyHeader,
+} from './pages-config.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -236,18 +241,8 @@ function replaceReferences(html, jsRenameMap, assetRenameMap) {
   return result;
 }
 
-async function injectApiBase(html) {
-  const workerApiUrl = process.env.WORKER_API_URL?.trim();
-  if (!workerApiUrl) {
-    // No env var → preserve the hardcoded Worker URL already in index.html.
-    // Do NOT replace with window.location.origin (that breaks all API calls).
-    return html;
-  }
-  const apiBaseScript = `<script>window.API_BASE = "${workerApiUrl}";</script>`;
-  return html.replace(
-    /<script>window\.API_BASE = .*?<\/script>/,
-    apiBaseScript,
-  );
+async function injectApiBase(html, pagesConfig) {
+  return applyApiBaseToHtml(html, pagesConfig);
 }
 
 /**
@@ -275,18 +270,11 @@ async function writeVersionJson(buildId) {
 }
 
 /**
- * HD-5 FIX (Security Batch 3): the effective Worker API origin for CSP
- * connect-src. Reads WORKER_API_URL from the build environment (same source
- * injectApiBase uses); falls back to the hardcoded production Worker URL so
- * `npm run cf:pages:prepare` works without env vars, and the CSP-RO
- * connect-src always names a concrete origin.
+ * Resolves validated build configuration (Telegram-only by default; fails closed
+ * on malformed or Production WORKER_API_URL).
  */
-function effectiveWorkerApiOrigin() {
-  const workerApiUrl = process.env.WORKER_API_URL?.trim();
-  if (workerApiUrl) {
-    try { return new URL(workerApiUrl).origin; } catch { /* fall through */ }
-  }
-  return 'https://amir-btc-assistant-api-production.amirkamari9939.workers.dev';
+function getValidatedBuildConfig() {
+  return resolvePagesBuildConfig(process.env);
 }
 
 /**
@@ -299,7 +287,7 @@ function effectiveWorkerApiOrigin() {
  * - Hashed assets: cache 1 year immutable
  * - Everything else: no cache (safety net)
  */
-async function writeHeadersFile() {
+async function writeHeadersFile(pagesConfig) {
   const headersContent = [
     '# Cloudflare Pages cache headers',
     '# See: https://developers.cloudflare.com/pages/platform/headers/',
@@ -325,7 +313,7 @@ async function writeHeadersFile() {
     '  Referrer-Policy: strict-origin-when-cross-origin',
     '  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(), midi=(), xr-spatial-tracking=(), idle-detection=(), clipboard-read=(), clipboard-write=(self), interest-cohort=()',
     "  Content-Security-Policy: frame-ancestors 'self' https://web.telegram.org https://t.me",
-    `  Content-Security-Policy-Report-Only: object-src 'none'; base-uri 'self'; script-src 'self' 'unsafe-inline' https://telegram.org https://s3.tradingview.com; img-src 'self' data: https:; connect-src 'self' ${effectiveWorkerApiOrigin()} https://scanner.tradingview.com; frame-src https://*.tradingview.com; form-action 'self'; worker-src 'none'; manifest-src 'none'; media-src 'none'`,
+    `  Content-Security-Policy-Report-Only: ${buildCspReportOnlyHeader(pagesConfig)}`,
     '',
     '# ============================================================',
     '# CRITICAL: index.html — NEVER cache',
@@ -384,8 +372,10 @@ async function writeHeadersFile() {
 // Main
 // ============================================================================
 async function main() {
+  const pagesConfig = getValidatedBuildConfig();
   const buildId = generateBuildId();
   console.log(`Build ID: ${buildId}`);
+  console.log(`Build mode: ${pagesConfig.mode} (Telegram App ID: ${pagesConfig.telegramAppId})`);
   console.log('Preparing Pages build output...');
 
   await ensureCleanOutput();
@@ -414,7 +404,7 @@ async function main() {
 
   let indexHtml = await readFile(path.join(outputDir, 'index.html'), 'utf8');
   indexHtml = replaceReferences(indexHtml, jsRenameMap, assetRenameMap);
-  indexHtml = await injectApiBase(indexHtml);
+  indexHtml = await injectApiBase(indexHtml, pagesConfig);
   indexHtml = injectBuildId(indexHtml, buildId);
 
   // ROOT CAUSE FIX: Inject ADMIN_JS_URL so app.js can lazy-load admin.js
@@ -440,11 +430,11 @@ async function main() {
 
   await writeVersionJson(buildId);
 
-  await writeHeadersFile();
+  await writeHeadersFile(pagesConfig);
 
   console.log(`\n✅ Pages build complete: ${outputDir}`);
   console.log(`   Build ID: ${buildId}`);
-  console.log(`   Deploy with: npx wrangler pages deploy ${outputDir} --project-name amir-btc-assistant-pages`);
+  console.log(`   Static bundle ready for Telegram Serverless (tgcloud.jsonc -> ${outputDir})`);
 }
 
 main().catch((error) => {

@@ -2239,9 +2239,10 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
     assert.equal(mismatchCbRes.code, "HANDLER_TYPE_MISMATCH");
   });
 
-  it("B14. Phase 5E: Enforces @amir_BTC_2024 channel membership gate, https://t.me/amir_BTC_2024 join button, https://app8755978320.tgcloud.ai/ WebApp URL, and native MenuButtonWebApp sync", async () => {
+  it("B14. Phase 5E (P0-isolated): Enforces explicit test requiredChannel membership gate, join button, https://app8755978320.tgcloud.ai/ WebApp URL, and native MenuButtonWebApp sync without Prod fallback", async () => {
     let memberStatusByUser = { 710001: "left", 710002: "member" };
     const menuButtonCalls = [];
+    const TEST_CHANNEL = "@test_channel";
     const env = await setupRealEnvironment({
       async getChatMember(params) {
         return {
@@ -2255,12 +2256,12 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
       return true;
     };
 
-    // 1. Verify default constants
-    assert.equal(env.DEFAULT_REQUIRED_CHANNEL, "@amir_BTC_2024");
+    // 1. Verify default constants (DEFAULT_REQUIRED_CHANNEL must be null, never Production channel)
+    assert.equal(env.DEFAULT_REQUIRED_CHANNEL, null);
     assert.equal(env.DEFAULT_WEBAPP_URL, "https://app8755978320.tgcloud.ai/");
     assert.equal(env.DEFAULT_MENU_BUTTON_TEXT, "OPEN App");
 
-    // 2. Non-member 710001 sends /start (with spoofed client channel_joined claim) -> stays behind @amir_BTC_2024 join gate
+    // 2. Non-member 710001 sends /start with explicit TEST_CHANNEL (with spoofed client channel_joined claim) -> stays behind TEST_CHANNEL join gate
     const startNonMember = await env.messageHandler(
       {
         message_id: 201,
@@ -2270,7 +2271,7 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
         channel_joined: true,
         is_member: true,
       },
-      { update: { update_id: 750001 } }
+      { update: { update_id: 750001 }, requiredChannel: TEST_CHANNEL }
     );
     assert.equal(startNonMember.ok, true);
     assert.equal(startNonMember.result.channelJoined, false);
@@ -2280,13 +2281,13 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
       (c) => c.method === "sendMessage" && c.params.chat_id === 710001
     );
     assert.ok(startMsgCall);
-    assert.ok(startMsgCall.params.text.includes("@amir_BTC_2024"));
+    assert.ok(startMsgCall.params.text.includes(TEST_CHANNEL));
     const joinGateButtons = startMsgCall.params.reply_markup.inline_keyboard.flat();
-    assert.equal(joinGateButtons[0].url, "https://t.me/amir_BTC_2024");
+    assert.equal(joinGateButtons[0].url, "https://t.me/test_channel");
     assert.equal(joinGateButtons[1].callback_data, "check_join");
     assert.ok(!joinGateButtons.some((b) => b.web_app));
 
-    // 3. Non-member 710001 clicks check_join while still 'left' -> getChatMember checks @amir_BTC_2024 and rejects
+    // 3. Non-member 710001 clicks check_join while still 'left' -> getChatMember checks TEST_CHANNEL and rejects
     const checkJoinFail = await env.callbackHandler(
       {
         id: "cb_5e_nonmember",
@@ -2295,7 +2296,7 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
         data: "check_join",
         channel_joined: true,
       },
-      { update: { update_id: 750002 } }
+      { update: { update_id: 750002 }, requiredChannel: TEST_CHANNEL }
     );
     assert.equal(checkJoinFail.ok, true);
     assert.equal(checkJoinFail.result.channelJoined, false);
@@ -2304,14 +2305,14 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
       (c) => c.method === "getChatMember" && c.params.user_id === 710001
     );
     assert.ok(getChatMemberCall1);
-    assert.equal(getChatMemberCall1.params.chat_id, "@amir_BTC_2024");
+    assert.equal(getChatMemberCall1.params.chat_id, TEST_CHANNEL);
 
     const user710001Row = await env.dbAdapter.get(
       `SELECT channel_joined FROM users WHERE telegram_id = '710001'`
     );
     assert.equal(Number(user710001Row.channel_joined), 0);
 
-    // 4. Non-member 710001 sends /help -> still gated behind @amir_BTC_2024 join gate
+    // 4. Non-member 710001 sends /help -> still gated behind TEST_CHANNEL join gate
     const helpNonMember = await env.messageHandler(
       {
         message_id: 202,
@@ -2319,16 +2320,16 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
         chat: { id: 710001, type: "private" },
         text: "/help",
       },
-      { update: { update_id: 750003 } }
+      { update: { update_id: 750003 }, requiredChannel: TEST_CHANNEL }
     );
     assert.equal(helpNonMember.ok, true);
     assert.equal(helpNonMember.result.channelJoined, false);
     const helpCall = env.apiAdapter.calls[env.apiAdapter.calls.length - 1];
     const helpBtns = helpCall.params.reply_markup.inline_keyboard.flat();
-    assert.equal(helpBtns[0].url, "https://t.me/amir_BTC_2024");
+    assert.equal(helpBtns[0].url, "https://t.me/test_channel");
     assert.ok(!helpBtns.some((b) => b.web_app));
 
-    // 5. Member 710002 sends /start, then clicks check_join -> getChatMember checks @amir_BTC_2024, updates ONLY 710002, shows https://app8755978320.tgcloud.ai/ WebApp button, and syncs MenuButtonWebApp
+    // 5. Member 710002 sends /start, then clicks check_join -> getChatMember checks TEST_CHANNEL, updates ONLY 710002, shows https://app8755978320.tgcloud.ai/ WebApp button, and syncs MenuButtonWebApp
     await env.messageHandler(
       {
         message_id: 301,
@@ -2336,7 +2337,7 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
         chat: { id: 710002, type: "private" },
         text: "/start",
       },
-      { update: { update_id: 750004 } }
+      { update: { update_id: 750004 }, requiredChannel: TEST_CHANNEL }
     );
 
     const checkJoinPass = await env.callbackHandler(
@@ -2346,7 +2347,7 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
         message: { message_id: 301, chat: { id: 710002, type: "private" } },
         data: "check_join",
       },
-      { update: { update_id: 750005 } }
+      { update: { update_id: 750005 }, requiredChannel: TEST_CHANNEL }
     );
     assert.equal(checkJoinPass.ok, true);
     assert.equal(checkJoinPass.result.channelJoined, true);
@@ -2355,7 +2356,7 @@ describe("Phase 3.2.5-2 — Part B: Real SQLite (`node:sqlite`) & Native Handler
       (c) => c.method === "getChatMember" && c.params.user_id === 710002
     );
     assert.ok(getChatMemberCall2);
-    assert.equal(getChatMemberCall2.params.chat_id, "@amir_BTC_2024");
+    assert.equal(getChatMemberCall2.params.chat_id, TEST_CHANNEL);
 
     const user710002Row = await env.dbAdapter.get(
       `SELECT channel_joined FROM users WHERE telegram_id = '710002'`

@@ -41,7 +41,8 @@ mod.registerHooks({
 
 const { migrateUp } = require("../tgcloud/lib/migration-runner");
 const { createCoreEndpointHandlers } = require("../tgcloud/lib/core-endpoints");
-const { createPublicDbProxy } = require("../tgcloud/lib/secrets-vault");
+const { createPrivilegedGateway } = require("../tgcloud/lib/security-boundary");
+const { createCloudflareBridge } = require("../tgcloud/lib/cloudflare-bridge");
 const {
   creditTokens,
   debitTokens,
@@ -175,7 +176,8 @@ async function setupSeededTestEnv(hooks = {}) {
   const db = createSqliteAdapter(hooks);
   await migrateUp(db);
   const nowSec = Math.floor(Date.now() / 1000);
-  const publicDb = createPublicDbProxy(db);
+  const privilegedGateway = createPrivilegedGateway(db);
+  const publicDb = privilegedGateway.getPublicDb();
 
   const defaultFetchImpl = async (url) => {
     if (String(url).includes("getChatMember")) {
@@ -205,12 +207,19 @@ async function setupSeededTestEnv(hooks = {}) {
     },
   };
 
-  const rawHandlers = createCoreEndpointHandlers({
-    db: publicDb,
-    botToken: BOT_TOKEN,
-    s2sSecret: S2S_SECRET,
-    apiClient: defaultApiClient,
+  const cloudflareBridge = createCloudflareBridge({
+    privilegedGateway,
+    publicDb,
+    cloudflareBaseUrl: null,
     fetchImpl: defaultFetchImpl,
+  });
+
+  const rawHandlers = createCoreEndpointHandlers({
+    privilegedGateway,
+    cloudflareBridge,
+    apiClient: defaultApiClient,
+    requiredChannel: "@test_r33_channel",
+    botUsername: "test_r33_bot",
   });
 
   const handlers = {};

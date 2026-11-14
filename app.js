@@ -336,9 +336,26 @@ window.addEventListener('hashchange', () => {
 //#region پیکربندی و وضعیت سراسری برنامه
 // ============================================================================
 
+function sanitizeBotUsername(val) {
+    if (typeof val !== 'string') return '';
+    const cleaned = val.trim().replace(/^@/, '');
+    return /^[A-Za-z0-9_]{3,64}$/.test(cleaned) ? cleaned : '';
+}
+function sanitizeChannelHandle(val) {
+    if (typeof val !== 'string') return '';
+    const cleaned = val.trim().replace(/^@/, '');
+    return /^[A-Za-z][A-Za-z0-9_]{3,63}$/.test(cleaned) ? cleaned : '';
+}
+function sanitizeProxyUrl(val) {
+    if (typeof val !== 'string') return '';
+    const trimmed = val.trim();
+    if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return '';
+    return /^https:\/\/[a-z0-9.-]+(?::\d{1,5})?(?:\/[^\s]*)?$/i.test(trimmed) ? trimmed : '';
+}
 let ADMIN_ID = null; // Set dynamically from bootstrap API response
 let isCurrentUserAdmin = false; // SECURITY: Only set from server bootstrap response
-let BOT_USERNAME = 'Amir_BTC_AssistantBot'; // Fallback — overridden by bootstrap API (H-R4)
+let BOT_USERNAME = (typeof window !== 'undefined' && sanitizeBotUsername(window.__TEST_BOT_USERNAME__ || window.BOT_USERNAME)) || '';
+let REQUIRED_CHANNEL_HANDLE = (typeof window !== 'undefined' && sanitizeChannelHandle(window.REQUIRED_CHANNEL || window.__TEST_REQUIRED_CHANNEL__)) || '';
 // WATCHLIST PREMIUM LIMIT FIX (Problem A):
 // Previously hard-coded `const MAX_WATCHLIST = 7` — premium users still hit
 // the Free limit at 7 because the frontend gate (toggleWatchlist at ~line 5560)
@@ -370,7 +387,7 @@ function getMaxWatchlist() {
 // Kept for backward-compat with any code/tests that still reference MAX_WATCHLIST
 // directly. Returns the Free limit (7) — the dynamic value is via getMaxWatchlist().
 const MAX_WATCHLIST = 7;
-const PROXY = 'https://proxyserveramirbtc.amirkamary7.workers.dev/?url=';
+const PROXY = (typeof window !== 'undefined' && sanitizeProxyUrl(window.CORS_PROXY_URL || window.__TEST_PROXY_URL__)) || '';
 const API_BASE = (window.API_BASE || '').replace(/\/$/, '');
 
 
@@ -880,8 +897,21 @@ async function _bootstrapUserImpl() {
         });
 
         if (data.bot_username) {
-            BOT_USERNAME = data.bot_username;
+            const validBot = sanitizeBotUsername(data.bot_username);
+            if (validBot) BOT_USERNAME = validBot;
         }
+        if (data.required_channel) {
+            const validChannel = sanitizeChannelHandle(data.required_channel);
+            if (validChannel) {
+                REQUIRED_CHANNEL_HANDLE = validChannel;
+                _channelVerificationDisabled = false;
+            }
+        } else if (Object.prototype.hasOwnProperty.call(data, 'required_channel') && data.required_channel === null) {
+            if (!sanitizeChannelHandle(REQUIRED_CHANNEL_HANDLE)) {
+                _channelVerificationDisabled = true;
+            }
+        }
+        if (typeof syncOfficialChannelUi === 'function') syncOfficialChannelUi();
         // BILINGUAL PERSISTENCE FIX: adopt the server's lang ONLY if the user has
         // no explicit local preference. This handles the fresh-device scenario
         // (no localStorage → server's stored DB lang is adopted) while
@@ -958,11 +988,18 @@ async function _bootstrapUserImpl() {
                 }));
             } catch {}
         } else if (data.channel_joined === false) {
-            // Confirmed non-member — show "required" card, then full lock
-            setJoinLockState('not-joined');
-            // Invalidate cache
+            // Invalidate cache (never mark user as member when unverified)
             try { localStorage.removeItem('membership_status_cache'); } catch {}
-            console.log('[JOIN-LOCK] Bootstrap returned channel_joined=false — showing lock');
+            if (hasConfiguredJoinChannel()) {
+                // Confirmed non-member with configured channel — show "required" card, then full lock
+                setJoinLockState('not-joined');
+                console.log('[JOIN-LOCK] Bootstrap returned channel_joined=false — showing lock');
+            } else {
+                // Channel verification unconfigured — inform user cleanly without trapping in overlay
+                _channelVerificationDisabled = true;
+                setJoinLockState('unconfigured');
+                console.warn('[JOIN-LOCK] Bootstrap returned channel_joined=false with unconfigured required_channel — keeping Mini App accessible; backend gates protected operations');
+            }
         } else {
             // Ambiguous response (missing field) — DON'T show lock.
             // Previously this called setJoinLockState('not-joined') which was
@@ -1416,8 +1453,8 @@ function updateDetailBookmarkButton(id) {
 }
 
 function getAnalysisDeepLink(analysisId) {
-    const tg = window.Telegram?.WebApp;
-    const botName = tg?.initDataUnsafe?.user ? (window.BOT_USERNAME || 'AmirBTCAssistantBot') : 'AmirBTCAssistantBot';
+    const botName = sanitizeBotUsername(BOT_USERNAME || (typeof window !== 'undefined' ? window.BOT_USERNAME : ''));
+    if (!botName) return '';
     return `https://t.me/${botName}?startapp=analysis_${analysisId}`;
 }
 
@@ -2468,13 +2505,17 @@ function shareAnalysisById(id) {
     const deepLink = getAnalysisDeepLink(id);
     const text = `${a.coin} (${a.timeframe || '1D'})\n\n${truncateText(a.content || '', 200)}`;
 
+    const shareBody = deepLink ? (text + '\n\n' + deepLink) : text;
     const tg = window.Telegram?.WebApp;
-    if (tg?.openTelegramLink) {
+    if (deepLink && tg?.openTelegramLink) {
         tg.openTelegramLink(`https://t.me/share/url?url=${encodeURIComponent(deepLink)}&text=${encodeURIComponent(text)}`);
     } else if (navigator.share) {
-        navigator.share({ title: `${a.coin} Analysis`, text: text + '\n\n' + deepLink, url: deepLink }).catch(() => {});
+        const sharePayload = deepLink
+            ? { title: `${a.coin} Analysis`, text: shareBody, url: deepLink }
+            : { title: `${a.coin} Analysis`, text: shareBody };
+        navigator.share(sharePayload).catch(() => {});
     } else if (navigator.clipboard) {
-        navigator.clipboard.writeText(text + '\n\n' + deepLink).then(() => {
+        navigator.clipboard.writeText(shareBody).then(() => {
             showToast(t('toast_link_copied'));
         });
     }
@@ -3722,9 +3763,21 @@ async function apiFetch(path, options = {}) {
             try { detail = await res.text(); } catch (_) {}
             // Try to parse error as JSON for better error messages
             let errMsg = detail || `HTTP ${res.status}`;
-            try { const j = JSON.parse(detail); if (j.detail) errMsg = j.detail; } catch(_) {}
+            let errCode = null;
+            let errData = null;
+            try {
+                const j = JSON.parse(detail);
+                if (j && typeof j === 'object') {
+                    errData = j;
+                    if (j.code) errCode = String(j.code);
+                    if (j.detail) errMsg = j.detail;
+                    else if (j.message) errMsg = j.message;
+                }
+            } catch(_) {}
             const err = new Error(errMsg);
             err.status = res.status;
+            if (errCode) err.code = errCode;
+            if (errData) err.data = errData;
             if (path === '/api/users/bootstrap') {
                 console.error('[BOOT] apiFetch bootstrap FAILED — status:', res.status, 'detail:', detail);
             }
@@ -4348,6 +4401,10 @@ function isRssUrl(url) {
  * خروجی: یک `Promise` با نتیجه نهایی این عملیات برمی‌گرداند.
  */
 async function fetchWithProxy(url, options = {}) {
+    if (!PROXY) {
+        console.warn('Proxy URL is not configured; fetchWithProxy disabled');
+        return null;
+    }
     const opts = typeof options === 'number' ? { retries: options } : options;
     const { asText = isRssUrl(url), retries = 2 } = opts;
     for (let i = 0; i < retries; i++) {
@@ -7280,9 +7337,12 @@ function renderNews(category) {
                 </svg>
                 <div class="ni-auth-title">${t('news_auth_title')}</div>
                 <div class="ni-auth-sub">${t('news_auth_desc')}</div>
-                <a href="https://t.me/Amir_BTC_AssistantBot" class="ni-auth-btn" target="_blank" rel="noopener">
-                    ${t('open_in_telegram')}
-                </a>
+                ${(() => {
+                    const botName = sanitizeBotUsername(BOT_USERNAME);
+                    return botName
+                        ? `<a href="https://t.me/${encodeURIComponent(botName)}" class="ni-auth-btn" target="_blank" rel="noopener">${t('open_in_telegram')}</a>`
+                        : `<button type="button" class="ni-auth-btn" disabled aria-disabled="true">${t('open_in_telegram')}</button>`;
+                })()}
             </div>`;
         return;
     }
@@ -11605,11 +11665,19 @@ function renderAboutContent(content) {
         }
     }
 
-    // Channel link
-    html += '<a class="content-channel-link" href="https://t.me/amir_btc_2024" target="_blank" rel="noopener">';
-    html += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 4.5L2.5 12.5l6 2 2 6 4-4 5 4 2-16z"/></svg>';
-    html += '<span>' + t('official_channel_label') + '</span>';
-    html += '</a>';
+    // Channel link (only rendered when configured)
+    const rawChannelForAbout = (typeof REQUIRED_CHANNEL_HANDLE === 'string')
+        ? REQUIRED_CHANNEL_HANDLE.trim().replace(/^@/, '')
+        : '';
+    const contentChannelHandle = /^[A-Za-z][A-Za-z0-9_]{3,63}$/.test(rawChannelForAbout)
+        ? rawChannelForAbout
+        : '';
+    if (contentChannelHandle) {
+        html += '<a class="content-channel-link" href="https://t.me/' + encodeURIComponent(contentChannelHandle) + '" target="_blank" rel="noopener">';
+        html += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 4.5L2.5 12.5l6 2 2 6 4-4 5 4 2-16z"/></svg>';
+        html += '<span>' + t('official_channel_label') + '</span>';
+        html += '</a>';
+    }
 
     return html;
 }
@@ -12246,11 +12314,17 @@ async function handleNotifPrefChange(input) {
 }
 
 function handleNotifSubscription() {
+    const botName = sanitizeBotUsername(BOT_USERNAME || (typeof window !== 'undefined' ? window.BOT_USERNAME : ''));
+    if (!botName) {
+        if (typeof showToast === 'function') showToast(t('jl_bot_unconfigured_msg'), 'warning');
+        return;
+    }
+    const url = `https://t.me/${encodeURIComponent(botName)}`;
     const tg = getTg();
     if (tg?.openTelegramLink) {
-        tg.openTelegramLink('https://t.me/Amir_BTC_AssistantBot');
+        tg.openTelegramLink(url);
     } else {
-        window.open('https://t.me/Amir_BTC_AssistantBot', '_blank');
+        window.open(url, '_blank', 'noopener,noreferrer');
     }
 }
 
@@ -14989,6 +15063,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // causing applyLanguage() to overwrite the pre-render en|ltr with fa|rtl.
     currentLang = loadLangFromStorage();
     applyLanguage();
+    if (typeof syncOfficialChannelUi === 'function') syncOfficialChannelUi();
     loadUser();
     // WARM-START: Defer non-critical API calls to idle time so they don't
     // compete with cache hydration + rendering on the critical path.
@@ -15792,6 +15867,65 @@ let _statusBarHideTimer = null;
 let _joinLockSafetyTimer = null; // module-level (was block-scoped → bug)
 let _joinLockPendingShowTimer = null; // 600ms delay before showing full lock
 let _bootstrapMembershipInFlight = false; // dedupe membership checks
+let _channelVerificationDisabled = false;
+let _hasDynamicRequiredChannels = false;
+
+function hasConfiguredJoinChannel() {
+    return Boolean(sanitizeChannelHandle(REQUIRED_CHANNEL_HANDLE) || _hasDynamicRequiredChannels);
+}
+
+function syncOfficialChannelUi() {
+    const ch = sanitizeChannelHandle(REQUIRED_CHANNEL_HANDLE);
+    const slide1 = typeof document !== 'undefined' ? document.querySelector('.hero-slide[data-slide="1"]') : null;
+    if (slide1) {
+        const cta = slide1.querySelector('.hero-cta--channel-v2');
+        if (ch) {
+            slide1.classList.remove('hero-slide--channel-disabled');
+            slide1.removeAttribute('aria-disabled');
+            if (cta) {
+                cta.disabled = false;
+                cta.removeAttribute('aria-disabled');
+            }
+        } else {
+            slide1.classList.add('hero-slide--channel-disabled');
+            slide1.setAttribute('aria-disabled', 'true');
+            if (cta) {
+                cta.disabled = true;
+                cta.setAttribute('aria-disabled', 'true');
+            }
+        }
+    }
+    const channelBtn = typeof document !== 'undefined' ? document.getElementById('join-lock-channel-btn') : null;
+    if (channelBtn) {
+        if (ch) {
+            channelBtn.href = `https://t.me/${encodeURIComponent(ch)}`;
+            channelBtn.style.display = '';
+            channelBtn.removeAttribute('aria-disabled');
+        } else {
+            channelBtn.removeAttribute('href');
+            channelBtn.style.display = 'none';
+            channelBtn.setAttribute('aria-disabled', 'true');
+        }
+    }
+}
+
+function openOfficialChannel() {
+    const ch = sanitizeChannelHandle(REQUIRED_CHANNEL_HANDLE);
+    if (!ch) {
+        if (typeof showToast === 'function') {
+            showToast(t('jl_channel_unconfigured_desc'), 'warning');
+        }
+        return false;
+    }
+    const url = `https://t.me/${encodeURIComponent(ch)}`;
+    const tg = typeof getTg === 'function' ? getTg() : null;
+    if (tg?.openTelegramLink) {
+        tg.openTelegramLink(url);
+    } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+    }
+    return true;
+}
 
 /**
  * Clear the bootstrap safety timer (idempotent).
@@ -15861,16 +15995,33 @@ function showJoinStatusBar(state, opts = {}) {
     } else if (state === 'verified') {
         icon = JSB_ICONS.check;
         text = t('jl_membership_verified');
-    } else if (state === 'required') {
+    } else if (state === 'unconfigured') {
         icon = JSB_ICONS.alert;
-        text = t('jl_membership_required');
-        actionDisplay = 'inline-flex';
-        actionText = t('jl_join_btn');
-        actionHandler = () => {
-            const tg = getTg();
-            tg?.openTelegramLink?.('https://t.me/amir_btc_2024') ||
-                window.open('https://t.me/amir_btc_2024', '_blank');
-        };
+        text = opts.message || t('jl_channel_unconfigured_title');
+        actionDisplay = 'none';
+        actionHandler = null;
+    } else if (state === 'required') {
+        const ch = sanitizeChannelHandle(REQUIRED_CHANNEL_HANDLE);
+        if (!ch && !_hasDynamicRequiredChannels) {
+            bar.dataset.state = 'unconfigured';
+            icon = JSB_ICONS.alert;
+            text = t('jl_channel_unconfigured_title');
+            actionDisplay = 'none';
+            actionHandler = null;
+        } else {
+            icon = JSB_ICONS.alert;
+            text = t('jl_membership_required');
+            if (ch) {
+                actionDisplay = 'inline-flex';
+                actionText = t('jl_join_btn');
+                actionHandler = () => {
+                    openOfficialChannel();
+                };
+            } else {
+                actionDisplay = 'none';
+                actionHandler = null;
+            }
+        }
     } else if (state === 'error') {
         icon = JSB_ICONS.error;
         // H2 FIX: allow a custom message (e.g. "Open in Telegram" when not
@@ -15903,9 +16054,9 @@ function showJoinStatusBar(state, opts = {}) {
         actionEl.onclick = actionHandler;
     }
 
-    // Auto-hide for verified state — fade out after ~800ms then fully remove
-    if (state === 'verified' && opts.autoHideMs !== 0) {
-        const delay = opts.autoHideMs || 800;
+    // Auto-hide for verified or non-blocking unconfigured state — fade out cleanly
+    if ((state === 'verified' || bar.dataset.state === 'unconfigured') && opts.autoHideMs !== 0) {
+        const delay = opts.autoHideMs || (bar.dataset.state === 'unconfigured' ? 4500 : 800);
         _statusBarHideTimer = setTimeout(() => hideJoinStatusBar(), delay);
     }
 }
@@ -15935,23 +16086,24 @@ function hideJoinStatusBar() {
  * The Status Card must have already told the user "membership required".
  */
 function showJoinLock() {
+    if (!hasConfiguredJoinChannel()) {
+        hideJoinLock();
+        showJoinStatusBar('unconfigured');
+        return false;
+    }
     _joinLockShown = true;
     document.body.classList.add('jl-locked');
     const overlay = document.getElementById('join-lock-overlay');
     if (overlay) overlay.style.display = 'flex';
-    // Wire up the verify button (idempotent — safe to call multiple times)
     const verifyBtn = document.getElementById('join-lock-verify-btn');
     if (verifyBtn) {
         verifyBtn.removeEventListener('click', recheckJoinMembership);
         verifyBtn.addEventListener('click', recheckJoinMembership);
     }
-    // Hide the floating status card — the full lock takes over
     hideJoinStatusBar();
-    // PHASE 2 FIX (audit HIGH-1): Fetch admin-configured required channels
-    // and render them in the lock overlay so the user knows WHAT to join.
-    // The env REQUIRED_CHANNEL is always shown as the primary button; any
-    // admin-configured DB channels are shown as a list above the buttons.
     _renderRequiredChannelsList();
+    syncOfficialChannelUi();
+    return true;
 }
 
 /**
@@ -15972,10 +16124,16 @@ async function _renderRequiredChannelsList() {
     try {
         const data = await apiFetch('/api/advertisements/required-channels', { method: 'GET' });
         if (!data || data.status !== 'success' || !Array.isArray(data.channels) || data.channels.length === 0) {
-            // No DB channels configured — hide container, rely on env button
+            // No DB channels configured — hide container
+            _hasDynamicRequiredChannels = false;
             container.style.display = 'none';
+            if (!sanitizeChannelHandle(REQUIRED_CHANNEL_HANDLE) && _joinLockShown) {
+                hideJoinLock();
+                showJoinStatusBar('unconfigured');
+            }
             return;
         }
+        _hasDynamicRequiredChannels = true;
         // Render each channel as a row with title + join link.
         // Use textContent for XSS safety (admin-supplied title/channel).
         container.innerHTML = '';
@@ -16065,7 +16223,20 @@ function setJoinLockState(state, errorMsg) {
         return;
     }
 
+    if (state === 'unconfigured') {
+        clearJoinLockPendingShowTimer();
+        hideJoinLock();
+        showJoinStatusBar('unconfigured', errorMsg ? { message: errorMsg } : {});
+        return;
+    }
+
     if (state === 'not-joined') {
+        if (!hasConfiguredJoinChannel()) {
+            clearJoinLockPendingShowTimer();
+            hideJoinLock();
+            showJoinStatusBar('unconfigured', { message: t('jl_channel_unconfigured_title') });
+            return;
+        }
         // Show "required" floating card briefly, THEN show full lock
         showJoinStatusBar('required');
         // Pre-populate the full lock overlay content (shown after delay)
@@ -16126,6 +16297,16 @@ async function recheckJoinMembership() {
 
     try {
         const data = await apiFetch('/api/users/check-join', { method: 'POST' });
+        if (data?.required_channel) {
+            const validChannel = sanitizeChannelHandle(data.required_channel);
+            if (validChannel) REQUIRED_CHANNEL_HANDLE = validChannel;
+        }
+        if (typeof syncOfficialChannelUi === 'function') syncOfficialChannelUi();
+        if (data && data.code === 'CHANNEL_VERIFICATION_DISABLED') {
+            _channelVerificationDisabled = true;
+            setJoinLockState('unconfigured');
+            return;
+        }
         if (data && data.channel_joined === true) {
             // Verified — show success, then enter app
             showJoinStatusBar('verified', { autoHideMs: 800 });
@@ -16134,6 +16315,9 @@ async function recheckJoinMembership() {
                 refreshUI();
                 getTg()?.HapticFeedback?.notificationOccurred?.('success');
             }, 600);
+        } else if (!hasConfiguredJoinChannel()) {
+            _channelVerificationDisabled = true;
+            setJoinLockState('unconfigured');
         } else {
             // Still not a member — show full lock again with explanation
             const errorMsg = t('jl_not_verified_msg');
@@ -16141,6 +16325,11 @@ async function recheckJoinMembership() {
             getTg()?.HapticFeedback?.notificationOccurred?.('warning');
         }
     } catch (e) {
+        if (e?.code === 'CHANNEL_VERIFICATION_DISABLED' || (e?.status === 503 && !hasConfiguredJoinChannel())) {
+            _channelVerificationDisabled = true;
+            setJoinLockState('unconfigured');
+            return;
+        }
         // DY-class fix (UX copy audit re-derivation): was `e?.message || 'Network error'`
         // — raw English exception on the join-gate status card. Localized text;
         // the raw error is preserved in console.
@@ -16153,6 +16342,8 @@ async function recheckJoinMembership() {
     }
 }
 
+window.openOfficialChannel = openOfficialChannel;
+window.syncOfficialChannelUi = syncOfficialChannelUi;
 window.showJoinLock = showJoinLock;
 window.hideJoinLock = hideJoinLock;
 window.recheckJoinMembership = recheckJoinMembership;

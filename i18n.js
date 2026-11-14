@@ -429,7 +429,7 @@ const i18n = {
         done: 'انجام شد',
         // ── i18n AUDIT: content editor ──
         content_version: 'نسخه',
-        official_channel_label: 'کانال رسمی: amir_btc_2024',
+        official_channel_label: 'کانال رسمی',
         content_edit_about: 'ویرایش: درباره ما',
         content_edit_terms: 'ویرایش: قوانین',
         content_edit_privacy: 'ویرایش: حریم خصوصی',
@@ -507,6 +507,9 @@ const i18n = {
         jl_required_channels: 'کانال‌های موردنیاز:',
         jl_lock_desc_full: 'برای استفاده از امکانات برنامه، ابتدا باید عضو کانال رسمی شوید.',
         jl_not_verified_msg: 'هنوز عضویت شما تأیید نشده است. لطفاً ابتدا عضو کانال شوید و سپس دوباره تأیید عضویت را انتخاب کنید.',
+        jl_channel_unconfigured_title: 'بررسی عضویت غیرفعال است',
+        jl_channel_unconfigured_desc: 'کانال رسمی برای این محیط پیکربندی نشده است.',
+        jl_bot_unconfigured_msg: 'نام کاربری ربات برای این محیط پیکربندی نشده است.',
         // ── i18n AUDIT: misc ──
         premium_membership: 'عضویت Premium',
         premium_activate: 'فعال‌سازی Premium',
@@ -1970,7 +1973,7 @@ const i18n = {
         unknown_error: 'Unknown',
         // ── i18n AUDIT EN: content editor ──
         content_version: 'Version',
-        official_channel_label: 'Official channel: amir_btc_2024',
+        official_channel_label: 'Official channel',
         content_edit_about: 'Edit: About',
         content_edit_terms: 'Edit: Terms',
         content_edit_privacy: 'Edit: Privacy',
@@ -2048,6 +2051,9 @@ const i18n = {
         jl_required_channels: 'Required channels:',
         jl_lock_desc_full: 'To use the app, please join our official channel first.',
         jl_not_verified_msg: 'Your membership is not verified yet. Please join the channel first, then verify membership again.',
+        jl_channel_unconfigured_title: 'Channel verification unavailable',
+        jl_channel_unconfigured_desc: 'No required channel is configured for this environment.',
+        jl_bot_unconfigured_msg: 'Bot username is not configured for this environment.',
         // ── i18n AUDIT EN: misc ──
         premium_membership: 'Premium Membership',
         premium_activate: 'Activate Premium',

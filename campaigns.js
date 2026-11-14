@@ -386,9 +386,12 @@
   function _cmpDeepLink(id) {
     var bot = '';
     try {
-      bot = (typeof window.BOT_USERNAME === 'string' && window.BOT_USERNAME) ? window.BOT_USERNAME : '';
+      var raw = (typeof window !== 'undefined' && typeof window.BOT_USERNAME === 'string')
+        ? window.BOT_USERNAME.trim().replace(/^@/, '')
+        : '';
+      bot = /^[A-Za-z0-9_]{3,64}$/.test(raw) ? raw : '';
     } catch (e) { bot = ''; }
-    if (!bot) bot = 'Amir_BTC_AssistantBot'; // app.js default (H-R4 bootstrap overrides it)
+    if (!bot) return '';
     return 'https://t.me/' + bot + '?startapp=campaign_' + encodeURIComponent(String(id));
   }
 
@@ -459,7 +462,9 @@
           file = new File([blob], 'campaign-image', { type: blob.type || 'image/webp' });
         } catch (e) { file = null; }
         if (file && navigator.canShare({ files: [file] })) {
-          navigator.share({ title: title, text: textNoImg, url: deepLink, files: [file] })
+          var shareWithFile = { title: title, text: textNoImg, files: [file] };
+          if (deepLink) shareWithFile.url = deepLink;
+          navigator.share(shareWithFile)
             .then(function () { /* shared */ }, function () { /* cancelled/failed — no noisy error */ });
         } else {
           _shareTextOnly();
@@ -473,7 +478,9 @@
       // 2) Plain Web Share API (no image) — text carries the image link.
       if (typeof navigator !== 'undefined' && navigator.share) {
         _shareBusy = true;
-        navigator.share({ title: title, text: textWithImg, url: deepLink }).then(function () {
+        var shareObj = { title: title, text: textWithImg };
+        if (deepLink) shareObj.url = deepLink;
+        navigator.share(shareObj).then(function () {
           _shareBusy = false;
         }, function (err) {
           _shareBusy = false;

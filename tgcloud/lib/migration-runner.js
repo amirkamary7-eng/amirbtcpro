@@ -1748,17 +1748,21 @@ export async function seedDefaults(db, options = {}) {
        ('cos_vip_frame', 'vip_emerald_frame', 'Emerald VIP Frame', 'Exclusive VIP avatar frame', 'epic', 'frame', 250, 1, 1)`
   );
 
-  const existingWheelRewards = await db.get(`SELECT COUNT(*) AS cnt FROM ${p}wheel_rewards`);
-  if (!existingWheelRewards || Number(existingWheelRewards.cnt) === 0) {
-    await db.run(
-      `INSERT INTO ${p}wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active)
-       VALUES
-         ('tokens', 10, '10 AB', 40, 1),
-         ('tokens', 25, '25 AB', 30, 1),
-         ('tokens', 50, '50 AB', 20, 1),
-         ('tokens', 100, '100 AB Jackpot', 10, 1)`
-    );
-  }
+  await db.run(
+    `INSERT INTO ${p}wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active)
+     SELECT reward_type, reward_amount, reward_label, weight, is_active
+     FROM (
+       SELECT 'tokens' AS reward_type, 10 AS reward_amount, '10 AB' AS reward_label, 40 AS weight, 1 AS is_active, 1 AS ord
+       UNION ALL
+       SELECT 'tokens', 25, '25 AB', 30, 1, 2
+       UNION ALL
+       SELECT 'tokens', 50, '50 AB', 20, 1, 3
+       UNION ALL
+       SELECT 'tokens', 100, '100 AB Jackpot', 10, 1, 4
+     ) AS seed_rows
+     WHERE NOT EXISTS (SELECT 1 FROM ${p}wheel_rewards)
+     ORDER BY ord ASC`
+  );
 
   await db.run(
     `INSERT OR IGNORE INTO ${p}notification_templates
