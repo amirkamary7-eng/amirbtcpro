@@ -9,7 +9,6 @@ export default async function (payload, ctx, options = {}) {
   const stagingConfig = resolveStagingConfig(options, ctx);
   return await handleNativeMessageUpdate(payload, ctx, {
     ...options,
-    telegramAppId: stagingConfig.telegramAppId,
     webAppUrl: stagingConfig.webAppUrl,
     requiredChannel: stagingConfig.requiredChannel,
     botUsername: stagingConfig.botUsername,

@@ -560,10 +560,13 @@ describe("P3-B.5 — Hardened Secure Bootstrap, Concurrency Lock & Endpoint Cont
       (err) => err instanceof EndpointError && err.parameters?.code === "FORBIDDEN_ADMIN_ONLY"
     );
 
-    await rawDb.run(`INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'admin', 1)`, { ":uid": ADMIN_ID });
-    await rawDb.run(`INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'super_admin', 1)`, { ":uid": SUPER_ADMIN_ID });
-    await rawDb.run(`INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'admin', 0)`, { ":uid": INACTIVE_ADMIN_ID });
-    await rawDb.run(`INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'moderator', 1)`, { ":uid": NON_ADMIN_ROLE_ID });
+    await rawDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES (:uid, 'admin', '["system.maintenance"]', 1)`, { ":uid": ADMIN_ID });
+    await rawDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES (:uid, 'super_admin', '["*"]', 1)`, { ":uid": SUPER_ADMIN_ID });
+    await rawDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES (:uid, 'admin', '["system.maintenance"]', 0)`, { ":uid": INACTIVE_ADMIN_ID });
+    await rawDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES (:uid, 'moderator', '[]', 1)`, { ":uid": NON_ADMIN_ROLE_ID });
+    await rawDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES ('999000011', 'admin', '["*"]', 1)`);
+    await rawDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES ('999000012', 'superadmin', '["all"]', 1)`);
+    await rawDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES ('999000013', 'unknown_role', '["system.maintenance"]', 1)`);
 
     // 1. Spoofed `input.method = "POST"` CANNOT override real `ctx.method = "GET"`
     await assert.rejects(
@@ -629,8 +632,8 @@ describe("P3-B.5 — Hardened Secure Bootstrap, Concurrency Lock & Endpoint Cont
       (err) => err instanceof EndpointError && err.parameters?.code === "EXPIRED_INIT_DATA"
     );
 
-    // 6. Ordinary user, inactive admin, non-admin role rejected
-    for (const uid of [ORDINARY_USER_ID, INACTIVE_ADMIN_ID, NON_ADMIN_ROLE_ID]) {
+    // 6. Ordinary user, inactive admin, unprivileged role, wildcard non-super_admin, legacy superadmin, unknown role rejected
+    for (const uid of [ORDINARY_USER_ID, INACTIVE_ADMIN_ID, NON_ADMIN_ROLE_ID, "999000011", "999000012", "999000013"]) {
       await assert.rejects(
         () => handler({}, { initData: { user: { id: uid }, auth_date: now }, nowEpoch: now }),
         (err) => err instanceof EndpointError && err.parameters?.code === "FORBIDDEN_ADMIN_ONLY"
@@ -674,8 +677,8 @@ describe("P3-B.5 — Hardened Secure Bootstrap, Concurrency Lock & Endpoint Cont
     for (const tbl of TABLE_DEFINITIONS) {
       await baseConcDb.run(renderCreateTableSQL(tbl, ""));
     }
-    await baseConcDb.run(`INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'admin', 1)`, { ":uid": ADMIN_ID });
-    await baseConcDb.run(`INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'super_admin', 1)`, { ":uid": SUPER_ADMIN_ID });
+    await baseConcDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES (:uid, 'admin', '["system.maintenance"]', 1)`, { ":uid": ADMIN_ID });
+    await baseConcDb.run(`INSERT INTO admins (telegram_id, role, permissions, active) VALUES (:uid, 'super_admin', '["*"]', 1)`, { ":uid": SUPER_ADMIN_ID });
     const handlerConcA = createBootstrapEndpointHandler({
       db: createSqliteSdkAdapter(sqliteConcurrent, {
         onRunDelay: async (sql) => {

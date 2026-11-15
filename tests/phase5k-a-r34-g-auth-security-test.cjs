@@ -76,10 +76,10 @@ test("Phase 5K-A-R34-I — Hardened Native Auth & Injection Prevention Suite", a
   async function setupTestDb() {
     const db = createTestDatabase();
 
-    // Seed active admin in admins table
+    // Seed active admin with explicit wallet.view permission in admins table
     await db.run(
       `INSERT INTO admins (telegram_id, role, permissions, active, created_at, updated_at)
-       VALUES (:uid, 'admin', '[]', 1, unixepoch(), unixepoch())`,
+       VALUES (:uid, 'admin', '["wallet.view"]', 1, unixepoch(), unixepoch())`,
       { ":uid": ADMIN_TELEGRAM_ID }
     );
 
@@ -243,24 +243,33 @@ test("Phase 5K-A-R34-I — Hardened Native Auth & Injection Prevention Suite", a
     assert.strictEqual(resFuture.body.code, "FUTURE_AUTH_DATE");
   });
 
-  await t.test("8. Access Control: Rejects verified non-admin caller with 403 Forbidden", async () => {
+  await t.test("8. Access Control: Rejects non-admin, empty-perm admin, wildcard non-super_admin, and unknown role with 403 Forbidden", async () => {
     const db = await setupTestDb();
+    await db.run(
+      `INSERT INTO admins (telegram_id, role, permissions, active, created_at, updated_at)
+       VALUES ('7489650457', 'admin', '[]', 1, unixepoch(), unixepoch()),
+              ('7489650458', 'admin', '["*"]', 1, unixepoch(), unixepoch()),
+              ('7489650459', 'superadmin', '["all"]', 1, unixepoch(), unixepoch()),
+              ('7489650460', 'unknown_role', '["wallet.view"]', 1, unixepoch(), unixepoch())`
+    );
     const handler = createLedgerSnapshotHandler({ db });
     const now = Math.floor(Date.now() / 1000);
 
-    const res = await handler(
-      { method: "POST" },
-      {
-        initData: {
-          user: { id: REGULAR_USER_TELEGRAM_ID, username: "regular_user" },
-          auth_date: now,
-        },
-      }
-    );
+    for (const uid of [REGULAR_USER_TELEGRAM_ID, "7489650457", "7489650458", "7489650459", "7489650460"]) {
+      const res = await handler(
+        { method: "POST" },
+        {
+          initData: {
+            user: { id: uid, username: "denied_caller" },
+            auth_date: now,
+          },
+        }
+      );
 
-    assert.strictEqual(res.status, 403);
-    assert.strictEqual(res.body.ok, false);
-    assert.strictEqual(res.body.code, "FORBIDDEN_ADMIN_ONLY");
+      assert.strictEqual(res.status, 403);
+      assert.strictEqual(res.body.ok, false);
+      assert.strictEqual(res.body.code, "FORBIDDEN_ADMIN_ONLY");
+    }
   });
 
   await t.test("9. Access Control: Accepts verified active admin, returns sanitized snapshot metrics, and preserves zero-mutation invariant", async () => {

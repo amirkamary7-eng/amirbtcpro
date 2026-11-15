@@ -9,7 +9,10 @@
 // - `tgcloud/lib/cloudflare-bridge.js` -> Hybrid split for AI, News, Market & Alerts
 // ============================================================================
 
-import { assertPublicDbProxyEnforced } from "./security-boundary.js";
+import {
+  assertPublicDbProxyEnforced,
+  isVerifiedStagingVaultIdentity,
+} from "./security-boundary.js";
 import { resolveStagingConfig, buildChannelJoinUrl } from "./staging-config.js";
 import {
   getBalance,
@@ -865,6 +868,11 @@ export function createCoreEndpointHandlers({
         // Fail closed: if requiredChannel is not configured, DB channel_joined = 1 cannot claim membership
         const joined = Boolean(targetChannel) && Number(userRow?.channel_joined || 0) === 1;
         const joinUrl = buildChannelJoinUrl(targetChannel);
+        const vaultStagingIdentity = !targetChannel
+          ? await privilegedGateway.getStagingIdentity()
+          : { telegramAppId: null, webAppOrigin: null };
+        const isStagingPreview = !targetChannel && isVerifiedStagingVaultIdentity(vaultStagingIdentity);
+        const stagingWebAppUrl = isStagingPreview ? `${vaultStagingIdentity.webAppOrigin}/` : null;
 
         const notificationPayload = joined
           ? {
@@ -896,11 +904,20 @@ export function createCoreEndpointHandlers({
                     }
                   : {}),
               }
-            : {
-                type: "bot_mandatory_join_unconfigured",
-                chat_id: uid,
-                text: "⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است و بررسی عضویت در دسترس نیست.",
-              };
+            : isStagingPreview && stagingWebAppUrl
+              ? {
+                  type: "bot_welcome",
+                  chat_id: uid,
+                  text: "به دستیار هوشمند AmirBTC خوش آمدید! برای ورود روی دکمه زیر بزنید.",
+                  reply_markup: {
+                    inline_keyboard: [[{ text: "ورود به مینی‌اپ AmirBTC", web_app: { url: stagingWebAppUrl } }]],
+                  },
+                }
+              : {
+                  type: "bot_mandatory_join_unconfigured",
+                  chat_id: uid,
+                  text: "⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است و بررسی عضویت در دسترس نیست.",
+                };
 
         const queued = await enqueueNotification(
           ctx.db,
@@ -2228,7 +2245,10 @@ export function createCoreEndpointHandlers({
         return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
       }
 
-      if (String(ticket.user_id) !== uid && !ctx.isAdmin) {
+      const canViewAsAdmin = Boolean(
+        ctx.hasPermission ? ctx.hasPermission("tickets.view") : ctx.isAdmin
+      );
+      if (String(ticket.user_id) !== uid && !canViewAsAdmin) {
         return ctx.json(
           { status: "error", code: "FORBIDDEN_TICKET_ACCESS", message: "Access denied to this ticket" },
           403
@@ -2355,7 +2375,9 @@ export function createCoreEndpointHandlers({
         idempotencyKey = trimmedKey;
       }
 
-      const isAdmin = Boolean(ctx.isAdmin);
+      const isAdmin = Boolean(
+        ctx.hasPermission ? ctx.hasPermission("tickets.reply") : ctx.isAdmin
+      );
       const priorTicket = await ctx.db.get(
         `SELECT * FROM ${p}tickets WHERE id = :id`,
         { ":id": cleanTicketId }
@@ -2820,7 +2842,10 @@ export function createCoreEndpointHandlers({
         `SELECT id, user_id FROM ${p}tickets WHERE id = :id OR CAST(id AS TEXT) = :id`,
         { ":id": cleanId }
       );
-      if (!ticket || (String(ticket.user_id) !== uid && !ctx.isAdmin)) {
+      const canDeleteAsAdmin = Boolean(
+        ctx.hasPermission ? ctx.hasPermission("tickets.close") : ctx.isAdmin
+      );
+      if (!ticket || (String(ticket.user_id) !== uid && !canDeleteAsAdmin)) {
         return ctx.json({ status: "error", code: "TICKET_NOT_FOUND", message: "Ticket not found" }, 404);
       }
       const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
@@ -3849,6 +3874,10 @@ export function createCoreEndpointHandlers({
         status: "success",
         is_admin: Boolean(ctx.isAdmin),
         user_id: String(ctx.user.id),
+        telegram_id: String(ctx.user.id),
+        role: ctx.adminRole || "",
+        permissions: Array.isArray(ctx.adminPermissions) ? ctx.adminPermissions : [],
+        is_super: Boolean(ctx.isSuperAdmin),
       });
     },
 

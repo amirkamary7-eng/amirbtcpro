@@ -34,6 +34,7 @@
 
 import { db as nativeDb } from "sdk/db";
 import { exportDestinationLedgerSnapshot } from "../lib/wallet-ledger.js";
+import { evaluateAdminAuthorization } from "../lib/security-boundary.js";
 
 function jsonResponse(status, payload) {
   return {
@@ -220,11 +221,11 @@ export function createLedgerSnapshotHandler(options = {}) {
 
     const userId = authResult.user.id;
 
-    // 5. Verify Administrator Authorization in `admins` table
+    // 5. Verify Administrator Authorization & `wallet.view` permission in `admins` table
     let adminRow = null;
     try {
       adminRow = await rawDb.get(
-        `SELECT id, role, active FROM admins WHERE telegram_id = :uid AND active = 1`,
+        `SELECT id, telegram_id, role, permissions, active FROM admins WHERE telegram_id = :uid AND active = 1`,
         { ":uid": userId }
       );
     } catch (dbErr) {
@@ -235,11 +236,14 @@ export function createLedgerSnapshotHandler(options = {}) {
       });
     }
 
-    if (!adminRow) {
+    const authz = evaluateAdminAuthorization(adminRow, "wallet.view");
+    if (!authz.authorized) {
       return jsonResponse(403, {
         ok: false,
         code: "FORBIDDEN_ADMIN_ONLY",
-        message: "Caller is not an active administrator",
+        message: authz.isAdmin
+          ? "Caller lacks required permission: wallet.view"
+          : "Caller is not an active administrator",
       });
     }
 

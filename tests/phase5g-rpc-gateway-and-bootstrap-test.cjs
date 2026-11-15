@@ -338,7 +338,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
       { ":uid": "76599340" }
     );
     await rawDb.run(
-      `INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'superadmin', 1)`,
+      `INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'super_admin', 1)`,
       { ":uid": "76599340" }
     );
     await rawDb.run(

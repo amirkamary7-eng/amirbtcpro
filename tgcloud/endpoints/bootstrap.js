@@ -44,6 +44,7 @@
 import { EndpointError } from "sdk";
 import { db as rawDb } from "sdk/db";
 import { runSecureBootstrap, normalizeBootstrapPrefix } from "../lib/bootstrap.js";
+import { evaluateAdminAuthorization } from "../lib/security-boundary.js";
 
 export const ADMIN_INIT_DATA_MAX_AGE_SECONDS = 300; // 5 minutes
 export const ADMIN_INIT_DATA_MAX_FUTURE_SKEW_SECONDS = 300; // 5 minutes
@@ -278,19 +279,24 @@ export function createBootstrapEndpointHandler(options = {}) {
     }
 
     const adminRow = await db.get(
-      `SELECT id, telegram_id, role, active
+      `SELECT id, telegram_id, role, permissions, active
        FROM ${adminsTableName}
        WHERE telegram_id = :uid
          AND active = 1
-         AND LOWER(TRIM(role)) IN ('admin', 'super_admin', 'superadmin')
        LIMIT 1`,
       { ":uid": userId }
     );
 
-    if (!adminRow) {
-      throw new EndpointError("Caller is not an active administrator", {
-        code: "FORBIDDEN_ADMIN_ONLY",
-      });
+    const authz = evaluateAdminAuthorization(adminRow, "system.maintenance");
+    if (!authz.authorized) {
+      throw new EndpointError(
+        authz.isAdmin
+          ? "Caller lacks required permission: system.maintenance"
+          : "Caller is not an active administrator",
+        {
+          code: "FORBIDDEN_ADMIN_ONLY",
+        }
+      );
     }
 
     // 6. Execute concurrency-safe, idempotent bootstrap & verification

@@ -394,19 +394,77 @@ export function createCloudflareBridge({
    * Resolves trading pair metadata via Cloudflare market service with deterministic fallback.
    */
   async function resolveChartSymbol(rawSymbol) {
-    const cleanSymbol = String(rawSymbol || "BTC").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-    if (!cleanSymbol || cleanSymbol.length > 20) {
-      return { ok: false, status: 400, code: "INVALID_SYMBOL", message: "Invalid chart symbol" };
+    const rawStr = rawSymbol === undefined || rawSymbol === null ? "BTC" : String(rawSymbol).trim();
+    if (!rawStr || rawStr.length > 20 || !/^[A-Za-z0-9/_-]+$/.test(rawStr)) {
+      return {
+        ok: false,
+        found: false,
+        status: 400,
+        symbol: null,
+        tv_symbol: null,
+        exchange: null,
+        code: "INVALID_SYMBOL",
+        message: "Invalid chart symbol",
+      };
     }
-    const baseCoin = cleanSymbol.endsWith("USDT") ? cleanSymbol.slice(0, -4) : cleanSymbol;
+
+    const cleanSymbol = rawStr.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (!cleanSymbol || cleanSymbol.length > 20) {
+      return {
+        ok: false,
+        found: false,
+        status: 400,
+        symbol: null,
+        tv_symbol: null,
+        exchange: null,
+        code: "INVALID_SYMBOL",
+        message: "Invalid chart symbol",
+      };
+    }
+
+    const UNSUPPORTED_STABLECOINS = new Set(["USDT", "USD", "USDC", "DAI", "BUSD", "TUSD", "FDUSD"]);
+    if (UNSUPPORTED_STABLECOINS.has(cleanSymbol)) {
+      return {
+        ok: false,
+        found: false,
+        status: 404,
+        symbol: cleanSymbol,
+        tv_symbol: null,
+        exchange: null,
+        code: "SYMBOL_NOT_FOUND",
+        message: "No chart available for stablecoin or fiat currency",
+      };
+    }
+
+    if (cleanSymbol !== "BTC" && cleanSymbol.endsWith("BTC") && cleanSymbol.length > 3) {
+      const tvSymbol = `BINANCE:${cleanSymbol}`;
+      return {
+        ok: true,
+        found: true,
+        status: "success",
+        symbol: cleanSymbol,
+        pair: cleanSymbol,
+        tv_symbol: tvSymbol,
+        tradingview_symbol: tvSymbol,
+        exchange: "BINANCE",
+        is_btc_pair: true,
+      };
+    }
+
+    const baseCoin = cleanSymbol.endsWith("USDT") && cleanSymbol.length > 4
+      ? cleanSymbol.slice(0, -4)
+      : cleanSymbol;
     const pairSymbol = `${baseCoin}USDT`;
+    const tvSymbol = `BINANCE:${pairSymbol}`;
 
     return {
       ok: true,
+      found: true,
       status: "success",
       symbol: baseCoin,
       pair: pairSymbol,
-      tradingview_symbol: `BINANCE:${pairSymbol}`,
+      tv_symbol: tvSymbol,
+      tradingview_symbol: tvSymbol,
       exchange: "BINANCE",
     };
   }
