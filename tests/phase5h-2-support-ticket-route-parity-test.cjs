@@ -154,17 +154,15 @@ async function setupSupportTicketTestContext(hooks = {}) {
     language_code: "fa",
   };
   await rawDb.run(
-    `INSERT INTO admins (telegram_id, role, active) VALUES (:uid, 'superadmin', 1)`,
+    `INSERT INTO admins (telegram_id, role, permissions, active) VALUES (:uid, 'super_admin', '["*"]', 1)`,
     { ":uid": String(adminUser.id) }
   );
 
   const app = createTelegramServerlessApp({
     rawDb,
-    adminTelegramIds: [String(adminUser.id)],
   });
   const rpcHandler = createRpcEndpointHandler({
     rawDb,
-    adminTelegramIds: [String(adminUser.id)],
   });
 
   const nowSec = Math.floor(Date.now() / 1000);

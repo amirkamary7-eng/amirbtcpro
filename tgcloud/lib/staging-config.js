@@ -220,6 +220,26 @@ export function resolveStagingConfig(options = {}, ctx = null) {
   });
 }
 
+export const EXPECTED_STAGING_APP_ID = TELEGRAM_TEST_APP_ID;
+export const EXPECTED_STAGING_WEBAPP_ORIGIN = "https://app8755978320.tgcloud.ai";
+
+export function normalizeWebAppOrigin(rawValue) {
+  const validated = validateWebAppUrl(rawValue);
+  if (!validated) return null;
+  try {
+    return new URL(validated).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function isVerifiedStagingIdentity(identity) {
+  if (!identity || typeof identity !== "object") return false;
+  const appId = validateTelegramAppId(identity.telegramAppId);
+  const origin = normalizeWebAppOrigin(identity.webAppOrigin ?? identity.webAppUrl);
+  return appId === EXPECTED_STAGING_APP_ID && origin === EXPECTED_STAGING_WEBAPP_ORIGIN;
+}
+
 export const STAGING_DEFAULT_CONFIG = resolveStagingConfig();
 
 export function getDefaultStagingConfig() {

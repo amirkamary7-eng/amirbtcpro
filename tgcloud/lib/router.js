@@ -16,6 +16,8 @@ import {
   assertPublicDbProxyEnforced,
   createPrivilegedGateway,
   parseQueryString,
+  evaluateAdminAuthorization,
+  hasAdminPermission,
 } from "./security-boundary.js";
 import { createSqliteQueryBridge } from "./sql-adapter.js";
 import { createCloudflareBridge } from "./cloudflare-bridge.js";
@@ -221,7 +223,8 @@ export function createTelegramServerlessApp({
   }
 
   const p = prefix || "";
-  const configuredAdminSet = new Set((adminTelegramIds || []).map((id) => String(id).trim()));
+  // adminTelegramIds is kept strictly for signature compatibility; DB `admins` table is authoritative.
+  void adminTelegramIds;
 
   // Seal rawDb inside the privileged gateway; extract ONLY the restricted public proxy
   const privilegedGateway = createPrivilegedGateway(rawDb, { prefix: p });
@@ -258,14 +261,35 @@ export function createTelegramServerlessApp({
     nowMs,
   });
 
-  async function checkIsAdmin(userId) {
-    const uid = String(userId);
-    if (configuredAdminSet.has(uid)) return true;
+  async function resolveAdminContext(userId) {
+    const uid = String(userId ?? "").trim();
+    if (!uid) {
+      return {
+        isAdmin: false,
+        isSuperAdmin: false,
+        role: "",
+        permissions: Object.freeze([]),
+      };
+    }
     const row = await publicDb.get(
-      `SELECT id, role, active FROM ${p}admins WHERE telegram_id = :uid AND active = 1`,
+      `SELECT id, telegram_id, role, permissions, active FROM ${p}admins WHERE telegram_id = :uid AND active = 1`,
       { ":uid": uid }
     );
-    return Boolean(row);
+    const authz = evaluateAdminAuthorization(row);
+    if (!authz.authorized) {
+      return {
+        isAdmin: false,
+        isSuperAdmin: false,
+        role: "",
+        permissions: Object.freeze([]),
+      };
+    }
+    return {
+      isAdmin: true,
+      isSuperAdmin: authz.isSuperAdmin,
+      role: authz.role,
+      permissions: authz.permissions,
+    };
   }
 
   async function handleRequest(requestInput) {
@@ -503,19 +527,38 @@ export function createTelegramServerlessApp({
         );
       }
 
-      const isAdmin = await checkIsAdmin(authResult.user.id);
+      const adminCtx = await resolveAdminContext(authResult.user.id);
       const authedCtx = Object.freeze({
         ...baseCtx,
         user: authResult.user,
         startParam: authResult.startParam || null,
         queryId: authResult.queryId || null,
-        isAdmin,
+        isAdmin: adminCtx.isAdmin,
+        isSuperAdmin: adminCtx.isSuperAdmin,
+        adminRole: adminCtx.role,
+        adminPermissions: adminCtx.permissions,
+        hasPermission(perm) {
+          return hasAdminPermission(adminCtx, perm);
+        },
       });
 
-      // Admin-only gate helper
-      const requireAdminGate = () => {
+      // Admin + Permission gate helper (fail-closed RBAC)
+      const requirePermissionGate = (requiredPermission) => {
         if (!authedCtx.isAdmin) {
-          return jsonResponse({ status: "error", code: "FORBIDDEN_ADMIN_ONLY", message: "Administrator access required" }, 403);
+          return jsonResponse(
+            { status: "error", code: "FORBIDDEN_ADMIN_ONLY", message: "Administrator access required" },
+            403
+          );
+        }
+        if (requiredPermission && !authedCtx.hasPermission(requiredPermission)) {
+          return jsonResponse(
+            {
+              status: "error",
+              code: "FORBIDDEN_ADMIN_ONLY",
+              message: `Administrator permission '${requiredPermission}' required`,
+            },
+            403
+          );
         }
         return null;
       };
@@ -626,7 +669,7 @@ export function createTelegramServerlessApp({
         return await handlers.handleReplyTicket(authedCtx, ticketId);
       }
       if (method === "POST" && /^\/api\/admin\/tickets\/[^/]*\/reply$/.test(pathname)) {
-        const adminCheck = requireAdminGate();
+        const adminCheck = requirePermissionGate("tickets.reply");
         if (adminCheck) return adminCheck;
         const ticketId = pathname.slice("/api/admin/tickets/".length, -"/reply".length);
         return await handlers.handleAdminReplyTicket(authedCtx, ticketId);
@@ -638,7 +681,7 @@ export function createTelegramServerlessApp({
 
       // ── Market Analyses
       if (method === "POST" && pathname === "/api/analyses") {
-        const adminCheck = requireAdminGate();
+        const adminCheck = requirePermissionGate("analysis.publish");
         if (adminCheck) return adminCheck;
         return await handlers.handleCreateAnalysis(authedCtx);
       }
@@ -652,12 +695,12 @@ export function createTelegramServerlessApp({
         return await handlers.handleRegisterCampaign(authedCtx, campaignId);
       }
       if (method === "POST" && pathname === "/api/admin/campaigns") {
-        const adminCheck = requireAdminGate();
+        const adminCheck = requirePermissionGate("campaigns.manage");
         if (adminCheck) return adminCheck;
         return await handlers.handleAdminCreateCampaign(authedCtx);
       }
       if (method === "GET" && /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]+\/registrations\/export$/.test(pathname)) {
-        const adminCheck = requireAdminGate();
+        const adminCheck = requirePermissionGate("campaigns.view");
         if (adminCheck) return adminCheck;
         const campaignId = pathname.split("/")[4];
         return await handlers.handleAdminExportCampaignRegistrationsCsv(authedCtx, campaignId);

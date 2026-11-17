@@ -255,6 +255,179 @@ export function base64UrlToString(b64url) {
  * - Never returns raw secret values to callers.
  * - Provides `getPublicDb()` which always returns a frozen `createPublicDbProxy(rawDb)`.
  */
+export const STAGING_VAULT_SECRET_KEYS = Object.freeze([
+  "STAGING_APP_ID",
+  "STAGING_WEBAPP_ORIGIN",
+]);
+export const EXPECTED_STAGING_APP_ID = "8755978320";
+export const EXPECTED_STAGING_WEBAPP_ORIGIN = "https://app8755978320.tgcloud.ai";
+
+const FORBIDDEN_STAGING_PRODUCTION_HOSTS = Object.freeze([
+  "api.amirbtc.com",
+  "amir-btc-assistant-api-production",
+]);
+
+function validateStagingAppIdValue(rawValue) {
+  if (rawValue === undefined || rawValue === null) return null;
+  const trimmed = String(rawValue).trim();
+  if (!/^\d{5,20}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function parseVerifiedHttpsOrigin(rawValue) {
+  if (typeof rawValue !== "string") return null;
+  const trimmed = rawValue.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (!/^https:\/\//i.test(trimmed)) return null;
+  const afterScheme = trimmed.slice(8);
+  const slashIdx = afterScheme.indexOf("/");
+  const qIdx = afterScheme.indexOf("?");
+  const hashIdx = afterScheme.indexOf("#");
+  let endHostIdx = afterScheme.length;
+  for (const idx of [slashIdx, qIdx, hashIdx]) {
+    if (idx !== -1 && idx < endHostIdx) endHostIdx = idx;
+  }
+  const hostPort = afterScheme.slice(0, endHostIdx).toLowerCase();
+  if (!hostPort || hostPort.includes("@")) return null;
+  if (!/^[a-z0-9.-]+(?::\d{1,5})?$/.test(hostPort)) return null;
+  const hostOnly = hostPort.split(":")[0];
+  if (!hostOnly || !hostOnly.includes(".")) return null;
+  const lowerAll = trimmed.toLowerCase();
+  for (const forbidden of FORBIDDEN_STAGING_PRODUCTION_HOSTS) {
+    if (hostOnly === forbidden || lowerAll.includes(forbidden)) return null;
+  }
+  return `https://${hostPort}`;
+}
+
+export function isVerifiedStagingVaultIdentity(identity) {
+  if (!identity || typeof identity !== "object") return false;
+  const appId = validateStagingAppIdValue(identity.telegramAppId);
+  const origin = parseVerifiedHttpsOrigin(identity.webAppOrigin ?? identity.webAppUrl);
+  return appId === EXPECTED_STAGING_APP_ID && origin === EXPECTED_STAGING_WEBAPP_ORIGIN;
+}
+
+export const VALID_ADMIN_ROLES = Object.freeze([
+  "super_admin",
+  "administrator",
+  "admin",
+  "content_manager",
+  "market_analyst",
+  "news_editor",
+  "support_manager",
+  "support_agent",
+  "wallet_manager",
+  "marketing_manager",
+  "moderator",
+  "superadmin",
+]);
+
+const VALID_ADMIN_ROLE_SET = new Set(VALID_ADMIN_ROLES);
+
+export function normalizeAdminRole(rawRole) {
+  if (typeof rawRole !== "string") return null;
+  const normalized = rawRole.trim().toLowerCase();
+  if (!normalized) return null;
+  return VALID_ADMIN_ROLE_SET.has(normalized) ? normalized : null;
+}
+
+export function parseAdminPermissions(rawPermissions, normalizedRole) {
+  if (!normalizedRole) return Object.freeze([]);
+  if (normalizedRole === "super_admin") return Object.freeze(["*"]);
+
+  let list = [];
+  if (Array.isArray(rawPermissions)) {
+    list = rawPermissions;
+  } else if (typeof rawPermissions === "string") {
+    const trimmed = rawPermissions.trim();
+    if (!trimmed) return Object.freeze([]);
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!Array.isArray(parsed)) return Object.freeze([]);
+      list = parsed;
+    } catch {
+      return Object.freeze([]);
+    }
+  } else {
+    return Object.freeze([]);
+  }
+
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const perm = item.trim().toLowerCase();
+    if (!perm) continue;
+    // Wildcards ('*', 'all', '*.*') are stripped for every non-super_admin role.
+    if (perm === "*" || perm === "all" || perm.includes("*")) continue;
+    if (!/^[a-z0-9][a-z0-9._:-]{0,63}$/.test(perm)) continue;
+    if (!seen.has(perm)) {
+      seen.add(perm);
+      out.push(perm);
+    }
+  }
+  return Object.freeze(out);
+}
+
+export function hasAdminPermission(adminCtx, requiredPermission) {
+  if (!adminCtx || adminCtx.isAdmin !== true) return false;
+  if (adminCtx.isSuperAdmin === true && adminCtx.role === "super_admin") return true;
+  if (typeof requiredPermission !== "string") return false;
+  const reqPerm = requiredPermission.trim().toLowerCase();
+  if (!reqPerm || reqPerm === "*" || reqPerm === "all" || reqPerm.includes("*")) {
+    return false;
+  }
+  return Array.isArray(adminCtx.permissions) && adminCtx.permissions.includes(reqPerm);
+}
+
+export function evaluateAdminAuthorization(adminRow, requiredPermission = null) {
+  if (!adminRow || typeof adminRow !== "object" || Number(adminRow.active) !== 1) {
+    return Object.freeze({
+      authorized: false,
+      isAdmin: false,
+      isSuperAdmin: false,
+      role: "",
+      permissions: Object.freeze([]),
+      reason: "INACTIVE_OR_MISSING_ADMIN",
+    });
+  }
+
+  const role = normalizeAdminRole(adminRow.role);
+  if (!role) {
+    return Object.freeze({
+      authorized: false,
+      isAdmin: false,
+      isSuperAdmin: false,
+      role: "",
+      permissions: Object.freeze([]),
+      reason: "UNKNOWN_ADMIN_ROLE",
+    });
+  }
+
+  const isSuperAdmin = role === "super_admin";
+  const permissions = parseAdminPermissions(adminRow.permissions, role);
+  const ctxObj = Object.freeze({
+    isAdmin: true,
+    isSuperAdmin,
+    role,
+    permissions,
+  });
+
+  if (requiredPermission !== null && requiredPermission !== undefined) {
+    const allowed = hasAdminPermission(ctxObj, String(requiredPermission));
+    return Object.freeze({
+      ...ctxObj,
+      authorized: allowed,
+      reason: allowed ? null : "FORBIDDEN_MISSING_PERMISSION",
+    });
+  }
+
+  return Object.freeze({
+    ...ctxObj,
+    authorized: true,
+    reason: null,
+  });
+}
+
 export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
   if (!rawDb || typeof rawDb !== "object") {
     throw new Error("PRIVILEGED_GATEWAY_INIT_ERROR: Valid rawDb instance is required");
@@ -314,6 +487,26 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
     async isBotConfigured() {
       const token = await resolveInternalSecret("BOT_TOKEN");
       return Boolean(token && token.length > 0);
+    },
+
+    async getStagingIdentity() {
+      try {
+        const [rawAppId, rawWebAppOrigin] = await Promise.all([
+          resolveInternalSecret("STAGING_APP_ID"),
+          resolveInternalSecret("STAGING_WEBAPP_ORIGIN"),
+        ]);
+        const telegramAppId = validateStagingAppIdValue(rawAppId);
+        const webAppOrigin = parseVerifiedHttpsOrigin(rawWebAppOrigin);
+        if (
+          telegramAppId !== EXPECTED_STAGING_APP_ID ||
+          webAppOrigin !== EXPECTED_STAGING_WEBAPP_ORIGIN
+        ) {
+          return Object.freeze({ telegramAppId: null, webAppOrigin: null });
+        }
+        return Object.freeze({ telegramAppId, webAppOrigin });
+      } catch {
+        return Object.freeze({ telegramAppId: null, webAppOrigin: null });
+      }
     },
 
     async verifyTelegramInitData(initDataRaw, verifyOpts = {}) {
@@ -577,4 +770,24 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
       });
     },
   });
+}
+
+export async function resolveRuntimeStagingIdentity({ privilegedGateway = null, db = null, prefix = "" } = {}) {
+  try {
+    if (privilegedGateway && typeof privilegedGateway.getStagingIdentity === "function") {
+      return await privilegedGateway.getStagingIdentity();
+    }
+    if (
+      db &&
+      typeof db === "object" &&
+      db.__isRestrictedPublicProxy !== true &&
+      typeof db.get === "function"
+    ) {
+      const gw = createPrivilegedGateway(db, { prefix });
+      return await gw.getStagingIdentity();
+    }
+  } catch {
+    // Fail closed when Vault/table/identity cannot be verified
+  }
+  return Object.freeze({ telegramAppId: null, webAppOrigin: null });
 }

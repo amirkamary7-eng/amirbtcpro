@@ -419,6 +419,12 @@ export function createRpcEndpointHandler(options = {}) {
         : {};
     delete safeBody.is_admin;
     delete safeBody.isAdmin;
+    delete safeBody.role;
+    delete safeBody.permissions;
+    delete safeBody.is_super;
+    delete safeBody.isSuper;
+    delete safeBody.adminRole;
+    delete safeBody.adminPermissions;
     delete safeBody.channel_joined;
     delete safeBody.joined;
     delete safeBody.simulate_join;

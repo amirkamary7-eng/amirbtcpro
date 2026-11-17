@@ -12,6 +12,10 @@ import { db as nativeDb } from "sdk/db";
 import { api as nativeApi } from "sdk/api";
 import { computeSha256Hex } from "./cascades.js";
 import {
+  resolveRuntimeStagingIdentity,
+  isVerifiedStagingVaultIdentity,
+} from "./security-boundary.js";
+import {
   DEFAULT_REQUIRED_CHANNEL as STAGING_DEFAULT_REQUIRED_CHANNEL,
   TELEGRAM_TEST_WEBAPP_URL,
   normalizeRequiredChannelHandle as normalizeStagingChannelHandle,
@@ -1629,7 +1633,15 @@ export async function syncMenuButton(
 /**
  * Builds the `/start` inline keyboard and message payload matching AmirBTC's contract.
  */
-export function buildStartMessageParams({ chatId, firstName, isJoined, requiredChannel, webAppUrl, startParam }) {
+export function buildStartMessageParams({
+  chatId,
+  firstName,
+  isJoined,
+  requiredChannel,
+  webAppUrl,
+  startParam,
+  allowStagingPreview = false,
+}) {
   const normalizedChannel = normalizeRequiredChannelHandle(requiredChannel);
   const cleanChannel = normalizedChannel && normalizedChannel.startsWith("@") ? normalizedChannel.slice(1) : null;
   const baseWebAppUrl = webAppUrl === undefined ? DEFAULT_WEBAPP_URL : validateWebAppUrl(webAppUrl);
@@ -1641,6 +1653,21 @@ export function buildStartMessageParams({ chatId, firstName, isJoined, requiredC
 
   if (!isJoined) {
     if (!normalizedChannel) {
+      if (allowStagingPreview && targetWebAppUrl) {
+        return {
+          chat_id: chatId,
+          text: `👋 سلام ${firstName || "تریدر عزیز"}! به دستیار هوشمند AmirBTC خوش آمدید.\n\n🚀 برای شروع، مینی‌اپ را باز کنید:`,
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: targetWebAppUrl } }],
+              [
+                { text: "📊 واچ‌لیست بازار", callback_data: "nav_watchlist" },
+                { text: "🎁 پاداش روزانه", callback_data: "nav_checkin" },
+              ],
+            ],
+          },
+        };
+      }
       return {
         chat_id: chatId,
         text: "👋 به دستیار هوشمند امیر بی‌تی‌سی خوش آمدید!\n\n⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است و بررسی عضویت در دسترس نیست.",
@@ -1768,14 +1795,29 @@ async function executeClaimedUpdateLogic({
     // Fail closed: if no valid requiredChannel is configured, DB channel_joined = 1 cannot override disabled verification
     const isJoined = Boolean(normalizedChannel) && Number(userRow?.channel_joined || 0) === 1;
 
+    // Vault-only Staging provenance: NEVER trust payload, ctx, HTTP headers, or file-default.
+    let isVerifiedStagingPreview = false;
+    let stagingPreviewWebAppUrl = null;
+    if (!normalizedChannel) {
+      const vaultStagingIdentity = await resolveRuntimeStagingIdentity({ db, prefix: p });
+      if (isVerifiedStagingVaultIdentity(vaultStagingIdentity)) {
+        isVerifiedStagingPreview = true;
+        stagingPreviewWebAppUrl = validateWebAppUrl(`${vaultStagingIdentity.webAppOrigin}/`);
+      }
+    }
+
+    const effectiveWebAppUrl = normalizedChannel ? webAppUrl : stagingPreviewWebAppUrl;
+    const showWebAppWithoutJoin = !isJoined && isVerifiedStagingPreview && Boolean(effectiveWebAppUrl);
+
     if (command === "/start") {
       const msgParams = buildStartMessageParams({
         chatId,
         firstName: user.first_name,
         isJoined,
         requiredChannel: normalizedChannel,
-        webAppUrl,
+        webAppUrl: normalizedChannel ? webAppUrl : stagingPreviewWebAppUrl,
         startParam,
+        allowStagingPreview: isVerifiedStagingPreview,
       });
       await invokeFencedTelegramSideEffect({
         db,
@@ -1790,8 +1832,8 @@ async function executeClaimedUpdateLogic({
         state,
         options,
       });
-      if (isJoined && webAppUrl) {
-        await syncMenuButton(apiClient, { webAppUrl });
+      if ((isJoined || showWebAppWithoutJoin) && effectiveWebAppUrl) {
+        await syncMenuButton(apiClient, { webAppUrl: effectiveWebAppUrl });
       }
       return {
         handled: true,
@@ -1799,7 +1841,8 @@ async function executeClaimedUpdateLogic({
         command: "/start",
         userId: user.id,
         channelJoined: isJoined,
-        ...(normalizedChannel ? {} : { disabled: true }),
+        ...(isVerifiedStagingPreview ? { stagingPreview: true } : {}),
+        ...(!normalizedChannel && !isVerifiedStagingPreview ? { disabled: true } : {}),
         startParam,
         referralAttributed: referralResult.attributed,
       };
@@ -1817,18 +1860,18 @@ async function executeClaimedUpdateLogic({
         method: "sendMessage",
         params: {
           chat_id: chatId,
-          text: isJoined
+          text: isJoined || showWebAppWithoutJoin
             ? "📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و ورود به مینی‌اپ\n• /help — نمایش این راهنما\n• برای دریافت پاداش روزانه و مدیریت هشدارهای قیمت از دکمه مینی‌اپ استفاده کنید."
             : normalizedChannel
               ? (cleanChannel
                   ? `📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و بررسی عضویت\n• /help — نمایش این راهنما\n📌 برای ورود به مینی‌اپ، ابتدا در کانال رسمی @${cleanChannel} عضو شوید.`
                   : "📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و بررسی عضویت\n• /help — نمایش این راهنما\n📌 برای ورود به مینی‌اپ، ابتدا در کانال رسمی عضو شوید.")
               : "📖 راهنمای دستیار هوشمند AmirBTC:\n\n• /start — راه‌اندازی و بررسی وضعیت\n• /help — نمایش این راهنما\n⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است.",
-          ...(isJoined
-            ? (webAppUrl
+          ...(isJoined || showWebAppWithoutJoin
+            ? (effectiveWebAppUrl
                 ? {
                     reply_markup: {
-                      inline_keyboard: [[{ text: "🚀 ورود به مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
+                      inline_keyboard: [[{ text: "🚀 ورود به مینی‌اپ AmirBTC", web_app: { url: effectiveWebAppUrl } }]],
                     },
                   }
                 : {})
@@ -1845,7 +1888,8 @@ async function executeClaimedUpdateLogic({
         command: "/help",
         userId: user.id,
         channelJoined: isJoined,
-        ...(normalizedChannel ? {} : { disabled: true }),
+        ...(isVerifiedStagingPreview ? { stagingPreview: true } : {}),
+        ...(!normalizedChannel && !isVerifiedStagingPreview ? { disabled: true } : {}),
       };
     }
 
@@ -1860,18 +1904,18 @@ async function executeClaimedUpdateLogic({
       method: "sendMessage",
       params: {
         chat_id: chatId,
-        text: isJoined
+        text: isJoined || showWebAppWithoutJoin
           ? "🤖 برای استفاده از امکانات دستیار هوشمند AmirBTC، از دستور /start یا دکمه زیر استفاده کنید:"
           : normalizedChannel
             ? (cleanChannel
                 ? `📌 برای استفاده از امکانات دستیار هوشمند AmirBTC، ابتدا در کانال رسمی @${cleanChannel} عضو شوید:`
                 : "📌 برای استفاده از امکانات دستیار هوشمند AmirBTC، ابتدا در کانال رسمی عضو شوید:")
             : "⚠️ تنظیمات کانال رسمی برای این محیط پیکربندی نشده است و بررسی عضویت در دسترس نیست.",
-        ...(isJoined
-          ? (webAppUrl
+        ...(isJoined || showWebAppWithoutJoin
+          ? (effectiveWebAppUrl
               ? {
                   reply_markup: {
-                    inline_keyboard: [[{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: webAppUrl } }]],
+                    inline_keyboard: [[{ text: "🚀 باز کردن مینی‌اپ AmirBTC", web_app: { url: effectiveWebAppUrl } }]],
                   },
                 }
               : {})
@@ -1889,7 +1933,8 @@ async function executeClaimedUpdateLogic({
       command: "non_command_message",
       userId: user.id,
       channelJoined: isJoined,
-      ...(normalizedChannel ? {} : { disabled: true }),
+      ...(isVerifiedStagingPreview ? { stagingPreview: true } : {}),
+      ...(!normalizedChannel && !isVerifiedStagingPreview ? { disabled: true } : {}),
     };
   }
 

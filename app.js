@@ -3551,10 +3551,18 @@ async function resolveChartSymbol(symbol) {
     if (API_BASE) {
         try {
             const data = await apiFetch(`/api/charts/resolve?symbol=${encodeURIComponent(symbol)}`);
-            if (data && data.found && data.tv_symbol) {
-                Cache.set(cacheKey, data, 3600);
-                setLsChartSymbol(symbol, data);
-                return data;
+            const resolvedTvSymbol = data?.tv_symbol || data?.tradingview_symbol || null;
+            const resolvedFound = data && (data.found === true || (data.found !== false && data.ok === true && Boolean(resolvedTvSymbol)));
+            if (resolvedFound && resolvedTvSymbol) {
+                const normalizedData = {
+                    ...data,
+                    found: true,
+                    tv_symbol: resolvedTvSymbol,
+                    exchange: data.exchange || (resolvedTvSymbol.includes(':') ? resolvedTvSymbol.split(':')[0] : null),
+                };
+                Cache.set(cacheKey, normalizedData, 3600);
+                setLsChartSymbol(symbol, normalizedData);
+                return normalizedData;
             }
             // Backend said genuinely not found → trust it (short cache, retry later)
             if (data && data.found === false) {

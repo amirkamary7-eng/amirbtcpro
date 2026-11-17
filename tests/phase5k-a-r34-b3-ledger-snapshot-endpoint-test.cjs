@@ -111,10 +111,10 @@ test("Phase 5K-A-R34-B3 — Secure Ledger Snapshot Endpoint Suite", async (t) =>
       { callerToken: INTERNAL_VAULT_ACCESS }
     );
 
-    // Seed admin in admins table
+    // Seed super_admin in admins table
     await db.run(
       `INSERT INTO admins (telegram_id, role, permissions, active, created_at, updated_at)
-       VALUES (:tid, 'superadmin', '["all"]', 1, unixepoch(), unixepoch())`,
+       VALUES (:tid, 'super_admin', '["*"]', 1, unixepoch(), unixepoch())`,
       { ":tid": ADMIN_TELEGRAM_ID }
     );
 
@@ -159,7 +159,7 @@ test("Phase 5K-A-R34-B3 — Secure Ledger Snapshot Endpoint Suite", async (t) =>
     assert.strictEqual(resBadAuth.body.ok, false);
   });
 
-  await t.test("3. Rejects request with tampered/invalid signature with 401 Unauthorized", async () => {
+  await t.test("3. Rejects request with untrusted client headers without verified platform context with 401 Unauthorized", async () => {
     const db = await setupDbWithSecretsAndAdmins();
     const handler = createLedgerSnapshotHandler({ db });
 
@@ -167,34 +167,31 @@ test("Phase 5K-A-R34-B3 — Secure Ledger Snapshot Endpoint Suite", async (t) =>
       { id: ADMIN_TELEGRAM_ID, username: "admin_user" },
       TEST_BOT_TOKEN
     );
-
-    // Tamper the initData by replacing user ID
     const tamperedInitData = validInitData.replace(ADMIN_TELEGRAM_ID, "999999999");
 
     const res = await handler({
       method: "POST",
       headers: { "x-telegram-init-data": tamperedInitData },
     });
-
     assert.strictEqual(res.status, 401);
     assert.strictEqual(res.body.ok, false);
-    assert.strictEqual(res.body.code, "INIT_DATA_SIGNATURE_MISMATCH");
+    assert.strictEqual(res.body.code, "UNAUTHORIZED_UNTRUSTED_CLIENT_HEADER");
   });
 
   await t.test("4. Rejects authenticated non-admin user with 403 Forbidden", async () => {
     const db = await setupDbWithSecretsAndAdmins();
     const handler = createLedgerSnapshotHandler({ db });
+    const now = Math.floor(Date.now() / 1000);
 
-    const regularUserInitData = await signTelegramWebAppInitData(
-      { id: REGULAR_USER_TELEGRAM_ID, username: "regular_user" },
-      TEST_BOT_TOKEN
+    const res = await handler(
+      { method: "POST" },
+      {
+        initData: {
+          user: { id: REGULAR_USER_TELEGRAM_ID, username: "regular_user" },
+          auth_date: now,
+        },
+      }
     );
-
-    const res = await handler({
-      method: "POST",
-      headers: { "x-telegram-init-data": regularUserInitData },
-    });
-
     assert.strictEqual(res.status, 403);
     assert.strictEqual(res.body.ok, false);
     assert.strictEqual(res.body.code, "FORBIDDEN_ADMIN_ONLY");
@@ -203,20 +200,21 @@ test("Phase 5K-A-R34-B3 — Secure Ledger Snapshot Endpoint Suite", async (t) =>
   await t.test("5. Accepts cryptographically valid admin request, returns sanitized summary, and executes in read-only mode", async () => {
     const db = await setupDbWithSecretsAndAdmins();
     const handler = createLedgerSnapshotHandler({ db });
-
-    const adminInitData = await signTelegramWebAppInitData(
-      { id: ADMIN_TELEGRAM_ID, username: "admin_user" },
-      TEST_BOT_TOKEN
-    );
+    const now = Math.floor(Date.now() / 1000);
 
     // Capture DB state before call
     const txBefore = await db.all("SELECT * FROM token_transactions");
     const balBefore = await db.all("SELECT * FROM token_balances");
 
-    const res = await handler({
-      method: "POST",
-      headers: { "x-telegram-init-data": adminInitData },
-    });
+    const res = await handler(
+      { method: "POST" },
+      {
+        initData: {
+          user: { id: ADMIN_TELEGRAM_ID, username: "admin_user" },
+          auth_date: now,
+        },
+      }
+    );
 
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.body.ok, true);
@@ -255,5 +253,45 @@ test("Phase 5K-A-R34-B3 — Secure Ledger Snapshot Endpoint Suite", async (t) =>
     assert.strictEqual(res.body.balances, undefined);
     assert.strictEqual(res.body.user_id, undefined);
     assert.strictEqual(res.body.telegram_id, undefined);
+  });
+
+
+  await t.test("6. Rejects legacy 'superadmin' with ['all'] and accepts 'admin' with explicit 'wallet.view'", async () => {
+    const db = await setupDbWithSecretsAndAdmins();
+    const handler = createLedgerSnapshotHandler({ db });
+    const now = Math.floor(Date.now() / 1000);
+
+    await db.run(
+      `INSERT INTO admins (telegram_id, role, permissions, active, created_at, updated_at)
+       VALUES ('555111222', 'superadmin', '["all"]', 1, unixepoch(), unixepoch())`
+    );
+    await db.run(
+      `INSERT INTO admins (telegram_id, role, permissions, active, created_at, updated_at)
+       VALUES ('555111333', 'admin', '["wallet.view"]', 1, unixepoch(), unixepoch())`
+    );
+
+    const legacyRes = await handler(
+      { method: "POST" },
+      {
+        initData: {
+          user: { id: "555111222", username: "legacy_superadmin" },
+          auth_date: now,
+        },
+      }
+    );
+    assert.strictEqual(legacyRes.status, 403);
+    assert.strictEqual(legacyRes.body.code, "FORBIDDEN_ADMIN_ONLY");
+
+    const walletRes = await handler(
+      { method: "POST" },
+      {
+        initData: {
+          user: { id: "555111333", username: "wallet_admin" },
+          auth_date: now,
+        },
+      }
+    );
+    assert.strictEqual(walletRes.status, 200);
+    assert.strictEqual(walletRes.body.ok, true);
   });
 });
