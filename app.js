@@ -493,6 +493,9 @@ let _lastHeartbeatSuccessTs = 0; // P0-1: timestamp of last successful heartbeat
 let allCoins = [];
 let allForexPairs = []; // Forex data from /api/forex
 let _forexLoadSeq = 0; // PHASE 31 ISSUE 4: loadForexData sequence token — an older /api/forex response must never overwrite a newer one (poll cache-miss racing a manual force refresh)
+let _forexDataStatus = 'idle'; // P3-H.32-B2: 'idle' | 'loading' | 'ok' | 'warn' | 'offline' | 'error'
+let _forexHydratedFromLs = false; // P3-H.32-B2: true while holding unverified cold-open localStorage snapshot
+let _lastCryptoStatusMode = 'ok'; // P3-H.32-B2: preserve crypto status badge when switching away from forex tab
 let globalMarketData = null; // P2-1: { totalMarketCap, totalVolume, btcDominance }
 let currentMarketTab = 'overview';
 let currentMainTab = 'crypto';   // crypto | forex | watchlist
@@ -1034,6 +1037,10 @@ async function _bootstrapUserImpl() {
         if (API_BASE && typeof loadMarketData === 'function') {
             const authEpoch = (typeof _authTransitionEpoch === 'number' && _authTransitionEpoch > 0) ? _authTransitionEpoch : 1;
             loadMarketData(false, { retryAfterAuth: true, authEpoch }).catch(() => {});
+        }
+        if (API_BASE && typeof loadForexData === 'function') {
+            const authEpoch = (typeof _authTransitionEpoch === 'number' && _authTransitionEpoch > 0) ? _authTransitionEpoch : 1;
+            loadForexData(false, { retryAfterAuth: true, authEpoch }).catch(() => {});
         }
         // CSS-level admin visibility — add class AFTER bootstrap confirms admin status
         if (isCurrentUserAdmin) {
@@ -3513,13 +3520,12 @@ function formatCalendarTime(timestamp) {
 async function resolveChartSymbol(symbol) {
     const cacheKey = `chart_${symbol}`;
     const cached = Cache.get(cacheKey);
-    if (cached) return cached;
+    if (cached && !cached.transient) return cached;
 
     // ── PERFORMANCE: Check localStorage cache (6h TTL) for instant repeat lookup ──
-    // This avoids a network round-trip entirely for coins the user has opened before.
+    // Only positive hits (found: true) are persisted to 6h localStorage.
     const lsCached = getLsChartSymbol(symbol);
-    if (lsCached) {
-        // Also set in in-memory cache for subsequent calls in the same session
+    if (lsCached && lsCached.found === true && lsCached.tv_symbol) {
         Cache.set(cacheKey, lsCached, 3600);
         return lsCached;
     }
@@ -3530,10 +3536,6 @@ async function resolveChartSymbol(symbol) {
     }
 
     // ── BTC PAIR SHORTCUT ──
-    // If symbol ends with "BTC" (e.g. "ETHBTC", "SOLBTC"), resolve directly to
-    // a TradingView BTC pair symbol (e.g. "BINANCE:ETHBTC") WITHOUT calling the
-    // backend. The backend's resolveChartExchange always appends "USDT"/"USD"
-    // which would turn "ETHBTC" into "ETHBTCUSDT" (wrong).
     if (symUpper !== 'BTC' && symUpper.endsWith('BTC') && symUpper.length > 3) {
         const base = symUpper.slice(0, -3);
         if (base.length >= 2 && /^[A-Z0-9]+$/.test(base)) {
@@ -3552,20 +3554,17 @@ async function resolveChartSymbol(symbol) {
     }
 
     // Skip stablecoins and fiat that don't have meaningful crypto charts.
-    // These would return "Symbol not found" in the TradingView widget.
     const skipSymbols = ['USDT', 'USD', 'USDC', 'DAI', 'BUSD', 'TUSD', 'FDUSD'];
     if (skipSymbols.includes(symUpper)) {
         const notFound = { found: false, symbol: symUpper, exchange: null, tv_symbol: null };
         Cache.set(cacheKey, notFound, 300);
-        setLsChartSymbol(symbol, notFound);
         return notFound;
     }
 
+    let backendHadTransientError = false;
+    let fallbackHadTransientError = false;
+
     // ── PRIMARY: backend resolver ──
-    // Backend queries TradingView scanner API (batch) across 10 exchanges:
-    //   Binance > Bybit > OKX > Bitget > KuCoin > MEXC > Gate > HTX > Coinbase > Kraken
-    // USDT pairs on crypto exchanges, USD pairs on Coinbase/Kraken.
-    // Results cached 1h per symbol in APP_CACHE.
     if (API_BASE) {
         try {
             const data = await apiFetch(`/api/charts/resolve?symbol=${encodeURIComponent(symbol)}`);
@@ -3582,22 +3581,21 @@ async function resolveChartSymbol(symbol) {
                 setLsChartSymbol(symbol, normalizedData);
                 return normalizedData;
             }
-            // Backend said genuinely not found → trust it (short cache, retry later)
-            if (data && data.found === false) {
-                Cache.set(cacheKey, data, 300);
-                setLsChartSymbol(symbol, data);
-                return data;
+            // Confirmed negative (not transient error) → short 300s in-memory Cache only, never 6h LS
+            if (data && data.found === false && !data.transient && !data.error) {
+                const notFound = { ...data, found: false };
+                Cache.set(cacheKey, notFound, 300);
+                return notFound;
             }
-        } catch (e) { console.warn('resolveChartSymbol backend failed, trying client-side scanner:', e); }
+            backendHadTransientError = true;
+        } catch (e) {
+            backendHadTransientError = true;
+            console.warn('resolveChartSymbol backend failed, trying client-side scanner:', e);
+        }
     }
 
-
     // ── LAST-RESORT FALLBACK: client-side TradingView scanner ──
-    // Used only if the backend is completely unreachable. Queries TradingView's
-    // public scanner API directly from the browser. This is the same API the
-    // backend uses, so it covers ALL 10 exchanges in one call.
-    // NOTE: The scanner API supports CORS for browser requests (TradingView's
-    // own website uses it client-side), so this works from the Mini App.
+    let timeoutId = null;
     try {
         const candidates = [
             `BINANCE:${symUpper}USDT`, `BYBIT:${symUpper}USDT`,
@@ -3606,16 +3604,16 @@ async function resolveChartSymbol(symbol) {
             `GATE:${symUpper}USDT`, `HTX:${symUpper}USDT`,
             `COINBASE:${symUpper}USD`, `KRAKEN:${symUpper}USD`,
         ];
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 5000);
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        if (controller) timeoutId = setTimeout(() => controller.abort(), 5000);
         const resp = await fetch('https://scanner.tradingview.com/crypto/scan', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
             body: JSON.stringify({ symbols: { tickers: candidates }, columns: ['name', 'close'] }),
-            signal: controller.signal,
+            signal: controller ? controller.signal : undefined,
         });
-        clearTimeout(timeoutId);
-        if (resp.ok) {
+        if (timeoutId) { clearTimeout(timeoutId); timeoutId = null; }
+        if (resp && resp.ok) {
             const data = await resp.json();
             const foundSet = new Set((data?.data || []).map(r => r.s));
             for (const candidate of candidates) {
@@ -3634,13 +3632,24 @@ async function resolveChartSymbol(symbol) {
                     return result;
                 }
             }
+        } else {
+            fallbackHadTransientError = true;
         }
-    } catch (e) { console.warn('client-side scanner fallback failed:', e); }
+    } catch (e) {
+        fallbackHadTransientError = true;
+        console.warn('client-side scanner fallback failed:', e);
+    } finally {
+        if (timeoutId) { clearTimeout(timeoutId); timeoutId = null; }
+    }
 
-    // No chart available for this symbol on ANY exchange TradingView tracks
+    // Never poison Cache or 6h localStorage on transient network/abort/5xx failures
+    if (backendHadTransientError || fallbackHadTransientError) {
+        return { found: false, transient: true, symbol: symUpper, exchange: null, tv_symbol: null };
+    }
+
+    // Confirmed unavailable across providers: short in-memory Cache only (never 6h LS)
     const notFound = { found: false, symbol: symUpper, exchange: null, tv_symbol: null };
-    Cache.set(cacheKey, notFound, 300); // Short cache — retry sooner if listed later
-    setLsChartSymbol(symbol, notFound);
+    Cache.set(cacheKey, notFound, 300);
     return notFound;
 }
 
@@ -4505,7 +4514,14 @@ async function loadMarketOverview() {
  *     existing market_error empty state — it never claims to be live.
  * Element is display:none by default → zero layout impact when healthy.
  */
-function setMarketDataStatus(mode) {
+function setMarketDataStatus(mode, source = 'crypto') {
+    if (source !== 'forex' && typeof _lastCryptoStatusMode !== 'undefined') {
+        _lastCryptoStatusMode = mode || 'ok';
+    }
+    if (typeof currentMarketTab === 'string') {
+        if (source === 'forex' && currentMarketTab !== 'forex') return;
+        if (source !== 'forex' && currentMarketTab === 'forex') return;
+    }
     const el = document.getElementById('mkt-data-status');
     if (!el) return;
     if (mode === 'warn') {
@@ -4877,42 +4893,182 @@ function refreshMarketData() {
 /**
  * Load forex pair data from backend.
  */
-async function loadForexData(force = false) {
+async function loadForexData(force = false, opts = {}) {
+    const st = loadForexData._state || (loadForexData._state = {
+        activePromise: null,
+        activeForce: false,
+        queuedForcePromise: null,
+        queuedAuthRetryPromise: null,
+        lastAuthRetryEpoch: null,
+    });
     if (!API_BASE) return;
-    // PHASE 31 ISSUE 4 (race guard): sequence token so an older, slower /api/forex
-    // response can never overwrite a newer one (e.g. the 60s poll's cache-miss
-    // fetch racing a manual force refresh). Same pattern as the detail modal's
-    // _detailLoadToken guard.
-    const mySeq = ++_forexLoadSeq;
-    try {
-        if (!force) {
-            const cached = Cache.get('forex');
-            if (cached?.length) {
-                if (mySeq !== _forexLoadSeq) return; // a newer call owns the state
-                allForexPairs = cached;
-                renderMarket();
-                // Also persist to localStorage for instant cold-open hydration
-                try { localStorage.setItem('forex_data_cache', JSON.stringify({ data: allForexPairs, ts: Date.now() })); } catch {}
-                return;
+
+    const isForce = force === true;
+    const retryAfterAuth = Boolean(opts && opts.retryAfterAuth);
+    const authEpoch = (opts && typeof opts.authEpoch === 'number')
+        ? opts.authEpoch
+        : (typeof _authTransitionEpoch === 'number' ? _authTransitionEpoch : null);
+
+    const setForexStatus = (mode) => {
+        if (typeof _forexDataStatus !== 'undefined') _forexDataStatus = mode;
+        if (typeof setMarketDataStatus === 'function') setMarketDataStatus(mode, 'forex');
+    };
+    const isLsHydrated = () => (typeof _forexHydratedFromLs !== 'undefined') ? _forexHydratedFromLs : false;
+    const setLsHydrated = (val) => {
+        if (typeof _forexHydratedFromLs !== 'undefined') _forexHydratedFromLs = Boolean(val);
+    };
+    const safeRenderMarket = () => {
+        if (typeof renderMarket === 'function') renderMarket();
+    };
+    const safeRenderWatchlist = () => {
+        if (typeof renderWatchlist === 'function') renderWatchlist();
+    };
+    const hasVerifiedCache = () => !isLsHydrated() && Boolean(Cache.get('forex')?.length);
+
+    async function _runForexFetch(runForce) {
+        const mySeq = ++_forexLoadSeq;
+        try {
+            if (!runForce && !isLsHydrated()) {
+                const cached = Cache.get('forex');
+                if (cached?.length) {
+                    if (mySeq !== _forexLoadSeq) return;
+                    allForexPairs = cached;
+                    setLsHydrated(false);
+                    setForexStatus('ok');
+                    // Do NOT refresh localStorage forex_data_cache timestamp on cache hits
+                    safeRenderMarket();
+                    return;
+                }
             }
+            if (typeof _forexDataStatus !== 'undefined') _forexDataStatus = 'loading';
+            if (typeof currentMarketTab === 'string' && currentMarketTab === 'forex' && !allForexPairs.length) {
+                safeRenderMarket();
+            }
+            const res = await apiFetch('/api/forex');
+            if (mySeq !== _forexLoadSeq) return; // stale response rejected
+            if (res && res.status === 'success' && Array.isArray(res.data) && res.data.length > 0) {
+                allForexPairs = res.data;
+                setLsHydrated(false);
+                if (res.stale === true) {
+                    // Never promote stale backend data to fresh 120s/LS caches
+                    setForexStatus('warn');
+                } else {
+                    Cache.set('forex', allForexPairs, 120);
+                    try { localStorage.setItem('forex_data_cache', JSON.stringify({ data: allForexPairs, ts: Date.now() })); } catch {}
+                    setForexStatus('ok');
+                }
+                safeRenderMarket();
+                safeRenderWatchlist();
+            } else {
+                setForexStatus(allForexPairs.length ? 'offline' : 'error');
+                safeRenderMarket();
+            }
+        } catch (e) {
+            if (mySeq !== _forexLoadSeq) return;
+            console.warn('Forex data load failed:', e);
+            setForexStatus(allForexPairs.length ? 'offline' : 'error');
+            safeRenderMarket();
         }
-        const res = await apiFetch('/api/forex');
-        if (mySeq !== _forexLoadSeq) return; // stale response rejected
-        if (res.status === 'success' && Array.isArray(res.data)) {
-            allForexPairs = res.data;
-            Cache.set('forex', allForexPairs, 120);
-            // Persist to localStorage for instant cold-open hydration
-            try { localStorage.setItem('forex_data_cache', JSON.stringify({ data: allForexPairs, ts: Date.now() })); } catch {}
-            // PHASE 31 ISSUE 4: renderWatchlist() added so forex rows inside the
-            // watchlist tab reflect the fresh prices on the same refresh tap
-            // (same renderMarket()+renderWatchlist() pairing loadMarketData uses).
-            // Idempotent for the existing 60s-poll cache-hit callers.
-            renderMarket();
-            renderWatchlist();
-        }
-    } catch (e) {
-        console.warn('Forex data load failed:', e);
     }
+
+    function startActive(runForce) {
+        let promise;
+        promise = Promise.resolve(_runForexFetch(runForce)).finally(() => {
+            if (st.activePromise === promise) {
+                st.activePromise = null;
+                st.activeForce = false;
+            }
+        });
+        st.activePromise = promise;
+        st.activeForce = Boolean(runForce);
+        return promise;
+    }
+
+    if (isForce) {
+        if (st.queuedForcePromise) {
+            return st.queuedForcePromise;
+        }
+        if (st.activePromise) {
+            if (!st.activeForce) {
+                // Serialize forced refresh behind active non-forced request
+                const prior = st.activePromise;
+                let queued;
+                queued = (async () => {
+                    try { await prior; } catch (_) {}
+                    let hops = 0;
+                    while (st.activePromise && !st.activeForce && hops++ < 3) {
+                        const waitTarget = st.activePromise;
+                        try { await waitTarget; } catch (_) {}
+                    }
+                    const nextRun = (st.activePromise && st.activeForce)
+                        ? st.activePromise
+                        : startActive(true);
+                    if (st.queuedForcePromise === queued) st.queuedForcePromise = null;
+                    return await nextRun;
+                })().finally(() => {
+                    if (st.queuedForcePromise === queued) st.queuedForcePromise = null;
+                });
+                st.queuedForcePromise = queued;
+                return st.queuedForcePromise;
+            }
+            // Concurrent forced refresh: launch newer seq so stale response guard rejects older
+            return startActive(true);
+        }
+        return startActive(true);
+    }
+
+    if (retryAfterAuth) {
+        if (st.queuedAuthRetryPromise) {
+            st.lastAuthRetryEpoch = authEpoch;
+            return st.queuedAuthRetryPromise;
+        }
+        if (st.lastAuthRetryEpoch === authEpoch) {
+            return st.queuedForcePromise || st.activePromise || undefined;
+        }
+        if (!st.activePromise && !st.queuedForcePromise && hasVerifiedCache()) {
+            st.lastAuthRetryEpoch = authEpoch;
+            return;
+        }
+        st.lastAuthRetryEpoch = authEpoch;
+        if (st.queuedForcePromise) {
+            return st.queuedForcePromise;
+        }
+        if (st.activePromise) {
+            let retryPromise;
+            retryPromise = (async () => {
+                let hops = 0;
+                while ((st.activePromise || st.queuedForcePromise) && hops++ < 3) {
+                    if (st.queuedForcePromise) {
+                        if (st.queuedAuthRetryPromise === retryPromise) st.queuedAuthRetryPromise = null;
+                        return await st.queuedForcePromise;
+                    }
+                    const waitTarget = st.activePromise;
+                    if (!waitTarget) break;
+                    try { await waitTarget; } catch (_) {}
+                }
+                if (hasVerifiedCache()) {
+                    if (st.queuedAuthRetryPromise === retryPromise) st.queuedAuthRetryPromise = null;
+                    return;
+                }
+                const nextRun = startActive(false);
+                if (st.queuedAuthRetryPromise === retryPromise) st.queuedAuthRetryPromise = null;
+                return await nextRun;
+            })().finally(() => {
+                if (st.queuedAuthRetryPromise === retryPromise) st.queuedAuthRetryPromise = null;
+            });
+            st.queuedAuthRetryPromise = retryPromise;
+            return retryPromise;
+        }
+        return startActive(false);
+    }
+
+    if (st.queuedForcePromise) {
+        return st.queuedForcePromise;
+    }
+    if (st.activePromise) {
+        return st.activePromise;
+    }
+    return startActive(false);
 }
 
 //#endregion
@@ -5382,11 +5538,38 @@ function renderMarket() {
     // Tab-based rendering (no search)
     if (currentMarketTab === 'forex') {
         if (!allForexPairs.length) {
-            // ROOT CAUSE FIX: Show a proper error state instead of infinite skeleton.
-            // Previously, if forex data failed to load (auth required, network error),
-            // the skeleton showed FOREVER with no feedback to the user.
-            // Now we show a clear message with a retry button.
+            const hasQueuedForex = Boolean(
+                typeof loadForexData === 'function' &&
+                loadForexData._state &&
+                (loadForexData._state.queuedForcePromise || loadForexData._state.queuedAuthRetryPromise)
+            );
+            const isForexLoading = _forexDataStatus === 'loading' ||
+                (_forexDataStatus === 'idle' && Boolean(typeof loadForexData === 'function' && loadForexData._state && loadForexData._state.activePromise)) ||
+                hasQueuedForex;
+            if (isForexLoading) {
+                setMarketDataStatus('ok', 'forex');
+                list.innerHTML = Array(6).fill(`
+                    <div class="market-skeleton">
+                        <div class="market-skeleton-left">
+                            <div class="market-skeleton-icon"></div>
+                            <div class="market-skeleton-text">
+                                <div class="market-skeleton-line"></div>
+                                <div class="market-skeleton-line"></div>
+                            </div>
+                        </div>
+                        <div class="market-skeleton-right">
+                            <div class="market-skeleton-block"></div>
+                            <div class="market-skeleton-block"></div>
+                        </div>
+                    </div>`).join('');
+                return;
+            }
             const isGuest = (typeof isGuestUserId === 'function' ? isGuestUserId(getUserId()) : String(getUserId()).startsWith('guest_'));
+            if (_forexDataStatus === 'offline' || _forexDataStatus === 'warn') {
+                setMarketDataStatus(_forexDataStatus, 'forex');
+            } else {
+                setMarketDataStatus('ok', 'forex');
+            }
             list.innerHTML = isGuest
                 ? `<div class="market-error-state">
                     <div class="market-error-icon">
@@ -5401,12 +5584,17 @@ function renderMarket() {
                     </div>
                     <div class="market-error-title">${t('forex_retry_title')}</div>
                     <div class="market-error-desc">${t('forex_retry_desc')}</div>
-                    <button class="market-error-retry" onclick="loadForexData().then(()=>renderMarket()).catch(()=>{})">
+                    <button class="market-error-retry" onclick="loadForexData(true).then(()=>renderMarket()).catch(()=>{})">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 1 1-6.219-8.56"/><polyline points="21 3 21 12 12 12"/></svg>
                         ${t('retry')}
                     </button>
                 </div>`;
             return;
+        }
+        if (_forexDataStatus === 'warn' || _forexDataStatus === 'offline') {
+            setMarketDataStatus(_forexDataStatus, 'forex');
+        } else {
+            setMarketDataStatus('ok', 'forex');
         }
         // Use premium grouped forex list (Major / Cross / Metals / Indices / Commodities)
         list.innerHTML = buildInfoBar(allForexPairs.length, t('tab_forex') || 'Forex') + renderForexGroupedList();
@@ -5848,9 +6036,14 @@ function switchMainTab(tab, btn) {
         }
     }
 
-    // Load forex data on first visit
-    if (tab === 'forex' && !allForexPairs.length) {
-        loadForexData();
+    // Load forex data on forex tab visit if empty, LS-only, or verified cache expired
+    if (tab === 'forex') {
+        setMarketDataStatus((_forexDataStatus === 'warn' || _forexDataStatus === 'offline') ? _forexDataStatus : 'ok', 'forex');
+        if (!allForexPairs.length || _forexHydratedFromLs || !Cache.get('forex')?.length) {
+            loadForexData();
+        }
+    } else {
+        setMarketDataStatus(_lastCryptoStatusMode, 'crypto');
     }
 
     // Re-render with animation
@@ -8954,36 +9147,68 @@ let _tvJsLoadPromise = null;
  * The script loads in the background; when a user first opens a coin detail,
  * the script is already cached.
  */
-function preloadTradingViewScript() {
-    if (window.TradingView || _tvJsLoadPromise) return;
-    _tvJsLoadPromise = new Promise((resolve, reject) => {
+function preloadTradingViewScript(timeoutMs = 5000) {
+    if (window.TradingView) return Promise.resolve();
+    if (_tvJsLoadPromise) return _tvJsLoadPromise;
+    let promise;
+    promise = new Promise((resolve, reject) => {
         const s = document.createElement('script');
+        let settled = false;
+        let timer = null;
+        const cleanup = (removeEl) => {
+            if (timer) { clearTimeout(timer); timer = null; }
+            s.onload = null;
+            s.onerror = null;
+            if (removeEl && s.parentNode) {
+                try { s.parentNode.removeChild(s); } catch (_) {}
+            }
+        };
         s.src = 'https://s3.tradingview.com/tv.js';
         s.async = true;
         s.onload = () => {
-            console.log('[CHART-PERF] tv.js preloaded successfully');
-            resolve();
+            if (settled) return;
+            settled = true;
+            if (window.TradingView) {
+                cleanup(false);
+                console.log('[CHART-PERF] tv.js preloaded successfully');
+                resolve();
+            } else {
+                cleanup(true);
+                if (_tvJsLoadPromise === promise) _tvJsLoadPromise = null;
+                reject(new Error('TradingView global unavailable after script load'));
+            }
         };
         s.onerror = (e) => {
+            if (settled) return;
+            settled = true;
+            cleanup(true);
             console.warn('[CHART-PERF] tv.js preload failed (will retry on first openCoinDetail):', e);
-            _tvJsLoadPromise = null; // Reset so openCoinDetail can retry
-            reject(e);
+            if (_tvJsLoadPromise === promise) _tvJsLoadPromise = null;
+            reject(e instanceof Error ? e : new Error('tv.js load failed'));
         };
+        const bound = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : 5000;
+        timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup(true);
+            if (_tvJsLoadPromise === promise) _tvJsLoadPromise = null;
+            reject(new Error('tv.js load timeout'));
+        }, bound);
         document.head.appendChild(s);
     });
+    _tvJsLoadPromise = promise;
+    return promise;
 }
 
 /**
  * Ensure TradingView is loaded. Returns a promise that resolves immediately
  * if already loaded, or waits for the preload to finish.
- * If preload hasn't started yet (edge case), starts it now.
+ * If preload hasn't started yet (edge case), starts it now with bounded timeout.
  */
-function ensureTradingViewLoaded() {
+function ensureTradingViewLoaded(timeoutMs = 5000) {
     if (window.TradingView) return Promise.resolve();
     if (_tvJsLoadPromise) return _tvJsLoadPromise;
-    // Preload wasn't started — start it now (first openCoinDetail before init)
-    preloadTradingViewScript();
-    return _tvJsLoadPromise || Promise.resolve();
+    return preloadTradingViewScript(timeoutMs) || Promise.resolve();
 }
 
 // TradingView tv.js is now lazy-loaded by ensureTradingViewLoaded() on first
@@ -9013,7 +9238,7 @@ function getLsChartSymbol(symbol) {
         const cache = JSON.parse(raw);
         const entry = cache[symbol];
         if (!entry) return null;
-        if (Date.now() - entry.ts > CHART_SYMBOL_LS_TTL) {
+        if (Date.now() - entry.ts > CHART_SYMBOL_LS_TTL || !entry.data || entry.data.found !== true || !entry.data.tv_symbol) {
             delete cache[symbol];
             localStorage.setItem(CHART_SYMBOL_LS_KEY, JSON.stringify(cache));
             return null;
@@ -9024,6 +9249,7 @@ function getLsChartSymbol(symbol) {
 
 function setLsChartSymbol(symbol, data) {
     try {
+        if (!data || data.found !== true || !data.tv_symbol || data.transient) return;
         const raw = localStorage.getItem(CHART_SYMBOL_LS_KEY);
         const cache = raw ? JSON.parse(raw) : {};
         cache[symbol] = { data, ts: Date.now() };
@@ -9053,6 +9279,7 @@ function resetDetailState() {
     // ── Destroy any existing chart FIRST (prevents stale chart flash) ──
     destroyTvWidget();
     currentTvChartInfo = null;
+    _detailChartRetryFn = null;
 
     // ── Reset top-bar identity ──
     const iconEl = document.getElementById('detail-coin-icon');
@@ -9477,10 +9704,13 @@ async function openCoinDetail(symbol) {
         priceEl.textContent = isBtcPairDisplay ? (priceStr + ' BTC') : ('$' + priceStr);
     }
 
-    currentTvChartInfo = chartInfo;
+    const retryCoinChart = () => {
+        if (_currentDetailSymbol === symbol) openCoinDetail(symbol);
+    };
+    currentTvChartInfo = chartAvailable ? chartInfo : null;
     currentTvInterval = 'D';
     updateTvTimeframeUI();
-    createTradingViewWidget(chartInfo);
+    createTradingViewWidget(chartAvailable ? chartInfo : null, retryCoinChart);
 
     // ── Active Alerts ──
     // Only render if we're still the active coin (no newer call has started)
@@ -9559,7 +9789,9 @@ function showChartFallbackSearching(exchangeName) {
  * BUG 5 FIX — Show an elegant "chart unavailable" card (never raw TradingView
  * errors). Called only when ALL exchanges in the priority chain have failed.
  */
-function showChartUnavailable() {
+let _detailChartRetryFn = null;
+
+function showChartUnavailable(retryCallback) {
     const chartContainer = document.getElementById('detail-chart');
     if (!chartContainer) return;
     destroyTvWidget();
@@ -9574,11 +9806,31 @@ function showChartUnavailable() {
             '<div class="cd-chart-status-title">' + t('chart_unavailable_title') + '</div>' +
             '<div class="cd-chart-status-sub">' + t('chart_unavailable_sub') + '</div>' +
         '</div>';
+    if (typeof retryCallback === 'function') {
+        const statusEl = chartContainer.querySelector ? chartContainer.querySelector('.cd-chart-status') : null;
+        if (statusEl && typeof document.createElement === 'function') {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'market-error-retry cd-chart-retry';
+            btn.textContent = t('retry');
+            btn.addEventListener('click', (ev) => {
+                if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+                if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+                retryCallback();
+            });
+            statusEl.appendChild(btn);
+        }
+    }
 }
 
-function createTradingViewWidget(chartInfo) {
+function createTradingViewWidget(chartInfo, retryCallback) {
     const chartContainer = document.getElementById('detail-chart');
     if (!chartContainer) return;
+
+    if (typeof retryCallback === 'function') {
+        _detailChartRetryFn = retryCallback;
+    }
+    const effectiveRetry = typeof retryCallback === 'function' ? retryCallback : _detailChartRetryFn;
 
     // BUG 2 FIX: full destroy + clear before recreating
     destroyTvWidget();
@@ -9607,11 +9859,11 @@ function createTradingViewWidget(chartInfo) {
             });
         } catch (e) {
             console.warn('[CHART] TradingView.widget creation failed:', e);
-            showChartUnavailable();
+            showChartUnavailable(effectiveRetry);
         }
     } else {
         // BUG 5 FIX: elegant fallback card instead of raw empty-state
-        showChartUnavailable();
+        showChartUnavailable(effectiveRetry);
     }
 }
 /**
@@ -9623,7 +9875,7 @@ function switchTvTimeframe(interval, btn) {
     currentTvInterval = interval;
     localStorage.setItem('tv_interval', interval);
     updateTvTimeframeUI();
-    createTradingViewWidget(currentTvChartInfo);
+    createTradingViewWidget(currentTvChartInfo, _detailChartRetryFn);
 }
 function updateTvTimeframeUI() {
     document.querySelectorAll('.cd-tf-btn').forEach(b => {
@@ -9660,6 +9912,9 @@ function toggleWatchlistFromDetail() {
  * خروجی: خروجی صریحی برنمی‌گرداند و اثر آن روی وضعیت یا رابط کاربری اعمال می‌شود.
  */
 function closeCoinDetail() {
+    // Cancel any in-flight openCoinDetail / openForexDetail async loads
+    ++_detailLoadToken;
+    _detailChartRetryFn = null;
     // ── Ensure Market tab is visible (X button returns user to Market) ──
     // The Coin Detail modal is a fixed overlay (z-index:10000) on top of the
     // active page. When opened from Dashboard/Watchlist/etc., closing it must
@@ -9713,8 +9968,7 @@ function closeCoinDetail() {
  */
 async function openForexDetail(symbol) {
     try { if (window.MissionBus && symbol) { MissionBus.fire('asset_detail_open', String(symbol)); } } catch (_) {}
-    const pair = allForexPairs.find(f => f.symbol === symbol);
-    if (!pair) return;
+    const token = ++_detailLoadToken;
 
     // BUG 1 FIX: fully clear previous asset state BEFORE populating forex data.
     resetDetailState();
@@ -9727,31 +9981,58 @@ async function openForexDetail(symbol) {
     // MK-11 (Task 65): forex/gold/stock entries use their MK-06 unit (quote
     // currency for FX pairs, USD for gold/stocks) — matches the Yahoo basis
     // the cron evaluates these alerts against (FOREX_YAHOO_MAP routing).
-    setAlertInputUnit(symbol, false);
+    if (typeof setAlertInputUnit === 'function') setAlertInputUnit(symbol, false);
     modal.addEventListener('animationend', function handler() {
         modal.classList.remove('slide-up');
         modal.removeEventListener('animationend', handler);
     });
 
-    // ── Lazy-load TradingView script (same pattern as openCoinDetail) ──
-    // ROOT CAUSE FIX: openForexDetail was synchronous and never loaded tv.js.
-    // openCoinDetail had the lazy-load logic, but openForexDetail was missing it.
-    // If the user opened a forex pair FIRST (before any crypto), TradingView
-    // was undefined → createTradingViewWidget fell through to showChartUnavailable.
-    if (!window.TradingView) {
-        const s = document.createElement('script');
-        s.src = 'https://s3.tradingview.com/tv.js';
-        document.head.appendChild(s);
-        try {
-            await new Promise((resolve, reject) => {
-                s.onload = resolve;
-                s.onerror = reject;
-                setTimeout(() => reject(new Error('tv.js load timeout')), 5000);
-            });
-        } catch (e) {
-            console.warn('TradingView script failed to load for forex:', e?.message || e);
+    _currentDetailSymbol = symbol;
+    if (typeof showChartSkeleton === 'function') showChartSkeleton();
+
+    let pair = Array.isArray(allForexPairs) ? allForexPairs.find(f => f.symbol === symbol) : null;
+    if (!pair && typeof loadForexData === 'function') {
+        await loadForexData(false).catch(() => {});
+        if (token !== _detailLoadToken) return;
+        pair = Array.isArray(allForexPairs) ? allForexPairs.find(f => f.symbol === symbol) : null;
+    }
+    if (!pair) {
+        const retryForex = () => {
+            if (_currentDetailSymbol === symbol) openForexDetail(symbol);
+        };
+        if (typeof showChartUnavailable === 'function') showChartUnavailable(retryForex);
+        return;
+    }
+
+    // ── Lazy-load TradingView script via shared ensureTradingViewLoaded loader ──
+    let tvReady = typeof TradingView !== 'undefined';
+    if (!tvReady) {
+        if (typeof ensureTradingViewLoaded === 'function') {
+            try {
+                await ensureTradingViewLoaded(5000);
+                tvReady = typeof TradingView !== 'undefined';
+            } catch (e) {
+                console.warn('TradingView script failed to load for forex:', e?.message || e);
+                tvReady = false;
+            }
+        } else {
+            const s = document.createElement('script');
+            s.src = 'https://s3.tradingview.com/tv.js';
+            document.head.appendChild(s);
+            try {
+                await new Promise((resolve, reject) => {
+                    s.onload = resolve;
+                    s.onerror = reject;
+                    setTimeout(() => reject(new Error('tv.js load timeout')), 5000);
+                });
+                tvReady = typeof TradingView !== 'undefined';
+            } catch (e) {
+                console.warn('TradingView script failed to load for forex:', e?.message || e);
+                tvReady = false;
+            }
         }
     }
+    if (token !== _detailLoadToken) return;
 
     // ── Top bar: set a category icon for forex/metals (crypto logo is N/A) ──
     // resetDetailState hid the icon; for forex we show a category badge instead
@@ -9836,8 +10117,12 @@ async function openForexDetail(symbol) {
     currentTvInterval = '60';
     updateTvTimeframeUI();
 
+    const retryForexChart = () => {
+        if (_currentDetailSymbol === symbol) openForexDetail(symbol);
+    };
+    if (token !== _detailLoadToken) return;
     // Reuse centralized widget creation (fixes B3: was duplicated inline)
-    createTradingViewWidget(chartInfo);
+    createTradingViewWidget(tvReady ? chartInfo : null, retryForexChart);
 
     // Extra info
     const cat = pair.category || 'major';
@@ -9877,7 +10162,9 @@ async function openForexDetail(symbol) {
     // so the entire card always reflects the currently-opened asset.
     const cdAlertCard = document.querySelector('#coin-detail-modal .cd-alert-card');
     if (cdAlertCard) cdAlertCard.style.display = '';
-    renderActiveAlerts(symbol);
+    if (token === _detailLoadToken && _currentDetailSymbol === symbol) {
+        renderActiveAlerts(symbol);
+    }
 }
 document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -15346,8 +15633,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         const forexCacheStr = localStorage.getItem('forex_data_cache');
         if (forexCacheStr) {
             const parsed = JSON.parse(forexCacheStr);
-            if (parsed && parsed.ts && (Date.now() - parsed.ts < 5 * 60 * 1000) && Array.isArray(parsed.data)) {
+            if (parsed && parsed.ts && (Date.now() - parsed.ts < 5 * 60 * 1000) && Array.isArray(parsed.data) && parsed.data.length > 0) {
                 allForexPairs = parsed.data;
+                _forexHydratedFromLs = true;
+                _forexDataStatus = 'warn';
             }
         }
     } catch (_) { /* bad cache — ignore */ }
@@ -15406,13 +15695,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         // auth. On startup, auth may not be ready yet (bootstrap pending).
         // apiFetch's waitForApiReady handles this, but if auth fails (outside
         // Telegram), the call silently fails. We retry after bootstrap completes.
-        if (!allForexPairs.length) {
-            loadForexData().then(() => {
-                if (allForexPairs.length) renderWatchlist();
-            }).catch(() => {
-                // Will be retried after bootstrap completes (see bootstrapUser().then below)
-            });
-        }
+        // Always fire live /api/forex even when cold-open LS hydrated stale pairs
+        loadForexData().then(() => {
+            if (allForexPairs.length) renderWatchlist();
+        }).catch(() => {
+            // Will be retried after bootstrap completes via centralized auth-retry
+        });
     }
 
     // Skeletons for watchlist and news
@@ -15642,8 +15930,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         // ROOT CAUSE FIX: Retry forex data load after bootstrap completes.
         // On startup, loadForexData fires in parallel but may fail because
         // auth wasn't ready yet. After bootstrap, auth is confirmed, so retry.
-        if (!allForexPairs.length && API_BASE) {
-            loadForexData().then(() => {
+        if (API_BASE) {
+            const authEpoch = (typeof _authTransitionEpoch === 'number' && _authTransitionEpoch > 0) ? _authTransitionEpoch : 1;
+            loadForexData(false, { retryAfterAuth: true, authEpoch }).then(() => {
                 renderWatchlist();
                 // If user is on the forex tab, re-render it
                 if (currentMarketTab === 'forex') renderMarket();
