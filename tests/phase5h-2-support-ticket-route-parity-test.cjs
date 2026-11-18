@@ -2469,7 +2469,7 @@ describe("Phase 5H-2 / 5H-2F — Support Ticket Route Parity & Database Safety",
     assert.strictEqual(dbUserReplies[0].idempotency_key, key1);
     assert.strictEqual(dbUserReplies[1].idempotency_key, key2);
 
-    // --- Admin reply in app.js (replyToTicket -> POST /api/tickets/:id/reply) & admin.js (adminReplyTicket) ---
+    // --- Admin reply in app.js (replyToTicket -> POST /api/admin/tickets/:id/reply) & admin.js (adminReplyTicket) ---
     const appAdminInput = getTextarea(`reply-${ticketId1}`);
     appAdminInput.value = "پاسخ ادمین از طریق مودال داخل اپ";
 
@@ -2478,7 +2478,7 @@ describe("Phase 5H-2 / 5H-2F — Support Ticket Route Parity & Database Safety",
     const appAdmCall1 = recordedCalls[recordedCalls.length - 1];
     const appAdmKey1 = appAdmCall1.body.client_message_id;
     assert.ok(appAdmKey1 && /^tkrpl_[A-Za-z0-9_-]+$/.test(appAdmKey1));
-    assert.strictEqual(appAdmCall1.path, `/api/tickets/${ticketId1}/reply`);
+    assert.strictEqual(appAdmCall1.path, `/api/admin/tickets/${ticketId1}/reply`);
     assert.strictEqual(appAdmCall1.body.admin_id, "100001", "Must preserve admin_id field in replyToTicket body");
 
     clientFaultMode = null;

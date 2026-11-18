@@ -106,13 +106,21 @@ function buildDeps(opts = {}) {
     try { const params = new URLSearchParams(initData); const userStr = params.get('user'); if (!userStr) return { error: { status: 401, body: { error: 'No user' } } }; return { user: JSON.parse(userStr), error: null }; } catch { return { error: { status: 401, body: { error: 'Bad' } } }; }
   };
   const isAdminTelegramId = (env, id) => String(id) === '831704732';
+  const requireAdmin = async (request, env, perm) => {
+    const auth = await authenticateTelegramRequest(request, env);
+    if (auth.error) return { error: auth.error, admin: null };
+    if (!isAdminTelegramId(env, auth.user.id)) {
+      return { error: jsonResponse({ error: 'Admin access required', code: 'FORBIDDEN' }, { status: 403 }, env), admin: null };
+    }
+    return { error: null, admin: { telegram_id: String(auth.user.id), role: 'super_admin', permissions: ['*'], active: true, is_super: true } };
+  };
   const isDatabaseConfigured = () => true;
   const readAppCache = async (env, key) => env.APP_CACHE.get(key);
   const writeAppCache = async (env, key, value, ttl) => env.APP_CACHE.put(key, value, ttl);
   const safeDbErrorResponse = (e, init, env) => ({ status: 503, body: { error: 'DB error', message: e.message } });
   const buildBodyFieldValidationError = (errors, env) => ({ status: 422, body: { error: 'Validation failed', details: errors } });
   const readJsonBody = async (request) => { try { const text = await request.text(); if (!text) return { payload: {}, error: null }; return { payload: JSON.parse(text), error: null }; } catch { return { payload: null, error: { status: 400, body: { error: 'Invalid JSON' } } }; } };
-  return { jsonResponse, authenticateTelegramRequest, isAdminTelegramId, isDatabaseConfigured, readAppCache, writeAppCache, safeDbErrorResponse, buildBodyFieldValidationError, readJsonBody, membershipRepo, queryDbTransaction, notificationRepo: null, notificationPlatformRepo: null, notificationService: null, sendTelegramMessage: async () => ({}), resolveWebAppUrl: () => 'https://app.example.com', _env: env, _queryDb: queryDb };
+  return { jsonResponse, authenticateTelegramRequest, isAdminTelegramId, requireAdmin, isDatabaseConfigured, readAppCache, writeAppCache, safeDbErrorResponse, buildBodyFieldValidationError, readJsonBody, membershipRepo, queryDbTransaction, notificationRepo: null, notificationPlatformRepo: null, notificationService: null, sendTelegramMessage: async () => ({}), resolveWebAppUrl: () => 'https://app.example.com', _env: env, _queryDb: queryDb };
 }
 
 // ─── Tests: Requirement retrieval ───────────────────────────────────────────

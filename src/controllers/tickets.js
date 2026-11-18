@@ -9,15 +9,21 @@
  * Dependencies are injected via the factory function to avoid circular imports.
  */
 export function createTicketHandlers(deps) {
+  async function _sha256Hex12(text) {
+    const data = new TextEncoder().encode(String(text || ''));
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 12);
+  }
+
   const {
     jsonResponse,
     authenticateTelegramRequest,
+    requireAdmin,
     readJsonBody,
     safeDbErrorResponse,
     safeError,
     buildBodyFieldValidationError,
     isDatabaseConfigured,
-    isAdminTelegramId,
     getAdminIds,
     sendTelegramMessage,
     normalizeOptionalString,
@@ -137,13 +143,12 @@ export function createTicketHandlers(deps) {
    * GET /api/tickets/all — List all tickets (admin only).
    */
   async function handleListAll(request, env) {
-    const authState = await authenticateTelegramRequest(request, env);
-    if (authState.error) {
-      return authState.error;
-    }
-
-    if (!isAdminTelegramId(env, authState.user.id)) {
+    if (typeof requireAdmin !== 'function') {
       return jsonResponse({ detail: 'Admin access required' }, { status: 403 }, env);
+    }
+    const { error: authErr } = await requireAdmin(request, env, 'tickets.view');
+    if (authErr) {
+      return authErr;
     }
     if (!isDatabaseConfigured(env)) {
       return jsonResponse(
@@ -167,13 +172,12 @@ export function createTicketHandlers(deps) {
    * Notifies the ticket owner via Telegram.
    */
   async function handleReply(request, env, ticketId) {
-    const authState = await authenticateTelegramRequest(request, env);
-    if (authState.error) {
-      return authState.error;
-    }
-
-    if (!isAdminTelegramId(env, authState.user.id)) {
+    if (typeof requireAdmin !== 'function') {
       return jsonResponse({ detail: 'Admin access required' }, { status: 403 }, env);
+    }
+    const { error: authErr, admin: authedAdmin } = await requireAdmin(request, env, 'tickets.reply');
+    if (authErr) {
+      return authErr;
     }
     if (!isDatabaseConfigured(env)) {
       return jsonResponse(
@@ -200,7 +204,7 @@ export function createTicketHandlers(deps) {
         { status: 422 }, env);
     }
     try {
-      const ticket = await ticketRepo.reply(env, ticketId, authState.user.id, message);
+      const ticket = await ticketRepo.reply(env, ticketId, authedAdmin.telegram_id, message);
       if (!ticket) {
         return jsonResponse({ status: 'error', message: 'ticket not found' }, { status: 404 }, env);
       }
@@ -213,7 +217,7 @@ export function createTicketHandlers(deps) {
           // if the request is retried (network timeout), the same dedupKey is generated
           // → same notificationId → ON CONFLICT DO NOTHING prevents duplicate.
           // The hash also prevents duplicates if the user sends the exact same message twice.
-          const _msgHash = require('node:crypto').createHash('sha256').update(message).digest('hex').slice(0, 12);
+          const _msgHash = await _sha256Hex12(message);
           await notificationService.create(env, {
             userId: String(ticket.user_id),
             // FIX: was 'system' → now 'tickets' to match UI toggle ch_tickets
@@ -246,7 +250,6 @@ export function createTicketHandlers(deps) {
       return authState.error;
     }
     const userId = String(authState.user.id);
-    const isAdmin = isAdminTelegramId(env, authState.user.id);
     if (!isDatabaseConfigured(env)) {
       return jsonResponse(
         {
@@ -260,8 +263,13 @@ export function createTicketHandlers(deps) {
       if (!ticket) {
         return jsonResponse({ status: 'error', message: 'ticket not found' }, { status: 404 }, env);
       }
-      if (!isAdmin && String(ticket.user_id) !== userId) {
-        return jsonResponse({ detail: 'Forbidden' }, { status: 403 }, env);
+      if (String(ticket.user_id) !== userId) {
+        const adminCheck = (typeof requireAdmin === 'function')
+          ? await requireAdmin(request, env, 'tickets.close')
+          : { error: jsonResponse({ detail: 'Forbidden' }, { status: 403 }, env) };
+        if (adminCheck.error) {
+          return jsonResponse({ detail: 'Forbidden' }, { status: 403 }, env);
+        }
       }
       await ticketRepo.remove(env, ticketId);
       return jsonResponse({ status: 'success' }, {}, env);

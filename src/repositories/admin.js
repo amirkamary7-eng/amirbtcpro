@@ -149,6 +149,32 @@ export function createAdminRepository(deps) {
     return mapped;
   }
 
+  async function getAdminById(env, id) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) return null;
+    const result = await queryDb(
+      env,
+      `
+        SELECT id, telegram_id, role, permissions, active, created_at, created_by
+        FROM admins
+        WHERE id = $1
+        LIMIT 1
+      `,
+      [numId],
+    );
+    if (!result.rows[0]) return null;
+    const row = result.rows[0];
+    return {
+      id: row.id,
+      telegram_id: String(row.telegram_id),
+      role: normalizeOptionalString(row.role) || 'admin',
+      permissions: normalizePermissions(row.permissions),
+      active: Boolean(row.active),
+      created_at: isoDate(row.created_at),
+      created_by: normalizeOptionalString(row.created_by),
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // 2. listAdmins
   // ---------------------------------------------------------------------------
@@ -238,7 +264,7 @@ export function createAdminRepository(deps) {
     }
 
     if (parts.length === 0) {
-      return getAdminByTelegramId(env, String(id));
+      return getAdminById(env, id);
     }
 
     values.push(Number(id));
@@ -1399,6 +1425,7 @@ export function createAdminRepository(deps) {
   return Object.freeze({
     ensureSchema,
     getAdminByTelegramId,
+    getAdminById,
     listAdmins,
     addAdmin,
     updateAdmin,

@@ -14,6 +14,11 @@ let _adminReferralSearchTimeout = null;
 // When a loader finishes, it checks if its token matches the current one.
 // If not, the response is stale and the loader silently discards it.
 let _adminLoadToken = 0;
+let _adminDashboardSeq = 0;
+let _dashboardBannerSeq = 0;
+let _adminUsersSeq = 0;
+let _adminUsersStatsSeq = 0;
+let _adminTicketsSeq = 0;
 let _adminTicketsFilter = 'all';
 let _adminRewardsFilter = 'all';
 let _adminData = { is_admin: false, role: '', permissions: [] };
@@ -72,6 +77,11 @@ const ADMIN_PERMISSIONS = {
     // Advertisement
     'ads.banners':       { label: t('adm_perm_ads_banners'),       group: t('adm_perm_group_ads') },
     'ads.manage':        { label: t('adm_perm_ads_manage'),        group: t('adm_perm_group_ads') },
+    // Campaigns
+    'campaigns.view':    { label: (typeof currentLang !== 'undefined' && currentLang === 'en') ? 'View Campaigns' : 'مشاهده کمپین‌ها',   group: t('adm_sidebar_campaigns') },
+    'campaigns.manage':  { label: (typeof currentLang !== 'undefined' && currentLang === 'en') ? 'Manage Campaigns' : 'مدیریت کمپین‌ها', group: t('adm_sidebar_campaigns') },
+    // Membership
+    'membership.manage': { label: (typeof currentLang !== 'undefined' && currentLang === 'en') ? 'Manage Membership' : 'مدیریت عضویت', group: t('adm_sidebar_membership') },
 };
 
 // Each role maps to a fixed set of permissions. Super Admin always gets ['*'].
@@ -89,6 +99,8 @@ const ADMIN_ROLES = {
         'market.manage','market.alerts',
         'system.logs','system.settings','system.maintenance',
         'ads.banners','ads.manage',
+        'campaigns.view','campaigns.manage',
+        'membership.manage',
     ]},
     'content_manager':   { label: 'Content Manager', permissions: [
         'analysis.publish','analysis.edit','analysis.delete',
@@ -115,6 +127,7 @@ const ADMIN_ROLES = {
     'marketing_manager': { label: 'Marketing Manager', permissions: [
         'notifications.send','notifications.manage',
         'ads.banners','ads.manage',
+        'campaigns.view','campaigns.manage',
     ]},
     'moderator':         { label: 'Moderator', permissions: [
         'users.view','users.block',
@@ -136,8 +149,9 @@ const ADMIN_SECTION_PERMS = {
     'notification-center': ['notifications.send','notifications.manage'],
     'alert-economy':       ['market.alerts'],
     'advertisements':      ['ads.banners','ads.manage'],
+    'vpn-purchases':       ['wallet.view','wallet.manage'],
     'campaigns':            ['campaigns.view','campaigns.manage'],
-    'membership':          null,  // all admins can manage membership
+    'membership':          ['membership.manage'],
     'system-controls':     ['system.settings','system.maintenance'],
     'system-health':       ['system.settings'],
     'logs':                ['system.logs'],
@@ -336,19 +350,49 @@ function _isLoadTokenStale(token) {
  */
 async function adminApiFetch(path, options = {}) {
     const method = (options.method || 'GET').toUpperCase();
-    const initData = (typeof getTelegramInitData === 'function') ? getTelegramInitData() : '';
-    const headers = {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-        ...(initData ? { 'X-Telegram-Init-Data': initData } : {}),
-        ...options.headers,
-    };
-    const url = `${API_BASE}${path}`;
-    const maxRetries = 3;
+    let hasIdempotencyKey = false;
+    if (options.headers) {
+        if (typeof Headers !== 'undefined' && options.headers instanceof Headers) {
+            hasIdempotencyKey = Boolean(String(options.headers.get('X-Idempotency-Key') || '').trim());
+        } else if (typeof options.headers === 'object') {
+            for (const [k, v] of Object.entries(options.headers)) {
+                if (k.toLowerCase() === 'x-idempotency-key' && v != null && String(v).trim() !== '') {
+                    hasIdempotencyKey = true;
+                    break;
+                }
+            }
+        }
+    }
+    const isSafeMethod = method === 'GET' || method === 'HEAD';
+    const canAutoRetry = isSafeMethod || hasIdempotencyKey;
+    const maxRetries = canAutoRetry ? 3 : 1;
     const baseDelay = 1000; // 1s, 2s, 4s
+    const url = `${API_BASE}${path}`;
+
+    // Bounded cold-start auth readiness: wait briefly ONLY when initData is empty
+    // and ensureTelegramAuthReady is available. Never store raw initData beyond request headers.
+    if ((typeof getTelegramInitData !== 'function' || !getTelegramInitData()) && typeof ensureTelegramAuthReady === 'function') {
+        try { await ensureTelegramAuthReady(2500); } catch (_) {}
+    }
 
     let lastError = null;
+    let authRetried = false;
     for (let attempt = 0; attempt < maxRetries; attempt++) {
+        const currentInitData = (typeof getTelegramInitData === 'function') ? getTelegramInitData() : '';
+        const extraHeaders = {};
+        if (options.headers) {
+            if (typeof Headers !== 'undefined' && options.headers instanceof Headers) {
+                options.headers.forEach((v, k) => { extraHeaders[k] = v; });
+            } else if (typeof options.headers === 'object') {
+                Object.assign(extraHeaders, options.headers);
+            }
+        }
+        const headers = {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+            ...(currentInitData ? { 'X-Telegram-Init-Data': currentInitData } : {}),
+            ...extraHeaders,
+        };
         try {
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
@@ -365,6 +409,15 @@ async function adminApiFetch(path, options = {}) {
                 const err = new Error(errMsg);
                 err.status = res.status;
                 err.body = errorBody;
+                // Single bounded 401 auth-transition retry ONLY on idempotent requests when auth transitions
+                if (res.status === 401 && canAutoRetry && !authRetried && typeof ensureTelegramAuthReady === 'function' && attempt < maxRetries - 1) {
+                    authRetried = true;
+                    try { await ensureTelegramAuthReady(2000); } catch (_) {}
+                    const refreshed = (typeof getTelegramInitData === 'function') ? getTelegramInitData() : '';
+                    if (refreshed && refreshed !== currentInitData) {
+                        continue;
+                    }
+                }
                 // Don't retry on 401/403/422 — auth/validation errors
                 // Don't retry on 404 — resource already deleted (double-click)
                 // Don't retry on 409 — conflict (CAMPAIGN_RECENTLY_SENT, already exists)
@@ -372,7 +425,7 @@ async function adminApiFetch(path, options = {}) {
                 if (res.status === 401 || res.status === 403 || res.status === 422 || res.status === 404 || res.status === 409) {
                     throw err;
                 }
-                // Retry on 500/502/503/504 and network errors
+                // Retry on 500/502/503/504 and network errors (only if canAutoRetry)
                 throw err;
             }
 
@@ -388,8 +441,8 @@ async function adminApiFetch(path, options = {}) {
             if (e.status === 401 || e.status === 403 || e.status === 422 || e.status === 404 || e.status === 409) {
                 throw e;
             }
-            // Last attempt — throw
-            if (attempt === maxRetries - 1) {
+            // Last attempt (or non-idempotent single-attempt mutation) — throw immediately
+            if (attempt >= maxRetries - 1) {
                 throw e;
             }
             // Wait before retry (exponential backoff: 1s, 2s, 4s)
@@ -511,6 +564,9 @@ async function initAdminPanel() {
 // Called on panel open AND after any role/permission change (add/edit/remove admin).
 async function _fetchAdminData() {
     try {
+        if ((typeof getTelegramInitData !== 'function' || !getTelegramInitData()) && typeof ensureTelegramAuthReady === 'function') {
+            await ensureTelegramAuthReady(2500).catch(() => false);
+        }
         const data = await adminApiFetch('/api/admin/is-admin');
         if (data && data.is_admin) {
             _adminData = {
@@ -930,16 +986,17 @@ async function loadAdminDashboard() {
     if (!grid) return;
 
     const token = _adminLoadToken;
+    const seq = ++_adminDashboardSeq;
 
-    // Load maintenance status banner (independent of dashboard API)
-    loadDashboardMaintenanceBanner();
+    // Load maintenance status banner (independent of dashboard API, bound to current load token)
+    loadDashboardMaintenanceBanner(token);
 
     grid.innerHTML = adminSkeletonGrid(8);
     if (activityList) activityList.innerHTML = '<div class="adm-skeleton" style="height:60px;margin-bottom:8px;"></div><div class="adm-skeleton" style="height:60px;margin-bottom:8px;"></div><div class="adm-skeleton" style="height:60px;"></div>';
 
     try {
         const data = await adminApiFetch('/api/admin/dashboard');
-        if (_isLoadTokenStale(token)) return; // Section switched, discard stale response
+        if (_isLoadTokenStale(token) || seq !== _adminDashboardSeq) return; // Section switched or superseded, discard stale response
         if (!data) throw new Error('No data');
 
         // Stats — ROOT CAUSE FIX: match new backend field names exactly.
@@ -1026,9 +1083,13 @@ async function loadAdminDashboard() {
                 });
                 activityList.innerHTML = actHtml;
             }
+        } else if (activityList) {
+            activityList.innerHTML = adminEmpty(t('adm_act_no_recent'));
         }
     } catch (e) {
+        if (_isLoadTokenStale(token) || seq !== _adminDashboardSeq) return;
         grid.innerHTML = adminErrorState(t('adm_act_load_failed'), 'loadAdminDashboard');
+        if (activityList) activityList.innerHTML = adminErrorState(t('adm_act_load_failed'), 'loadAdminDashboard');
         console.error('loadAdminDashboard:', e);
     }
 }
@@ -1038,14 +1099,18 @@ async function loadAdminDashboard() {
  * This is independent of the main dashboard API so the banner always works
  * even if /api/admin/dashboard fails.
  */
-async function loadDashboardMaintenanceBanner() {
+async function loadDashboardMaintenanceBanner(expectedToken) {
     const banner = document.getElementById('adm-maint-banner');
     const titleEl = document.getElementById('adm-maint-banner-title');
     const subEl = document.getElementById('adm-maint-banner-sub');
-    if (!banner) return;
+    if (!banner || !titleEl || !subEl) return;
+
+    const token = (expectedToken !== undefined && expectedToken !== null) ? expectedToken : _adminLoadToken;
+    const seq = ++_dashboardBannerSeq;
 
     try {
         const data = await adminApiFetch('/api/system/status');
+        if (_isLoadTokenStale(token) || seq !== _dashboardBannerSeq) return;
         if (!data || !data.maintenance) {
             titleEl.textContent = t('adm_maint_status_off_text');
             subEl.textContent = t('adm_maint_system_normal');
@@ -1064,6 +1129,7 @@ async function loadDashboardMaintenanceBanner() {
             banner.classList.remove('is-active');
         }
     } catch (e) {
+        if (_isLoadTokenStale(token) || seq !== _dashboardBannerSeq) return;
         titleEl.textContent = t('adm_maint_status_unknown_text');
         subEl.textContent = t('adm_maint_status_error');
         banner.classList.remove('is-active');
@@ -1293,6 +1359,7 @@ async function loadAdminUsers(page) {
     _adminUsersPage = page || 1;
 
     const token = _adminLoadToken;
+    const seq = ++_adminUsersSeq;
 
     const searchInput = document.getElementById('admin-user-search');
     const search = searchInput ? searchInput.value.trim() : '';
@@ -1306,7 +1373,7 @@ async function loadAdminUsers(page) {
         let url = '/api/admin/users?page=' + _adminUsersPage;
         if (search) url += '&search=' + encodeURIComponent(search);
         const data = await adminApiFetch(url);
-        if (_isLoadTokenStale(token)) return;
+        if (_isLoadTokenStale(token) || seq !== _adminUsersSeq) return;
 
         if (!data || !Array.isArray(data.users) && !Array.isArray(data)) {
             container.innerHTML = adminEmpty(t('adm_no_users'));
@@ -1384,6 +1451,7 @@ async function loadAdminUsers(page) {
         container.innerHTML = html;
         adminPagination('admin-users-pagination', _adminUsersPage, totalPages, 'loadAdminUsers');
     } catch (e) {
+        if (_isLoadTokenStale(token) || seq !== _adminUsersSeq) return;
         container.innerHTML = adminErrorState(t('adm_users_load_error'), 'loadAdminUsers');
         console.error('loadAdminUsers:', e);
     }
@@ -1399,9 +1467,10 @@ async function loadUsersStats() {
     const grid = document.getElementById('admin-users-stats-grid');
     if (!grid) return;
     const token = _adminLoadToken;
+    const seq = ++_adminUsersStatsSeq;
     try {
         const data = await adminApiFetch('/api/admin/dashboard');
-        if (_isLoadTokenStale(token)) return; // Section switched, discard stale response
+        if (_isLoadTokenStale(token) || seq !== _adminUsersStatsSeq) return; // Section switched or superseded, discard stale response
         if (!data || !data.stats) {
             // Show retry button instead of empty grid
             grid.innerHTML = '<div class="admin-empty" style="grid-column:1/-1;">' + t('adm_users_stats_error') + ' <button onclick="loadUsersStats()" class="admin-btn" style="padding:4px 12px;font-size:11px;margin-right:8px;">' + t('adm_ads_retry_btn') + '</button></div>';
@@ -1423,7 +1492,7 @@ async function loadUsersStats() {
         html += adminStatCardV2(fmt(s.active_this_month), t('adm_stat_active_this_month'), 'active-month', 'green');
         grid.innerHTML = html;
     } catch (e) {
-        if (_isLoadTokenStale(token)) return; // Section switched, don't render error
+        if (_isLoadTokenStale(token) || seq !== _adminUsersStatsSeq) return; // Section switched or superseded, don't render error
         console.warn('loadUsersStats:', e);
         // Show retry button instead of empty grid
         grid.innerHTML = '<div class="admin-empty" style="grid-column:1/-1;color:#ef4444;">' + t('adm_users_stats_load_error') + ' <button onclick="loadUsersStats()" class="admin-btn" style="padding:4px 12px;font-size:11px;margin-right:8px;">' + t('adm_ads_retry_btn') + '</button></div>';
@@ -1453,13 +1522,14 @@ async function loadAdminTickets(page) {
     _adminTicketsPage = page || 1;
 
     const token = _adminLoadToken;
+    const seq = ++_adminTicketsSeq;
     try {
         let url = '/api/admin/tickets?page=' + _adminTicketsPage;
         if (_adminTicketsFilter && _adminTicketsFilter !== 'all') {
             url += '&status=' + _adminTicketsFilter;
         }
         const data = await adminApiFetch(url);
-        if (_isLoadTokenStale(token)) return;
+        if (_isLoadTokenStale(token) || seq !== _adminTicketsSeq) return;
 
         if (!data || !Array.isArray(data.tickets) && !Array.isArray(data)) {
             container.innerHTML = adminEmpty(t('adm_tk_no_tickets'));
@@ -1554,6 +1624,7 @@ async function loadAdminTickets(page) {
         container.innerHTML = html;
         adminPagination('admin-tickets-pagination', _adminTicketsPage, totalPages, 'loadAdminTickets');
     } catch (e) {
+        if (_isLoadTokenStale(token) || seq !== _adminTicketsSeq) return;
         container.innerHTML = adminErrorState(t('adm_tk_load_error'), 'loadAdminTickets');
         console.error('loadAdminTickets:', e);
     }
@@ -1579,11 +1650,13 @@ async function fetchTicketReplies(ticketId) {
     // response from overwriting a newer one for the same ticket.
     const seq = (_repliesFetchSeq[ticketId] || 0) + 1;
     _repliesFetchSeq[ticketId] = seq;
+    const token = _adminLoadToken;
     try {
         const data = await adminApiFetch('/api/admin/tickets/' + ticketId + '/replies');
         // BUG 2 FIX: If a newer fetchTicketReplies() was issued while we were
         // waiting, discard this response to avoid overwriting newer state.
         if (seq !== _repliesFetchSeq[ticketId]) return;
+        if (_isLoadTokenStale(token)) return;
         if (!data || !data.replies) return;
         // BUG 3 FIX: Update ONLY the .tk-replies container, NOT the entire
         // .tk-thread. The original message stays in .tk-thread (rendered by
@@ -1600,6 +1673,8 @@ async function fetchTicketReplies(ticketId) {
         });
         repliesEl.innerHTML = html;
     } catch (e) {
+        if (seq !== _repliesFetchSeq[ticketId]) return;
+        if (_isLoadTokenStale(token)) return;
         console.warn('fetchTicketReplies:', e);
     }
 }
@@ -5554,8 +5629,11 @@ async function campaignShowRegistrations(id, page) {
 }
 
 async function campaignExportCsv(id) {
-    var initData = (typeof getTelegramInitData === 'function') ? getTelegramInitData() : '';
     try {
+        if ((typeof getTelegramInitData !== 'function' || !getTelegramInitData()) && typeof ensureTelegramAuthReady === 'function') {
+            await ensureTelegramAuthReady(2500).catch(() => false);
+        }
+        var initData = (typeof getTelegramInitData === 'function') ? getTelegramInitData() : '';
         var res = await fetch((window.API_BASE || '') + '/api/admin/campaigns/' + encodeURIComponent(id) + '/registrations/export', {
             headers: initData ? { 'X-Telegram-Init-Data': initData } : {},
         });
@@ -5666,23 +5744,30 @@ window.campaignImageFileSelected = campaignImageFileSelected;
 // ═══════════════════════════════════════════════════════════════════════
 
 var _vpnPurchasesFilter = 'pending';
+var _vpnPurchasesSeq = 0;
 
 async function loadVpnPurchases() {
     const tbody = document.getElementById('vpn-purchases-body');
     if (!tbody) return;
-    tbody.innerHTML = '<tr><td colspan="7" class="adm-loading">در حال بارگذاری...</td></tr>';
+    const token = _adminLoadToken;
+    const seq = ++_vpnPurchasesSeq;
+    const activeFilter = _vpnPurchasesFilter;
+    tbody.innerHTML = '<tr><td colspan="8" class="adm-loading">' + adminEscapeHtml(t('adm_loading')) + '</td></tr>';
     try {
-        const url = _vpnPurchasesFilter && _vpnPurchasesFilter !== 'all'
-            ? '/api/admin/reward-purchases?status=' + _vpnPurchasesFilter
+        const url = activeFilter && activeFilter !== 'all'
+            ? '/api/admin/reward-purchases?status=' + encodeURIComponent(activeFilter)
             : '/api/admin/reward-purchases';
         const resp = await adminApiFetch(url);
+        if (_isLoadTokenStale(token) || seq !== _vpnPurchasesSeq) return;
         if (resp?.status === 'success' && Array.isArray(resp.purchases)) {
             renderVpnPurchases(resp.purchases);
         } else {
-            tbody.innerHTML = '<tr><td colspan="7" class="adm-loading">خطا در بارگذاری</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="8" class="adm-loading">' + adminErrorState(t('adm_rc_load_error'), 'loadVpnPurchases') + '</td></tr>';
         }
     } catch (e) {
-        tbody.innerHTML = '<tr><td colspan="7" class="adm-loading">خطا در بارگذاری</td></tr>';
+        if (_isLoadTokenStale(token) || seq !== _vpnPurchasesSeq) return;
+        tbody.innerHTML = '<tr><td colspan="8" class="adm-loading">' + adminErrorState(t('adm_rc_load_error'), 'loadVpnPurchases') + '</td></tr>';
+        console.error('loadVpnPurchases:', e);
     }
 }
 

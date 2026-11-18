@@ -30,6 +30,12 @@ export function createAdminHandlers(deps) {
     isUserRateLimited,
   } = deps;
 
+  async function _sha256Hex12(text) {
+    const data = new TextEncoder().encode(String(text || ''));
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 12);
+  }
+
   // A-3 FIX: Check admin rate limit. Returns 429 Response if throttled, null if OK.
   // Limits: 20 mutations per 60 seconds per admin (generous for legitimate workflows
   // but prevents brute-force/abuse). Only applied to mutation endpoints (POST/PUT/DELETE).
@@ -184,12 +190,13 @@ export function createAdminHandlers(deps) {
       const admin = await adminRepo.getAdminByTelegramId(env, String(auth.user.id));
 
       const isSuperEnv = adminRepo.isSuperAdmin(env, String(auth.user.id));
+      const isActiveAdmin = Boolean(admin && admin.active);
 
-      // Super admin: either from env var OR from DB role
-      const isSuper = isSuperEnv || (admin && admin.role === 'super_admin');
+      // Super admin: env super admin OR active DB super_admin (never an inactive DB row)
+      const isSuper = isSuperEnv || (isActiveAdmin && admin.role === 'super_admin');
 
-      // If user is env super admin but not in DB yet, treat as admin
-      if (!admin && isSuperEnv) {
+      // If user is env super admin and either not in DB yet or DB row is inactive, env authority prevails
+      if (isSuperEnv && (!admin || !admin.active)) {
         return jsonResponse({
           is_admin: true,
           reason: 'env_super_admin',
@@ -200,10 +207,10 @@ export function createAdminHandlers(deps) {
       }
 
       const finalResult = {
-        is_admin: Boolean(admin && admin.active),
+        is_admin: isActiveAdmin,
         reason: admin ? (admin.active ? 'db_admin' : 'admin_inactive') : 'not_in_admins_table',
-        role: admin ? admin.role : null,
-        permissions: admin ? admin.permissions : [],
+        role: isActiveAdmin ? admin.role : null,
+        permissions: isActiveAdmin ? admin.permissions : [],
         is_super: Boolean(isSuper),
       };
       return jsonResponse(finalResult, {}, env);
@@ -403,6 +410,12 @@ export function createAdminHandlers(deps) {
       if (payload.permissions !== undefined) updates.permissions = payload.permissions;
       if (payload.active !== undefined) updates.active = payload.active;
 
+      if (Object.keys(updates).length === 0) {
+        return jsonResponse(
+          buildBodyFieldValidationError('body', 'value_error', 'At least one update field (role, permissions, active) is required', payload),
+          { status: 422 }, env);
+      }
+
       const updated = await adminRepo.updateAdmin(env, adminId, updates);
 
       await adminRepo.logAdminAction(env, {
@@ -525,7 +538,7 @@ export function createAdminHandlers(deps) {
   // ---------------------------------------------------------------------------
 
   async function handleListTickets(request, env) {
-    const { error: authErr } = await requireAdmin(request, env, 'manage_tickets');
+    const { error: authErr } = await requireAdmin(request, env, 'tickets.view');
     if (authErr) {
       return authErr;
     }
@@ -552,7 +565,7 @@ export function createAdminHandlers(deps) {
   // ---------------------------------------------------------------------------
 
   async function handleReplyTicket(request, env, ticketId) {
-    const { error: authErr, admin: authedAdmin } = await requireAdmin(request, env, 'manage_tickets');
+    const { error: authErr, admin: authedAdmin } = await requireAdmin(request, env, 'tickets.reply');
     if (authErr) return authErr;
     const _rlErr = await checkAdminRateLimit(request, env, authedAdmin.telegram_id); if (_rlErr) return _rlErr;
 
@@ -595,7 +608,7 @@ export function createAdminHandlers(deps) {
         if (notificationService) {
           // PHASE 3 FIX: Use deterministic dedupKey (ticketId + message hash)
           // instead of Date.now() to prevent duplicate notifications on retry.
-          const _msgHash = require('node:crypto').createHash('sha256').update(message).digest('hex').slice(0, 12);
+          const _msgHash = await _sha256Hex12(message);
           await notificationService.create(env, {
             userId: ownerId,
             category: 'tickets',
@@ -632,7 +645,7 @@ export function createAdminHandlers(deps) {
   // ---------------------------------------------------------------------------
 
   async function handleUpdateTicketStatus(request, env, ticketId) {
-    const { error: authErr, admin: authedAdmin } = await requireAdmin(request, env, 'manage_tickets');
+    const { error: authErr, admin: authedAdmin } = await requireAdmin(request, env, 'tickets.close');
     if (authErr) return authErr;
     const _rlErr = await checkAdminRateLimit(request, env, authedAdmin.telegram_id); if (_rlErr) return _rlErr;
 
@@ -961,7 +974,7 @@ export function createAdminHandlers(deps) {
   // ---------------------------------------------------------------------------
 
   async function handleSystemHealth(request, env) {
-    const { error: authErr } = await requireAdmin(request, env);
+    const { error: authErr } = await requireAdmin(request, env, 'system.settings');
     if (authErr) return authErr;
 
     if (!isDatabaseConfigured(env)) {
@@ -982,7 +995,7 @@ export function createAdminHandlers(deps) {
   // ---------------------------------------------------------------------------
 
   async function handleLogs(request, env) {
-    const { error: authErr } = await requireAdmin(request, env);
+    const { error: authErr } = await requireAdmin(request, env, 'system.logs');
     if (authErr) return authErr;
 
     if (!isDatabaseConfigured(env)) {
@@ -1007,7 +1020,7 @@ export function createAdminHandlers(deps) {
   // ---------------------------------------------------------------------------
 
   async function handleDeleteTicket(request, env, ticketId) {
-    const { error: authErr, admin } = await requireAdmin(request, env, 'manage_tickets');
+    const { error: authErr, admin } = await requireAdmin(request, env, 'tickets.close');
     if (authErr) return authErr;
     const _rlErr = await checkAdminRateLimit(request, env, admin?.telegram_id || "unknown"); if (_rlErr) return _rlErr;
 
@@ -1032,7 +1045,7 @@ export function createAdminHandlers(deps) {
   // ---------------------------------------------------------------------------
 
   async function handleListTicketReplies(request, env, ticketId) {
-    const { error: authErr } = await requireAdmin(request, env, 'view_tickets');
+    const { error: authErr } = await requireAdmin(request, env, 'tickets.view');
     if (authErr) return authErr;
 
     if (!isDatabaseConfigured(env)) {

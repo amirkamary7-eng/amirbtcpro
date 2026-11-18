@@ -219,6 +219,14 @@ function buildDeps(opts = {}) {
     } catch { return { error: { status: 401, body: { error: 'Bad initData' } } }; }
   };
   const isAdminTelegramId = (env, id) => String(id) === '831704732';
+  const requireAdmin = async (request, env, perm) => {
+    const auth = await authenticateTelegramRequest(request, env);
+    if (auth.error) return { error: auth.error, admin: null };
+    if (!isAdminTelegramId(env, auth.user.id)) {
+      return { error: jsonResponse({ error: 'Admin access required', code: 'FORBIDDEN' }, { status: 403 }, env), admin: null };
+    }
+    return { error: null, admin: { telegram_id: String(auth.user.id), role: 'super_admin', permissions: ['*'], active: true, is_super: true } };
+  };
   const isDatabaseConfigured = () => true;
   const readAppCache = async (env, key) => env.APP_CACHE.get(key);
   const writeAppCache = async (env, key, value, ttl) => env.APP_CACHE.put(key, value, ttl);
@@ -233,7 +241,7 @@ function buildDeps(opts = {}) {
   };
 
   const deps = {
-    jsonResponse, authenticateTelegramRequest, isAdminTelegramId, isDatabaseConfigured,
+    jsonResponse, authenticateTelegramRequest, isAdminTelegramId, requireAdmin, isDatabaseConfigured,
     readAppCache, writeAppCache, safeDbErrorResponse, buildBodyFieldValidationError,
     readJsonBody, membershipRepo, queryDbTransaction,
     notificationRepo: null, notificationPlatformRepo: null, notificationService: null,
@@ -430,6 +438,13 @@ test('SUSPEND-02: after suspend, isPremium() returns false (no stale true)', asy
       return { user: JSON.parse(params.get('user')), error: null };
     },
     isAdminTelegramId: (env, id) => String(id) === '831704732',
+    requireAdmin: async (request, e) => {
+      const initData = request.headers?.get?.('X-Telegram-Init-Data');
+      const params = new URLSearchParams(initData || '');
+      const u = JSON.parse(params.get('user') || '{}');
+      if (String(u.id) !== '831704732') return { error: { status: 403, body: { error: 'Admin access required' } }, admin: null };
+      return { error: null, admin: { telegram_id: String(u.id), role: 'super_admin', permissions: ['*'], active: true, is_super: true } };
+    },
     isDatabaseConfigured: () => true,
     readAppCache: async (e, k) => e.APP_CACHE.get(k),
     writeAppCache: async (e, k, v, t) => e.APP_CACHE.put(k, v, t),
