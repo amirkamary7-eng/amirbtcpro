@@ -20,6 +20,7 @@ function getTg() {
 let telegramInitDone = false;
 let telegramAuthWaitPromise = null;
 let _authWaitAttempted = false;
+let _authTransitionEpoch = 0;
 let bootstrapComplete = false;
 let _betaPopupShown = false; // session guard — prevents double-show within same tab
 let _adPopupShown = false; // session guard — prevents double-show of advertisement popup
@@ -181,9 +182,12 @@ function isTelegramAuthReady() {
 function _notifyAuthStateChange() {
     const ready = isTelegramAuthReady();
     if (ready && !UserContext.ready) {
+        _authTransitionEpoch++;
         UserContext.ready = true;
         UserContext.loading = false;
         UserContext._setLoadingUI(false);
+    } else if (!ready && UserContext.ready) {
+        UserContext.ready = false;
     }
 }
 
@@ -193,7 +197,7 @@ function _notifyAuthStateChange() {
  * خروجی: یک `Promise` با نتیجه نهایی این عملیات برمی‌گرداند.
  */
 async function waitForTelegramInitData(maxWaitMs = 8000) {
-    if (!isInTelegram()) return '';
+    if (!getTg() || (telegramInitDone && !isInTelegram())) return '';
     const tg = getTg();
     if (tg) {
         try {
@@ -219,7 +223,7 @@ async function waitForTelegramInitData(maxWaitMs = 8000) {
  * خروجی: یک `Promise` با نتیجه نهایی این عملیات برمی‌گرداند.
  */
 async function ensureTelegramAuthReady(maxWaitMs = 8000) {
-    if (!isInTelegram()) return true;
+    if (!getTg() || (telegramInitDone && !isInTelegram())) return true;
     if (isTelegramAuthReady()) return true;
     if (!telegramAuthWaitPromise) {
         telegramAuthWaitPromise = (async () => {
@@ -247,7 +251,7 @@ function canRunSessionRequests(userId = getUserId()) {
  */
 async function waitForApiReady(maxWaitMs = 8000) {
     if (!API_BASE) throw new Error('API_BASE not configured');
-    if (!isInTelegram()) return;
+    if (!getTg() || (telegramInitDone && !isInTelegram())) return;
     // Fast path: auth already available
     if (isTelegramAuthReady()) return;
     // If we already attempted AND auth is now ready, skip.
@@ -271,7 +275,7 @@ async function waitForApiReady(maxWaitMs = 8000) {
  * خروجی: یک `Promise` با نتیجه نهایی این عملیات برمی‌گرداند.
  */
 async function initTelegramWebApp(maxWaitMs = 8000) {
-    if (telegramInitDone && getTelegramUser()?.id) {
+    if (telegramInitDone && getTelegramUser()?.id && hasTelegramAuthPayload()) {
         return getTelegramUser();
     }
     const tg = getTg();
@@ -299,10 +303,12 @@ async function initTelegramWebApp(maxWaitMs = 8000) {
         const user = getTelegramUser();
         if (user?.id) {
             localStorage.removeItem('guest_id');
-            telegramInitDone = true;
             UserContext.user = user;
-            _notifyAuthStateChange();
-            return user;
+            if (hasTelegramAuthPayload()) {
+                telegramInitDone = true;
+                _notifyAuthStateChange();
+                return user;
+            }
         }
         if (!getTg() && !getTelegramInitData()) break;
         await new Promise(r => setTimeout(r, 100));
@@ -633,12 +639,16 @@ const UserContext = {
     user: null,
 
     async init() {
+        const wasReady = this.ready;
         this.loading = true;
         this._setLoadingUI(true);
         await initTelegramWebApp();
         this.user = getTelegramUser();
         // Only mark ready when auth is actually available (user ID + valid initData)
         this.ready = isTelegramAuthReady();
+        if (this.ready && !wasReady) {
+            _authTransitionEpoch++;
+        }
         // BUG FIX: Only set _authWaitAttempted if auth actually succeeded.
         // If auth failed (SDK slow), leave it false so waitForApiReady retries.
         if (this.ready) {
@@ -1017,6 +1027,14 @@ async function _bootstrapUserImpl() {
         bootstrapComplete = true;
         // Stop long-term bootstrap retry — no longer needed
         if (_bootstrapLongTimer) { clearInterval(_bootstrapLongTimer); _bootstrapLongTimer = null; }
+        // P3-H.32-B1: Centralized post-bootstrap market auth-retry.
+        // Coalesced inside loadMarketData._state using integer _authTransitionEpoch
+        // (never retains raw initData). Zero extra network calls if fresh cache exists.
+        _notifyAuthStateChange();
+        if (API_BASE && typeof loadMarketData === 'function') {
+            const authEpoch = (typeof _authTransitionEpoch === 'number' && _authTransitionEpoch > 0) ? _authTransitionEpoch : 1;
+            loadMarketData(false, { retryAfterAuth: true, authEpoch }).catch(() => {});
+        }
         // CSS-level admin visibility — add class AFTER bootstrap confirms admin status
         if (isCurrentUserAdmin) {
             document.body.classList.add('admin-ready');
@@ -4449,6 +4467,9 @@ async function fetchWithProxy(url, options = {}) {
 async function loadMarketOverview() {
     if (!API_BASE || globalMarketData?.source === 'coinmarketcap') return; // already fresh from CMC
     try {
+        if (typeof waitForApiReady === 'function') {
+            await waitForApiReady(8000);
+        }
         // PERFORMANCE: Use sharedFetch to prevent duplicate /api/market/overview calls.
         // Previously, loadMarketOverview() and loadMarketData() could both trigger
         // this endpoint simultaneously → 2 identical network requests.
@@ -4545,40 +4566,57 @@ document.addEventListener('DOMContentLoaded', () => {
     syncMarketListHeaderOffset(); // immediate first paint if the page is already visible
 });
 
-async function loadMarketData(force = false) {
-    console.log('[TICKER] loadMarketData called — force:', force, '| allCoins length:', allCoins.length);
-    const listEl = document.getElementById('coin-list-rows');
-    const refreshBtn = document.getElementById('market-refresh-btn');
-    if (refreshBtn) refreshBtn.classList.add('spinning');
-    try {
-        if (!force) {
-            const cached = Cache.get('market');
-            if (cached?.length) {
-                console.log('[TICKER] In-memory cache hit — using cached market data (', cached.length, 'coins )');
-                allCoins = cached;
-                // FIX: Set tabLoaded.market = true only when we actually have
-                // data (cache hit or API success). This prevents the bug where
-                // a failed first load leaves tabLoaded.market=true, causing all
-                // subsequent Market tab visits to renderMarket() from empty
-                // allCoins with no retry.
-                tabLoaded.market = true;
-                renderMarket();
-                renderWatchlist();
-                renderSummary();
-                // Re-render ticker from in-memory cache (signature guard skips
-                // the DOM rewrite if data is unchanged).
-                renderMarketTicker();
-                renderDashboardMarketStatus();
-                // MK-08: in-memory cache (<=120s old) is within the designed
-                // freshness envelope — clear any previous degradation badge.
-                setMarketDataStatus('ok');
-                return;
+async function loadMarketData(force = false, opts = {}) {
+    const st = loadMarketData._state || (loadMarketData._state = {
+        activePromise: null,
+        activeForce: false,
+        queuedForcePromise: null,
+        queuedAuthRetryPromise: null,
+        lastAuthRetryEpoch: null,
+        seq: 0,
+    });
+
+    const retryAfterAuth = Boolean(opts && opts.retryAfterAuth);
+    const rawEpoch = opts && opts.authEpoch !== undefined && opts.authEpoch !== null
+        ? opts.authEpoch
+        : (typeof _authTransitionEpoch === 'number' ? _authTransitionEpoch : null);
+    const authEpoch = rawEpoch === null ? 'auth' : String(rawEpoch);
+
+    async function _runMarketFetch(isForce) {
+        const mySeq = ++st.seq;
+        console.log('[TICKER] loadMarketData called — force:', isForce, '| allCoins length:', allCoins.length, '| seq:', mySeq);
+        const listEl = document.getElementById('coin-list-rows');
+        const refreshBtn = document.getElementById('market-refresh-btn');
+        if (refreshBtn) refreshBtn.classList.add('spinning');
+        try {
+            if (!isForce) {
+                const cached = Cache.get('market');
+                if (cached?.length) {
+                    console.log('[TICKER] In-memory cache hit — using cached market data (', cached.length, 'coins )');
+                    allCoins = cached;
+                    // FIX: Set tabLoaded.market = true only when we actually have
+                    // data (cache hit or API success). This prevents the bug where
+                    // a failed first load leaves tabLoaded.market=true, causing all
+                    // subsequent Market tab visits to renderMarket() from empty
+                    // allCoins with no retry.
+                    tabLoaded.market = true;
+                    renderMarket();
+                    renderWatchlist();
+                    renderSummary();
+                    // Re-render ticker from in-memory cache (signature guard skips
+                    // the DOM rewrite if data is unchanged).
+                    renderMarketTicker();
+                    renderDashboardMarketStatus();
+                    // MK-08: in-memory cache (<=120s old) is within the designed
+                    // freshness envelope — clear any previous degradation badge.
+                    setMarketDataStatus('ok');
+                    return;
+                }
             }
-        }
-        console.log('[TICKER] Fetching fresh market data from /api/market — force:', force);
-        // Show skeleton loader while fetching (P0-1)
-        if (listEl && !allCoins.length) {
-            listEl.innerHTML = Array(8).fill(`
+            console.log('[TICKER] Fetching fresh market data from /api/market — force:', isForce);
+            // Show skeleton loader while fetching (P0-1)
+            if (listEl && !allCoins.length) {
+                listEl.innerHTML = Array(8).fill(`
                 <div class="market-skeleton">
                     <div class="market-skeleton-left">
                         <div class="market-skeleton-icon"></div>
@@ -4593,102 +4631,220 @@ async function loadMarketData(force = false) {
                     </div>
                 </div>
             `).join('');
-        }
-
-        // Primary: backend /api/market (coin list) + CMC overview (parallel)
-        if (API_BASE) {
-            // Fetch CMC overview in parallel — no dependency on coin list
-            const overviewPromise = loadMarketOverview();
-            try {
-                console.log('[TICKER] apiFetch /api/market started');
-                const res = await apiFetch('/api/market');
-                console.log('[TICKER] apiFetch /api/market responded — status:', res?.status, '| dataSource:', res?.dataSource, '| cached:', res?.cached, '| coins:', Array.isArray(res?.data) ? res.data.length : 'n/a');
-                await overviewPromise; // wait for overview too
-                if (res.status === 'success' && Array.isArray(res.data) && res.data.length) {
-                    // Backend normalizes ALL sources to percentage format:
-                    // CoinGecko/Binance Futures: already percentage (direct use)
-                    // CoinCap/MEXC: decimal fraction → ×100 in backend
-                    // No frontend heuristic needed.
-                    console.log('[MARKET] dataSource:', res.dataSource || 'unknown', 'coins:', res.data.length);
-                    ['BTC','ETH','SOL','XRP','DOGE'].forEach(function(s) {
-                        var c = res.data.find(function(x) { return x.symbol === s; });
-                        if (c) console.log('[MARKET]', s, 'price:', c.priceUsd, 'changePercent24Hr:', c.changePercent24Hr, 'hasImage:', !!c.image);
-                    });
-                    allCoins = res.data;
-                    // MK-08: surface degraded data states per the /api/market
-                    // contract: stale cache (all providers failed) → warn;
-                    // live fallback providers → info; fresh CoinGecko or the
-                    // normal (<=120s) server cache → no indicator.
-                    if (res.stale === true) {
-                        setMarketDataStatus('warn');
-                    } else if (res.dataSource && res.dataSource !== 'coingecko' && res.dataSource !== 'cache') {
-                        setMarketDataStatus('info');
-                    } else {
-                        setMarketDataStatus('ok');
-                    }
-                    // ROOT CAUSE FIX: Don't overwrite CMC data with less authoritative
-                    // sources. loadMarketOverview() sets globalMarketData from CMC (the
-                    // industry standard). Previously, loadMarketData() would OVERWRITE
-                    // it with CoinPaprika/CoinGecko data from /api/market, causing the
-                    // cards to show different values (e.g. volume $81B instead of $36B).
-                    // Now: only use /api/market's global as a FALLBACK when CMC data is
-                    // not yet loaded.
-                    if (res.global && typeof res.global === 'object' && res.global !== null) {
-                        if (!globalMarketData || globalMarketData.source !== 'coinmarketcap') {
-                            globalMarketData = res.global;
-                        }
-                    }
-                    console.log('[TICKER] allCoins populated — length:', allCoins.length, '| sample:', allCoins[0] ? Object.keys(allCoins[0]).join(',') : 'n/a');
-                } else {
-                    console.warn('[TICKER] /api/market returned no usable data — res:', JSON.stringify({status: res?.status, dataLen: Array.isArray(res?.data) ? res.data.length : 'not-array'}));
-                }
-            } catch (e) {
-                console.warn('[TICKER] Backend /api/market failed:', e?.message || e);
             }
-        }
 
-        if (!allCoins.length) throw new Error('No market data');
-        // FIX: Set tabLoaded.market = true only after allCoins is confirmed
-        // populated. If we reach this point, the data load succeeded.
-        tabLoaded.market = true;
-        Cache.set('market', allCoins, 120);
-        // Phase C: Persist market data to localStorage for instant ticker render on cold start.
-        // MARKET_CACHE_VERSION must match the version read in DOMContentLoaded.
-        // Defer cache write off the critical render path (2-5ms saved per market load)
-        requestIdleCallback?.(() => { try { localStorage.setItem('market_data_cache', JSON.stringify(allCoins)); localStorage.setItem('market_cache_version', String(4)); localStorage.setItem('market_cache_ts', String(Date.now())); } catch(_) {} }) ?? setTimeout(() => { try { localStorage.setItem('market_data_cache', JSON.stringify(allCoins)); localStorage.setItem('market_cache_version', String(4)); localStorage.setItem('market_cache_ts', String(Date.now())); } catch(_) {} }, 200);
-        lastMarketFetchTime = Date.now();
-        renderMarket();
-        renderWatchlist();
-        renderSummary();
-        // ── NEW: Update heatmap with fresh prices ──
-        renderDashboardHeatmap();
+            let fetchedFresh = false;
+            // Primary: backend /api/market (coin list) + CMC overview (parallel)
+            if (API_BASE) {
+                // Fetch CMC overview in parallel — no dependency on coin list
+                const overviewPromise = loadMarketOverview();
+                try {
+                    console.log('[TICKER] apiFetch /api/market started');
+                    const res = await apiFetch('/api/market');
+                    console.log('[TICKER] apiFetch /api/market responded — status:', res?.status, '| dataSource:', res?.dataSource, '| cached:', res?.cached, '| coins:', Array.isArray(res?.data) ? res.data.length : 'n/a');
+                    await overviewPromise; // wait for overview too
+                    if (res.status === 'success' && Array.isArray(res.data) && res.data.length) {
+                        fetchedFresh = true;
+                        // Backend normalizes ALL sources to percentage format:
+                        // CoinGecko/Binance Futures: already percentage (direct use)
+                        // CoinCap/MEXC: decimal fraction → ×100 in backend
+                        // No frontend heuristic needed.
+                        console.log('[MARKET] dataSource:', res.dataSource || 'unknown', 'coins:', res.data.length);
+                        ['BTC','ETH','SOL','XRP','DOGE'].forEach(function(s) {
+                            var c = res.data.find(function(x) { return x.symbol === s; });
+                            if (c) console.log('[MARKET]', s, 'price:', c.priceUsd, 'changePercent24Hr:', c.changePercent24Hr, 'hasImage:', !!c.image);
+                        });
+                        allCoins = res.data;
+                        // MK-08: surface degraded data states per the /api/market
+                        // contract: stale cache (all providers failed) → warn;
+                        // live fallback providers → info; fresh CoinGecko or the
+                        // normal (<=120s) server cache → no indicator.
+                        if (res.stale === true) {
+                            setMarketDataStatus('warn');
+                        } else if (res.dataSource && res.dataSource !== 'coingecko' && res.dataSource !== 'cache') {
+                            setMarketDataStatus('info');
+                        } else {
+                            setMarketDataStatus('ok');
+                        }
+                        // ROOT CAUSE FIX: Don't overwrite CMC data with less authoritative
+                        // sources. loadMarketOverview() sets globalMarketData from CMC (the
+                        // industry standard). Previously, loadMarketData() would OVERWRITE
+                        // it with CoinPaprika/CoinGecko data from /api/market, causing the
+                        // cards to show different values (e.g. volume $81B instead of $36B).
+                        // Now: only use /api/market's global as a FALLBACK when CMC data is
+                        // not yet loaded.
+                        if (res.global && typeof res.global === 'object' && res.global !== null) {
+                            if (!globalMarketData || globalMarketData.source !== 'coinmarketcap') {
+                                globalMarketData = res.global;
+                            }
+                        }
+                        console.log('[TICKER] allCoins populated — length:', allCoins.length, '| sample:', allCoins[0] ? Object.keys(allCoins[0]).join(',') : 'n/a');
+                    } else {
+                        console.warn('[TICKER] /api/market returned no usable data — res:', JSON.stringify({status: res?.status, dataLen: Array.isArray(res?.data) ? res.data.length : 'not-array'}));
+                    }
+                } catch (e) {
+                    console.warn('[TICKER] Backend /api/market failed:', e?.message || e);
+                }
+            }
 
-        // ── PERFORMANCE: Prefetch chart symbols for top 10 coins ──
-        // Runs in background — never blocks the UI. By the time the user taps
-        // a top coin (BTC, ETH, SOL...), its chart symbol is already cached
-        // → chart opens instantly.
-        try { prefetchTopChartSymbols(); } catch (e) { console.warn('chart prefetch failed:', e?.message); }
-        renderMarketInsights();
-        // ALWAYS re-render ticker after a successful market load — this is the
-        // primary path that hydrates the ticker from cold-open (skeleton → real).
-        // The signature guard inside renderMarketTicker prevents needless DOM
-        // rewrites if the data is identical to what's already shown.
-        renderMarketTicker();
-        renderDashboardMarketStatus();
-    } catch (e) {
-        console.error('❌ Market load error:', e);
-        // MK-08: fetch failed but retained (<=5 min hydrated) data is still on
-        // screen — say so instead of silently showing old prices as if live.
-        if (allCoins.length) {
-            setMarketDataStatus('offline');
+            if (!fetchedFresh || !allCoins.length) throw new Error('No market data');
+            // FIX: Set tabLoaded.market = true only after allCoins is confirmed
+            // populated. If we reach this point, the data load succeeded.
+            tabLoaded.market = true;
+            Cache.set('market', allCoins, 120);
+            // Phase C: Persist market data to localStorage for instant ticker render on cold start.
+            // MARKET_CACHE_VERSION must match the version read in DOMContentLoaded.
+            // Defer cache write off the critical render path (2-5ms saved per market load)
+            requestIdleCallback?.(() => { try { localStorage.setItem('market_data_cache', JSON.stringify(allCoins)); localStorage.setItem('market_cache_version', String(4)); localStorage.setItem('market_cache_ts', String(Date.now())); } catch(_) {} }) ?? setTimeout(() => { try { localStorage.setItem('market_data_cache', JSON.stringify(allCoins)); localStorage.setItem('market_cache_version', String(4)); localStorage.setItem('market_cache_ts', String(Date.now())); } catch(_) {} }, 200);
+            lastMarketFetchTime = Date.now();
+            renderMarket();
+            renderWatchlist();
+            renderSummary();
+            // ── NEW: Update heatmap with fresh prices ──
+            renderDashboardHeatmap();
+
+            // ── PERFORMANCE: Prefetch chart symbols for top 10 coins ──
+            // Runs in background — never blocks the UI. By the time the user taps
+            // a top coin (BTC, ETH, SOL...), its chart symbol is already cached
+            // → chart opens instantly.
+            try { prefetchTopChartSymbols(); } catch (e) { console.warn('chart prefetch failed:', e?.message); }
+            renderMarketInsights();
+            // ALWAYS re-render ticker after a successful market load — this is the
+            // primary path that hydrates the ticker from cold-open (skeleton → real).
+            // The signature guard inside renderMarketTicker prevents needless DOM
+            // rewrites if the data is identical to what's already shown.
+            renderMarketTicker();
+            renderDashboardMarketStatus();
+        } catch (e) {
+            console.error('❌ Market load error:', e);
+            // MK-08: fetch failed but retained (<=5 min hydrated) data is still on
+            // screen — say so instead of silently showing old prices as if live.
+            if (allCoins.length) {
+                setMarketDataStatus('offline');
+            }
+            if (listEl && !allCoins.length) {
+                listEl.innerHTML = `<div class="empty-state">${t('market_error')}</div>`;
+            }
+        } finally {
+            const refreshBtn = document.getElementById('market-refresh-btn');
+            if (refreshBtn) refreshBtn.classList.remove('spinning');
         }
-        if (listEl && !allCoins.length) {
-            listEl.innerHTML = `<div class="empty-state">${t('market_error')}</div>`;
-        }
-    } finally {
-        const refreshBtn = document.getElementById('market-refresh-btn');
-        if (refreshBtn) refreshBtn.classList.remove('spinning');
     }
+
+    function startActive(isForce) {
+        let promise;
+        promise = Promise.resolve(_runMarketFetch(isForce)).finally(() => {
+            if (st.activePromise === promise) {
+                st.activePromise = null;
+                st.activeForce = false;
+            }
+        });
+        st.activePromise = promise;
+        st.activeForce = !!isForce;
+        return promise;
+    }
+
+    if (force) {
+        if (st.queuedForcePromise) {
+            return st.queuedForcePromise;
+        }
+        if (st.activePromise) {
+            if (st.activeForce) {
+                return st.activePromise;
+            }
+            const prior = st.activePromise;
+            let queued;
+            queued = (async () => {
+                try {
+                    await prior;
+                } catch (_) {}
+                let hops = 0;
+                while (st.activePromise && !st.activeForce && hops++ < 3) {
+                    const waitTarget = st.activePromise;
+                    try {
+                        await waitTarget;
+                    } catch (_) {}
+                }
+                const nextRun = (st.activePromise && st.activeForce)
+                    ? st.activePromise
+                    : startActive(true);
+                if (st.queuedForcePromise === queued) {
+                    st.queuedForcePromise = null;
+                }
+                return await nextRun;
+            })().finally(() => {
+                if (st.queuedForcePromise === queued) {
+                    st.queuedForcePromise = null;
+                }
+            });
+            st.queuedForcePromise = queued;
+            return st.queuedForcePromise;
+        }
+        return startActive(true);
+    }
+
+    if (retryAfterAuth) {
+        if (st.queuedAuthRetryPromise) {
+            st.lastAuthRetryEpoch = authEpoch;
+            return st.queuedAuthRetryPromise;
+        }
+        if (st.lastAuthRetryEpoch === authEpoch) {
+            return st.queuedForcePromise || st.activePromise || undefined;
+        }
+        if (!st.activePromise && !st.queuedForcePromise && Cache.get('market')?.length) {
+            st.lastAuthRetryEpoch = authEpoch;
+            return;
+        }
+        st.lastAuthRetryEpoch = authEpoch;
+        if (st.queuedForcePromise) {
+            return st.queuedForcePromise;
+        }
+        if (st.activePromise) {
+            let retryPromise;
+            retryPromise = (async () => {
+                let hops = 0;
+                while ((st.activePromise || st.queuedForcePromise) && hops++ < 3) {
+                    if (st.queuedForcePromise) {
+                        if (st.queuedAuthRetryPromise === retryPromise) {
+                            st.queuedAuthRetryPromise = null;
+                        }
+                        return await st.queuedForcePromise;
+                    }
+                    const waitTarget = st.activePromise;
+                    if (!waitTarget) break;
+                    try {
+                        await waitTarget;
+                    } catch (_) {}
+                }
+                if (Cache.get('market')?.length) {
+                    if (st.queuedAuthRetryPromise === retryPromise) {
+                        st.queuedAuthRetryPromise = null;
+                    }
+                    return;
+                }
+                const nextRun = startActive(false);
+                if (st.queuedAuthRetryPromise === retryPromise) {
+                    st.queuedAuthRetryPromise = null;
+                }
+                return await nextRun;
+            })().finally(() => {
+                if (st.queuedAuthRetryPromise === retryPromise) {
+                    st.queuedAuthRetryPromise = null;
+                }
+            });
+            st.queuedAuthRetryPromise = retryPromise;
+            return retryPromise;
+        }
+        return startActive(false);
+    }
+
+    if (st.queuedForcePromise) {
+        return st.queuedForcePromise;
+    }
+    if (st.activePromise) {
+        return st.activePromise;
+    }
+    return startActive(false);
 }
 
 /**
