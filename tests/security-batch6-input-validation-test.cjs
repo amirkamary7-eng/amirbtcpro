@@ -219,6 +219,14 @@ function buildMembershipDeps(capturedTx, queryDbImpl) {
       } catch { return { error: { status: 401, body: { error: 'Bad' } } }; }
     },
     isAdminTelegramId: (env, id) => String(id) === '831704732',
+    requireAdmin: async (request, env) => {
+      const initData = request.headers?.get?.('X-Telegram-Init-Data');
+      if (!initData) return { error: { status: 401, body: { error: 'Unauthorized' } }, admin: null };
+      const params = new URLSearchParams(initData);
+      const u = JSON.parse(params.get('user'));
+      if (String(u.id) !== '831704732') return { error: { status: 403, body: { error: 'Admin access required', code: 'FORBIDDEN' } }, admin: null };
+      return { error: null, admin: { telegram_id: String(u.id), role: 'super_admin', permissions: ['*'], active: true, is_super: true } };
+    },
     isDatabaseConfigured: () => true,
     readAppCache: async () => null,
     writeAppCache: async () => {},

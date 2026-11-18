@@ -13,7 +13,7 @@ export function createMembershipHandlers(deps) {
   const {
     jsonResponse,
     authenticateTelegramRequest,
-    isAdminTelegramId,
+    requireAdmin,
     isDatabaseConfigured,
     readAppCache,
     writeAppCache,
@@ -189,12 +189,23 @@ export function createMembershipHandlers(deps) {
   }
 
   async function requireAdminUser(request, env) {
-    const auth = await authenticateTelegramRequest(request, env);
-    if (auth.error) return { error: auth.error };
-    if (!isAdminTelegramId(env, auth.user.id)) {
+    if (typeof requireAdmin !== 'function') {
       return { error: jsonResponse({ error: 'Admin access required', code: 'FORBIDDEN' }, { status: 403 }, env) };
     }
-    return { user: auth.user };
+    const { error: authErr, admin } = await requireAdmin(request, env, 'membership.manage');
+    if (authErr) return { error: authErr };
+    if (!admin) {
+      return { error: jsonResponse({ error: 'Admin access required', code: 'FORBIDDEN' }, { status: 403 }, env) };
+    }
+    return {
+      user: {
+        id: admin.telegram_id,
+        role: admin.role || null,
+        permissions: Array.isArray(admin.permissions) ? admin.permissions : [],
+        is_super: Boolean(admin.is_super),
+      },
+      admin,
+    };
   }
 
   function ipFrom(request) {

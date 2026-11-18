@@ -246,10 +246,12 @@ test('SECURITY-01: membershipAuthority.isPremium() logic unchanged', () => {
   assert.ok(authSrc.includes('!expired'));
 });
 
-test('SECURITY-02: admin authorization (requireAdminUser) unchanged', () => {
+test('SECURITY-02: admin authorization (requireAdminUser) enforces RBAC membership.manage', () => {
   const ctrlSrc = fs.readFileSync(path.join(__dirname, '..', 'src/controllers/membership.js'), 'utf8');
-  assert.ok(ctrlSrc.includes('isAdminTelegramId(env, auth.user.id)'),
-    'requireAdminUser must still check isAdminTelegramId');
+  assert.ok(ctrlSrc.includes("requireAdmin(request, env, 'membership.manage')"),
+    'requireAdminUser must enforce membership.manage via requireAdmin');
+  assert.ok(!ctrlSrc.includes('isAdminTelegramId(env, auth.user.id)'),
+    'requireAdminUser must not bypass RBAC via isAdminTelegramId');
 });
 
 test('SECURITY-03: KV entitlement cache key unchanged', () => {

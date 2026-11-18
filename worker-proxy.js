@@ -4364,12 +4364,12 @@ const ticketRepo = createTicketRepository({ queryDb, ensureUserRow, normalizeOpt
 const ticketHandlers = createTicketHandlers({
   jsonResponse,
   authenticateTelegramRequest,
+  requireAdmin: (...args) => adminHandlers.requireAdmin(...args),
   readJsonBody,
   safeDbErrorResponse,
   safeError,
   buildBodyFieldValidationError,
   isDatabaseConfigured,
-  isAdminTelegramId,
   getAdminIds,
   sendTelegramMessage,
   normalizeOptionalString,
@@ -4863,7 +4863,7 @@ const {
 const membershipHandlers = createMembershipHandlers({
   jsonResponse,
   authenticateTelegramRequest,
-  isAdminTelegramId,
+  requireAdmin: adminHandlers.requireAdmin,
   isDatabaseConfigured,
   readAppCache,
   writeAppCache,
@@ -4877,17 +4877,11 @@ const membershipHandlers = createMembershipHandlers({
   notificationService,
   sendTelegramMessage,
   resolveWebAppUrl,
-  // HD-6 FIX (Security Batch 3): withCors for the CSV export headers —
-  // /api/membership/admin/requests/export is fetched cross-origin by
-  // membership-admin.js (raw fetch + X-Telegram-Init-Data), so without
-  // Access-Control-Allow-Origin the admin download was broken.
+  // HD-6: withCors for CSV export headers
   withCors,
-  // PHASE 5: Cosmetics repo for active cosmetic in status response
+  // PHASE 5: Cosmetics repo
   cosmeticsRepo,
-  // PHASE 7A: MembershipAuthority for entitlement cache invalidation.
-  // Injected here so that admin/user state-changing handlers
-  // (approve, suspend, reactivate, expire, set-level, bulk approve/reject,
-  // user reapply) can immediately bust mb:ent:{id} via invalidateCaches().
+  // PHASE 7A: MembershipAuthority for entitlement cache invalidation
   membershipAuthority,
 });
 
@@ -7167,15 +7161,13 @@ export default {
             authorized = true;
           }
 
-          // Method 2: Telegram admin auth
+          // Method 2: Active admin auth via RBAC requireAdmin('market.alerts')
+          // Permits env-configured super admins and active DB admins with market.alerts
           if (!authorized) {
             try {
-              const authState = await authenticateTelegramRequest(request, env);
-              if (!authState.error && authState.user) {
-                const adminIds = String(env.ADMIN_TELEGRAM_ID || env.ADMIN_TELEGRAM_IDS || '').split(',').map(s => s.trim());
-                if (adminIds.includes(String(authState.user.id))) {
-                  authorized = true;
-                }
+              const { error: authErr } = await adminHandlers.requireAdmin(request, env, 'market.alerts');
+              if (!authErr) {
+                authorized = true;
               }
             } catch {}
           }
@@ -8054,13 +8046,9 @@ export default {
       // PUT    /api/admin/maintenance  → update {enabled, title, description, progress}
       // POST   /api/admin/maintenance  → alias for PUT (some clients prefer POST)
       if (url.pathname === '/api/admin/maintenance' && (request.method === 'GET' || request.method === 'PUT' || request.method === 'POST')) {
-        // Auth: require admin (uses the same authenticateTelegramRequest + isAdminTelegramId
-        // pattern as other admin endpoints). Super admins from env var are allowed.
-        const authState = await authenticateTelegramRequest(request, env);
-        if (authState.error) return authState.error;
-        if (!isAdminTelegramId(env, authState.user.id)) {
-          return jsonResponse({ detail: 'Admin access required' }, { status: 403 }, env);
-        }
+        // Auth: require active admin with system.maintenance permission via RBAC requireAdmin
+        const { error: authErr, admin: authedAdmin } = await adminHandlers.requireAdmin(request, env, 'system.maintenance');
+        if (authErr) return authErr;
 
         if (request.method === 'GET') {
           const state = await getMaintenanceState(env);
@@ -8085,7 +8073,7 @@ export default {
         const _maintPrevState = await getMaintenanceState(env);
 
         try {
-          const newState = await setMaintenanceState(env, patch, authState.user.id);
+          const newState = await setMaintenanceState(env, patch, authedAdmin.telegram_id);
           // MAINT-NOTIF: START notification fires ONLY on a real
           // disabled→enabled transition (period_id is minted exactly then).
           // Runs via backgroundTask (ctx.waitUntil) so the admin response is
@@ -8094,7 +8082,7 @@ export default {
           const _mntNext = newState && newState.maintenance;
           if (_mntNext && _mntNext.enabled === true && _mntNext.period_id
             && _maintPrevState && _maintPrevState.maintenance && _maintPrevState.maintenance.enabled !== true) {
-            backgroundTask(env, maintenanceStartNotification(env, authState.user.id, _mntNext.period_id));
+            backgroundTask(env, maintenanceStartNotification(env, authedAdmin.telegram_id, _mntNext.period_id));
           }
           return jsonResponse({ status: 'success', ...newState }, {}, env);
         } catch (err) {
@@ -8118,11 +8106,8 @@ export default {
       //     (each field optional — only provided fields are updated;
       //      empty/oversized values clear back to the safe defaults)
       if (url.pathname === '/api/admin/maintenance/notif-texts' && (request.method === 'GET' || request.method === 'PUT' || request.method === 'POST')) {
-        const authState = await authenticateTelegramRequest(request, env);
-        if (authState.error) return authState.error;
-        if (!isAdminTelegramId(env, authState.user.id)) {
-          return jsonResponse({ detail: 'Admin access required' }, { status: 403 }, env);
-        }
+        const { error: authErr, admin: authedAdmin } = await adminHandlers.requireAdmin(request, env, 'system.maintenance');
+        if (authErr) return authErr;
         if (!isDatabaseConfigured(env)) {
           return jsonResponse({ status: 'error', message: 'Database not configured' }, { status: 503 }, env);
         }
@@ -8157,7 +8142,7 @@ export default {
               { heading: 'end_message', body: nextEnd },
             ],
             version: '1.0.0',
-            updated_by: authState.user.id,
+            updated_by: authedAdmin.telegram_id,
           }, 'fa');
           const texts = await getMaintenanceNotificationTexts(env);
           return jsonResponse({

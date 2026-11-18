@@ -462,6 +462,17 @@ let _recentlyDeletedTicketIds = new Set();
 // Request-sequence guard: prevents an older fetchTickets() response from
 // overwriting state after a newer fetchTickets() has already resolved.
 let _ticketsFetchSeq = 0;
+let _adminTicketsFetchSeq = 0;
+let _adminTicketsLoadState = {
+    status: 'idle',
+    error: null,
+    truncated: false,
+    total: 0,
+    repliesFailedCount: 0,
+};
+const ADMIN_TICKETS_PAGE_LIMIT = 100;
+const ADMIN_TICKETS_MAX_PAGES = 20;
+const ADMIN_TICKET_REPLY_HYDRATE_CONCURRENCY = 4;
 // BUG 1 FIX: Track recently created tickets so the 15s polling interval
 // doesn't remove them when the stale Hyperdrive cached SELECT omits them.
 // TTL: 90s (~1.5x the Hyperdrive cache TTL). After 90s the server cache
@@ -12789,6 +12800,10 @@ function handleNotifSubscription() {
 function openAdminTicketsModal() {
     closeSettingsModal();
     document.getElementById('admin-tickets-modal').style.display = 'flex';
+    const container = document.getElementById('admin-ticket-list');
+    if (container && API_BASE && isAdmin()) {
+        container.innerHTML = `<div class="empty-state">${escapeHtml(t('adm_loading'))}</div>`;
+    }
     fetchAdminTickets().then(renderAdminTickets);
 }
 /**
@@ -12843,12 +12858,109 @@ async function fetchTickets() {
  * ورودی: بدون ورودی.
  * خروجی: یک `Promise` با نتیجه نهایی این عملیات برمی‌گرداند.
  */
+function _mapAdminTicketReply(r) {
+    return {
+        id: r && r.id != null ? r.id : undefined,
+        from: r && r.is_admin_reply ? 'admin' : 'user',
+        message: (r && r.body != null) ? String(r.body) : String((r && r.message) || ''),
+        at: (r && (r.created_at || r.at)) || null,
+    };
+}
+
 async function fetchAdminTickets() {
     if (!API_BASE || !isAdmin()) return;
+    const seq = ++_adminTicketsFetchSeq;
+    _adminTicketsLoadState = {
+        status: 'loading',
+        error: null,
+        truncated: false,
+        total: 0,
+        repliesFailedCount: 0,
+    };
     try {
-        const data = await apiFetch('/api/tickets/all');
-        tickets = data.tickets || [];
-    } catch (e) { console.warn('fetchAdminTickets:', e); }
+        const allTickets = [];
+        let page = 1;
+        let total = 0;
+        let hasMore = true;
+        let paginationBroken = false;
+
+        while (hasMore && page <= ADMIN_TICKETS_MAX_PAGES) {
+            const data = await apiFetch(`/api/admin/tickets?page=${page}&limit=${ADMIN_TICKETS_PAGE_LIMIT}`);
+            if (seq !== _adminTicketsFetchSeq) return;
+            if (!data || data.status === 'error' || !Array.isArray(data.tickets)) {
+                throw new Error((data && data.message) || 'Invalid admin tickets response');
+            }
+            const pageTickets = data.tickets;
+            allTickets.push(...pageTickets);
+            total = Number.isFinite(Number(data.total)) ? Number(data.total) : allTickets.length;
+            const wantsMore = typeof data.has_more === 'boolean'
+                ? data.has_more
+                : (allTickets.length < total && pageTickets.length > 0);
+            if (wantsMore && pageTickets.length === 0) {
+                paginationBroken = true;
+                break;
+            }
+            hasMore = wantsMore && pageTickets.length > 0;
+            if (hasMore) page += 1;
+        }
+
+        const truncated = paginationBroken || hasMore === true;
+        let repliesFailedCount = 0;
+        let nextIdx = 0;
+        const workerCount = Math.min(ADMIN_TICKET_REPLY_HYDRATE_CONCURRENCY, allTickets.length);
+
+        async function hydrateWorker() {
+            while (nextIdx < allTickets.length) {
+                if (seq !== _adminTicketsFetchSeq) return;
+                const idx = nextIdx++;
+                const tk = allTickets[idx];
+                if (!tk || tk.id == null) continue;
+                try {
+                    const repData = await apiFetch(`/api/admin/tickets/${encodeURIComponent(String(tk.id))}/replies`);
+                    if (seq !== _adminTicketsFetchSeq) return;
+                    if (!repData || repData.status === 'error' || !Array.isArray(repData.replies)) {
+                        tk.replies = [];
+                        tk._repliesError = true;
+                        repliesFailedCount += 1;
+                    } else {
+                        tk.replies = repData.replies.map(_mapAdminTicketReply);
+                        tk._repliesError = false;
+                    }
+                } catch (_repErr) {
+                    if (seq !== _adminTicketsFetchSeq) return;
+                    tk.replies = [];
+                    tk._repliesError = true;
+                    repliesFailedCount += 1;
+                }
+            }
+        }
+
+        if (workerCount > 0) {
+            await Promise.all(Array.from({ length: workerCount }, () => hydrateWorker()));
+        }
+        if (seq !== _adminTicketsFetchSeq) return;
+
+        tickets = allTickets;
+        _adminTicketsLoadState = {
+            status: (truncated || repliesFailedCount > 0) ? 'partial' : 'loaded',
+            error: null,
+            truncated,
+            total,
+            repliesFailedCount,
+        };
+    } catch (e) {
+        console.warn('fetchAdminTickets:', e);
+        if (seq === _adminTicketsFetchSeq) {
+            tickets = [];
+            _adminTicketsLoadState = {
+                status: 'error',
+                error: (e && e.message) ? String(e.message) : 'Failed to load tickets',
+                truncated: false,
+                total: 0,
+                repliesFailedCount: 0,
+            };
+        }
+    }
 }
 
 /**
@@ -12958,26 +13070,51 @@ function renderTickets() {
 function renderAdminTickets() {
     const container = document.getElementById('admin-ticket-list');
     if (!container) return;
+    if (_adminTicketsLoadState && _adminTicketsLoadState.status === 'error') {
+        container.innerHTML = `
+            <div class="empty-state ticket-load-error">
+                <div>${escapeHtml(t('adm_tk_load_error'))}</div>
+                <button class="submit-btn ticket-retry-btn" onclick="fetchAdminTickets().then(renderAdminTickets)">${escapeHtml(t('retry'))}</button>
+            </div>
+        `;
+        return;
+    }
     if (!tickets.length) {
         container.innerHTML = `<div class="empty-state">${t('ticket_empty')}</div>`;
         return;
     }
-    container.innerHTML = tickets.map(tk => `
+    let noticeHtml = '';
+    if (_adminTicketsLoadState && _adminTicketsLoadState.status === 'partial') {
+        const details = [];
+        if (_adminTicketsLoadState.truncated) {
+            details.push(`${tickets.length}/${_adminTicketsLoadState.total || tickets.length}`);
+        }
+        if (_adminTicketsLoadState.repliesFailedCount > 0) {
+            details.push(`${_adminTicketsLoadState.repliesFailedCount}× ${t('adm_tk_load_error')}`);
+        }
+        noticeHtml = `
+            <div class="empty-state ticket-load-partial">
+                <span>${escapeHtml(t('adm_tk_load_error'))}${details.length ? ' (' + escapeHtml(details.join(' · ')) + ')' : ''}</span>
+                <button class="submit-btn ticket-retry-btn" onclick="fetchAdminTickets().then(renderAdminTickets)">${escapeHtml(t('retry'))}</button>
+            </div>
+        `;
+    }
+    container.innerHTML = noticeHtml + tickets.map(tk => `
         <div class="ticket-item">
             <div class="ticket-item-header">
                 <strong>${escapeHtml(tk.title)}</strong>
-                <span class="ticket-status ${tk.status}">${tk.status === 'open' ? t('ticket_pending') : t('ticket_answered')}</span>
+                <span class="ticket-status ${escapeHtml(tk.status)}">${tk.status === 'open' ? t('ticket_pending') : (tk.status === 'closed' ? t('adm_tk_status_closed') : t('ticket_answered'))}</span>
             </div>
-            <div class="ticket-user">${escapeHtml(tk.user_name)} • ID: ${tk.user_id}</div>
+            <div class="ticket-user">${escapeHtml(tk.user_name)} • ID: ${escapeHtml(String(tk.user_id || ''))}</div>
             <div class="ticket-body-text">${escapeHtml(tk.body)}</div>
-            ${renderTicketThread(tk.replies)}
+            ${tk._repliesError ? `<div class="ticket-replies-error">${escapeHtml(t('adm_tk_load_error'))}</div>` : renderTicketThread(tk.replies)}
             <div class="ticket-date">${formatTicketDate(tk.created_at)}</div>
             <div class="ticket-reply-form">
-                <textarea id="reply-${tk.id}" class="input-field ticket-reply-input" placeholder="${t('ticket_body')}"></textarea>
-                <button class="submit-btn ticket-reply-btn" onclick="replyToTicket('${tk.id}')">${t('ticket_reply_btn')}</button>
+                <textarea id="reply-${escapeHtml(String(tk.id))}" class="input-field ticket-reply-input" placeholder="${t('ticket_body')}"></textarea>
+                <button class="submit-btn ticket-reply-btn" onclick="replyToTicket('${escapeHtml(String(tk.id))}')">${t('ticket_reply_btn')}</button>
             </div>
             <div class="ticket-actions">
-                <button class="ticket-delete-btn" onclick="deleteTicket('${tk.id}', true)">${t('ticket_delete')}</button>
+                <button class="ticket-delete-btn" onclick="deleteTicket('${escapeHtml(String(tk.id))}', true)">${t('ticket_delete')}</button>
             </div>
         </div>
     `).join('');
@@ -13409,6 +13546,20 @@ function _isConfirmedTicketReplySuccess(resp) {
     return false;
 }
 
+// Separate admin-only confirmation helper for POST /api/admin/tickets/:id/reply
+// which returns { status: 'success', message: 'Reply sent' } without mutating or
+// weakening _isConfirmedTicketReplySuccess for user sendTicketMessage.
+function _isConfirmedAdminReplySuccess(resp) {
+    if (_isConfirmedTicketReplySuccess(resp)) return true;
+    if (!resp || typeof resp !== 'object' || Array.isArray(resp)) return false;
+    if (resp.status === 'error' || resp.ok === false) return false;
+    if (resp.status !== 'success' && resp.ok !== true) return false;
+    if (typeof resp.message === 'string' && resp.message.trim().length > 0) {
+        return true;
+    }
+    return false;
+}
+
 function _releaseInFlightTicketReplyClientMessageId(scope, ticketId, key, message, textarea, opToken, err) {
     if (key) _ticketReplyInFlightKeys.delete(key);
     if (!key) return;
@@ -13549,12 +13700,12 @@ async function replyToTicket(ticketId) {
 
     const opPromise = (async () => {
         try {
-            const resp = await apiFetch(`/api/tickets/${ticketId}/reply`, {
+            const resp = await apiFetch(`/api/admin/tickets/${encodeURIComponent(String(ticketId))}/reply`, {
                 method: 'POST',
                 headers: { 'X-Idempotency-Key': clientMessageId },
                 body: JSON.stringify({ admin_id: getUserId(), message, client_message_id: clientMessageId })
             });
-            if (!_isConfirmedTicketReplySuccess(resp)) {
+            if (!_isConfirmedAdminReplySuccess(resp)) {
                 throw new Error((resp && resp.message) || 'Ambiguous or failed ticket reply response');
             }
             _clearTicketReplyClientMessageId('reply', ticketId, clientMessageId, textarea, opToken, message);
@@ -13649,15 +13800,20 @@ async function sendTicketMessage(ticketId) {
  * خروجی: یک `Promise` با نتیجه نهایی این عملیات برمی‌گرداند.
  */
 async function deleteTicket(ticketId, isAdminView = false) {
+    const isAdminDelete = isAdminView === true;
+    if (isAdminDelete && !isAdmin()) return;
     if (!confirm(t('ticket_delete') + '?')) return;
     try {
         if (API_BASE) {
-            await apiFetch(`/api/tickets/${ticketId}`, { method: 'DELETE' });
+            const deletePath = isAdminDelete
+                ? `/api/admin/tickets/${encodeURIComponent(String(ticketId))}`
+                : `/api/tickets/${encodeURIComponent(String(ticketId))}`;
+            await apiFetch(deletePath, { method: 'DELETE' });
         } else {
             const local = JSON.parse(localStorage.getItem('tickets') || '[]').filter(t => t.id !== ticketId);
             localStorage.setItem('tickets', JSON.stringify(local));
         }
-        if (isAdminView) { await fetchAdminTickets(); renderAdminTickets(); }
+        if (isAdminDelete) { await fetchAdminTickets(); renderAdminTickets(); }
         else {
             // BUG 1 FIX: Optimistic local removal + track the deleted ID so the
             // 15s polling fetchTickets() filters it out from stale Hyperdrive data.

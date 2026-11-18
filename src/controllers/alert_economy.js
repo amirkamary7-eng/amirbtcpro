@@ -21,7 +21,7 @@ export function createAlertEconomyHandlers(deps) {
 
   // ── Admin: Get all alert configs ──
   async function handleListConfigs(request, env) {
-    const { error: authErr } = await requireAdmin(request, env, 'manage_rewards');
+    const { error: authErr } = await requireAdmin(request, env, 'market.alerts');
     if (authErr) return authErr;
     try {
       const configs = await alertEconomyRepo.getAllConfigs(env);
@@ -32,7 +32,7 @@ export function createAlertEconomyHandlers(deps) {
   // ── Admin: Update alert config ──
   // FIX: add input validation — allowlist alert types, validate numeric fields.
   async function handleUpdateConfig(request, env, alertType) {
-    const { error: authErr } = await requireAdmin(request, env, 'manage_rewards');
+    const { error: authErr } = await requireAdmin(request, env, 'market.alerts');
     if (authErr) return authErr;
     // FIX: validate alertType against allowlist
     const ALLOWED_TYPES = ['price_alert', 'calendar_alert', 'breaking_news'];
@@ -61,7 +61,7 @@ export function createAlertEconomyHandlers(deps) {
 
   // ── Admin: Get dashboard ──
   async function handleDashboard(request, env) {
-    const { error: authErr } = await requireAdmin(request, env, 'manage_rewards');
+    const { error: authErr } = await requireAdmin(request, env, 'market.alerts');
     if (authErr) return authErr;
     try {
       const dashboard = await alertEconomyRepo.getDashboard(env);

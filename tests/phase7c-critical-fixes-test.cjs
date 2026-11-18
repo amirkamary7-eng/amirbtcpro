@@ -181,6 +181,14 @@ function buildDeps(opts = {}) {
     } catch { return { error: { status: 401, body: { error: 'Bad initData' } } }; }
   };
   const isAdminTelegramId = (env, id) => String(id) === '831704732';
+  const requireAdmin = async (request, env, perm) => {
+    const auth = await authenticateTelegramRequest(request, env);
+    if (auth.error) return { error: auth.error, admin: null };
+    if (!isAdminTelegramId(env, auth.user.id)) {
+      return { error: jsonResponse({ error: 'Admin access required', code: 'FORBIDDEN' }, { status: 403 }, env), admin: null };
+    }
+    return { error: null, admin: { telegram_id: String(auth.user.id), role: 'super_admin', permissions: ['*'], active: true, is_super: true } };
+  };
   const isDatabaseConfigured = () => true;
   const readAppCache = async (env, key) => env.APP_CACHE.get(key);
   const writeAppCache = async (env, key, value, ttl) => env.APP_CACHE.put(key, value, ttl);
@@ -194,7 +202,7 @@ function buildDeps(opts = {}) {
     } catch { return { payload: null, error: { status: 400, body: { error: 'Invalid JSON' } } }; }
   };
   return {
-    jsonResponse, authenticateTelegramRequest, isAdminTelegramId, isDatabaseConfigured,
+    jsonResponse, authenticateTelegramRequest, isAdminTelegramId, requireAdmin, isDatabaseConfigured,
     readAppCache, writeAppCache, safeDbErrorResponse, buildBodyFieldValidationError,
     readJsonBody, membershipRepo, queryDbTransaction,
     notificationRepo: null, notificationPlatformRepo: null, notificationService: null,

@@ -542,14 +542,21 @@ test('MNT-07: custom texts load with safe defaults for missing/empty/oversized v
  * Returns the route's return value (jsonResponse stub shape) + call log.
  */
 async function runMaintRoute({ method, auth, isAdmin, stored, payload }) {
-  const calls = { updateContent: [], saved: [] };
+  const calls = { updateContent: [], saved: [], requireAdmin: [] };
   const jsonResponse = (body, init = {}) => ({ __status: init.status || 200, ...body });
   const sandbox = {
     url: { pathname: '/api/admin/maintenance/notif-texts', searchParams: new URLSearchParams() },
     request: { method },
     env: { env: true },
-    authenticateTelegramRequest: async () => auth,
-    isAdminTelegramId: () => isAdmin,
+    adminHandlers: {
+      requireAdmin: async (_req, _env, permission) => {
+        calls.requireAdmin.push(permission);
+        if (auth && auth.error) return { error: auth.error, admin: null };
+        const allowed = typeof isAdmin === 'function' ? isAdmin() : Boolean(isAdmin);
+        if (!allowed) return { error: jsonResponse({ detail: 'Admin access required' }, { status: 403 }), admin: null };
+        return { error: null, admin: { telegram_id: String(auth.user.id) } };
+      },
+    },
     isDatabaseConfigured: () => true,
     jsonResponse: (body, init = {}) => ({ __status: init.status || 200, ...body }),
     readJsonBody: async () => (payload === undefined ? { error: null, payload: {} } : { error: null, payload }),
@@ -828,12 +835,12 @@ test('MNT-12: admin PUT hook — prev-state snapshot + backgroundTask ONLY on th
   // Prev-state snapshot BEFORE the write (true transition detection).
   assert.match(WORKER_SRC, /const _maintPrevState = await getMaintenanceState\(env\);/, 'prev state read before write');
   const prevIdx = WORKER_SRC.indexOf('const _maintPrevState = await getMaintenanceState(env);');
-  const setIdx = WORKER_SRC.indexOf('const newState = await setMaintenanceState(env, patch, authState.user.id);');
+  const setIdx = WORKER_SRC.indexOf('const newState = await setMaintenanceState(env, patch, authedAdmin.telegram_id);');
   assert.ok(prevIdx !== -1 && setIdx !== -1 && prevIdx < setIdx, 'snapshot precedes the state write');
   // Start notification scheduled via backgroundTask, gated on the transition.
   assert.match(
     WORKER_SRC,
-    /backgroundTask\(env, maintenanceStartNotification\(env, authState\.user\.id, _mntNext\.period_id\)\);/,
+    /backgroundTask\(env, maintenanceStartNotification\(env, authedAdmin\.telegram_id, _mntNext\.period_id\)\);/,
     'start notification runs as a non-blocking background task'
   );
   assert.match(WORKER_SRC, /_maintPrevState\.maintenance\.enabled !== true/, 'fires only when the previous state was NOT enabled');
