@@ -8528,52 +8528,6 @@ function onNewsSearchInput(query) {
     results.innerHTML = html;
 }
 
-/**
- * P3-H.33-B3b: Open the exact news article clicked from search results,
- * regardless of whether displayedNews is empty (Dashboard), filtered by
- * category/sentiment/priority/time, or re-rendered after switchTab('news-page').
- */
-function openNewsSearchResult(searchIdx) {
-    const article = Array.isArray(_niSearchNewsResults) ? _niSearchNewsResults[searchIdx] : null;
-    if (!article) return;
-
-    if (typeof closeNewsSearch === 'function') closeNewsSearch();
-    if (typeof switchTab === 'function') switchTab('news-page');
-
-    const matchArticleIndex = (list) => {
-        if (!Array.isArray(list) || !list.length) return -1;
-        const byRef = list.indexOf(article);
-        if (byRef !== -1) return byRef;
-        if (article.url) {
-            const byUrl = list.findIndex(item => item && item.url === article.url);
-            if (byUrl !== -1) return byUrl;
-        }
-        if (article.title) {
-            const byTitle = list.findIndex(item => item && item.title === article.title);
-            if (byTitle !== -1) return byTitle;
-        }
-        return -1;
-    };
-
-    setTimeout(() => {
-        const displayedIdx = matchArticleIndex(displayedNews);
-        if (displayedIdx !== -1 && typeof openNewsModal === 'function') {
-            openNewsModal(displayedIdx);
-            return;
-        }
-        const cacheIdx = matchArticleIndex(newsCache);
-        const resolvedArticle = cacheIdx !== -1 ? newsCache[cacheIdx] : article;
-        try {
-            if (typeof window !== 'undefined' && window.MissionBus && resolvedArticle) {
-                window.MissionBus.fire('news_article_open', resolvedArticle.url || resolvedArticle.id || resolvedArticle.title || String(searchIdx));
-            }
-        } catch (_) {}
-        if (typeof openNewsModalWith === 'function') {
-            openNewsModalWith(resolvedArticle);
-        }
-    }, 300);
-}
-
 // ============================================================================
 // Calendar Rendering
 // ============================================================================
@@ -9282,6 +9236,52 @@ function openNewsModal(idx) {
 
     const modalEl = el('news-modal');
     if (modalEl) modalEl.style.display = 'flex';
+}
+
+/**
+ * P3-H.33-B3b: Open the exact news article clicked from search results,
+ * regardless of whether displayedNews is empty (Dashboard), filtered by
+ * category/sentiment/priority/time, or re-rendered after switchTab('news-page').
+ */
+function openNewsSearchResult(searchIdx) {
+    const article = Array.isArray(_niSearchNewsResults) ? _niSearchNewsResults[searchIdx] : null;
+    if (!article) return;
+
+    if (typeof closeNewsSearch === 'function') closeNewsSearch();
+    if (typeof switchTab === 'function') switchTab('news-page');
+
+    const matchArticleIndex = (list) => {
+        if (!Array.isArray(list) || !list.length) return -1;
+        const byRef = list.indexOf(article);
+        if (byRef !== -1) return byRef;
+        if (article.url) {
+            const byUrl = list.findIndex(item => item && item.url === article.url);
+            if (byUrl !== -1) return byUrl;
+        }
+        if (article.title) {
+            const byTitle = list.findIndex(item => item && item.title === article.title);
+            if (byTitle !== -1) return byTitle;
+        }
+        return -1;
+    };
+
+    setTimeout(() => {
+        const displayedIdx = matchArticleIndex(displayedNews);
+        if (displayedIdx !== -1 && typeof openNewsModal === 'function') {
+            openNewsModal(displayedIdx);
+            return;
+        }
+        const cacheIdx = matchArticleIndex(newsCache);
+        const resolvedArticle = cacheIdx !== -1 ? newsCache[cacheIdx] : article;
+        try {
+            if (typeof window !== 'undefined' && window.MissionBus && resolvedArticle) {
+                window.MissionBus.fire('news_article_open', resolvedArticle.url || resolvedArticle.id || resolvedArticle.title || String(searchIdx));
+            }
+        } catch (_) {}
+        if (typeof openNewsModalWith === 'function') {
+            openNewsModalWith(resolvedArticle);
+        }
+    }, 300);
 }
 
 // Helper: escape HTML for news display (preserves line breaks as <br>)
