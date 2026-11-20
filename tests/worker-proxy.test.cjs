@@ -1421,21 +1421,33 @@ test('P1-02/MKT-005 (source): renderMarketHeatmap uses data-coin-symbol (no inli
 
 // ── P1-03 (NEWSSEC-003): calendar onclick uses escapeHtml (auto-fixed by P1-01) ──
 
-test('P1-03 (source): calendar openReminderSheet onclick uses escapeHtml for all interpolated values', () => {
+test('P1-03 (source): calendar reminder trigger uses safe delegated data attributes (no unsafe inline JS interpolation)', () => {
   const src = fs.readFileSync(APP_JS_PATH, 'utf8');
-  const m = src.match(/onclick="openReminderSheet\([^)]*\)"/);
-  assert.ok(m, 'calendar openReminderSheet onclick must exist');
-  // The onclick must use escapeHtml(...) for eventKey, title, country, timestamp
-  // (timeText is a formatted string, not raw external data)
+  // P3-H.33-CALENDAR hardening: inline onclick="openReminderSheet('...')" is vulnerable
+  // to HTML-entity-decoded single-quote breakout (DOM XSS & SyntaxError on apostrophes).
+  // Reminder triggers must use delegated click handling with numeric data-cal-event-idx
+  // and escaped data-calendar-event-id instead of inline JS string interpolation.
+  const activeCode = src.replace(/\/\/[^\n]*/g, '');
   assert.ok(
-    /escapeHtml\(eventKey\)/.test(src),
-    'calendar onclick must wrap eventKey in escapeHtml()'
+    !/onclick="openReminderSheet\(/.test(activeCode),
+    'calendar reminder button must NOT use unsafe inline onclick="openReminderSheet(...)" interpolation'
   );
   assert.ok(
-    /escapeHtml\(e\.title \|\| ''\)/.test(src),
-    "calendar onclick must wrap e.title in escapeHtml()"
+    !/onclick="filterCalCountry\('\$\{/.test(activeCode),
+    'calendar country filter must NOT use unsafe inline onclick="filterCalCountry(...)" interpolation'
   );
-  // P1-01 ensures escapeHtml now escapes ', so the single-quote JS string context is safe
+  assert.ok(
+    src.includes('data-cal-event-idx="${renderIdx}"'),
+    'calendar reminder button must bind numeric data-cal-event-idx for delegated click handling'
+  );
+  assert.ok(
+    src.includes('data-calendar-event-id="${escapeHtml(eventId)}"'),
+    'calendar event card/button must escape data-calendar-event-id with escapeHtml()'
+  );
+  assert.ok(
+    src.includes('function _ensureCalendarDelegatedListeners('),
+    'calendar container must wire delegated click listeners'
+  );
 });
 
 // ── P1-04 (NEWSSEC-004): news modal URL scheme validation ──

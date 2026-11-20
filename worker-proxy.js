@@ -4815,7 +4815,10 @@ const {
 // calendar-cache accessors) are in scope at this point.
 const {
   fetchCalendarFeed,
+  fetchCalendarFeedWithMeta,
   fetchCalendarEvents,
+  getCalendarFetchMeta,
+  normalizePreMappedEvents,
   resolveChartExchange,
   mapCalendarEvent,
 } = createCalendarService({
@@ -4955,16 +4958,23 @@ async function handleCalendarEvents(env) {
     // Ignore — category counts are supplementary
   }
 
+  const meta = typeof getCalendarFetchMeta === 'function'
+    ? getCalendarFetchMeta()
+    : { source: events.length ? 'live' : 'empty', stale: false, fetchedAt: getCalendarIsolateCacheAt() || null };
+  const effectiveFetchedAt = meta.fetchedAt || (meta.stale ? null : getCalendarIsolateCacheAt()) || null;
+  const ageSeconds = effectiveFetchedAt ? Math.max(0, Math.round((Date.now() - effectiveFetchedAt) / 1000)) : null;
+
   return jsonResponse({
     status: 'success',
     events,
     category_counts,
-    // Transparency fields: let the frontend know when data was last
-    // refreshed and where it came from. This helps debug "stale data"
-    // issues — the user can see if the data is live or from cache.
+    // P3-H.33-CALENDAR: Explicit freshness & source metadata (never forged on stale fallback)
+    source: meta.source || (events.length ? 'live' : 'empty'),
+    stale: Boolean(meta.stale),
+    fetched_at: effectiveFetchedAt ? new Date(effectiveFetchedAt).toISOString() : null,
     server_time: new Date().toISOString(),
-    last_updated: getCalendarIsolateCacheAt() ? new Date(getCalendarIsolateCacheAt()).toISOString() : null,
-    isolate_cache_age_seconds: getCalendarIsolateCacheAt() ? Math.round((Date.now() - getCalendarIsolateCacheAt()) / 1000) : null,
+    last_updated: effectiveFetchedAt ? new Date(effectiveFetchedAt).toISOString() : null,
+    isolate_cache_age_seconds: ageSeconds,
     isolate_cache_count: getCalendarIsolateCache()?.length || 0,
   }, {}, env);
 }
@@ -7797,8 +7807,9 @@ export default {
         return calendarReminderHandlers.handleList(request, env);
       }
       if (url.pathname.startsWith('/api/calendar/reminders/') && request.method === 'DELETE') {
-        const eventKey = decodeURIComponent(url.pathname.slice('/api/calendar/reminders/'.length));
-        return calendarReminderHandlers.handleDelete(request, env, eventKey);
+        // P3-H.33-CALENDAR: Pass raw URL-encoded key segment; handleDelete decodes once with 400 error guard.
+        const rawEventKey = url.pathname.slice('/api/calendar/reminders/'.length);
+        return calendarReminderHandlers.handleDelete(request, env, rawEventKey);
       }
 
       // ═══════════════════════════════════════════════════════════════════════
@@ -9460,6 +9471,8 @@ export default {
       retryFailedMissionRewards,
       retryFailedRefunds,
       fetchCalendarFeed,
+      fetchCalendarFeedWithMeta,
+      normalizePreMappedEvents,
       mapCalendarEvent,
       notificationPlatformRepo,
       marketOverviewSvc,

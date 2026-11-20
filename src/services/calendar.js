@@ -71,6 +71,10 @@ const IMPACT_MAP = {
   Medium: 'medium',
   Low: 'low',
   Holiday: 'low',
+  high: 'high',
+  medium: 'medium',
+  low: 'low',
+  holiday: 'low',
 };
 
 const EXCHANGE_ORDER = [
@@ -143,10 +147,10 @@ function getEasternTimeOffsetMs(date) {
   // Determine if `date` falls in DST (EDT, UTC-4) or standard (EST, UTC-5).
   // US DST: starts 2nd Sunday of March, ends 1st Sunday of November.
   const year = date.getUTCFullYear();
-  // Find 2nd Sunday of March
+  // Find 2nd Sunday of March (P3-H.33-CALENDAR FIX: day 1 + days to 1st Sun + 7)
   let marchFirst = new Date(Date.UTC(year, 2, 1));
   let marchDow = marchFirst.getUTCDay(); // 0=Sun
-  let secondSundayMarch = 2 + ((7 - marchDow) % 7) + 7; // day-of-month
+  let secondSundayMarch = 1 + ((7 - marchDow) % 7) + 7; // day-of-month
   if (marchDow === 0) secondSundayMarch = 8; // March 1 is Sunday → 2nd Sunday is 8th
   const dstStart = new Date(Date.UTC(year, 2, secondSundayMarch, 7, 0, 0)); // 2:00 AM EST = 7:00 UTC
 
@@ -272,17 +276,69 @@ function mapCalendarEvent(item, now, cutoffPast, cutoffFuture) {
   };
 }
 
-async function fetchCalendarFeed() {
-  // ROOT CAUSE FIX for "all events show as Past" bug:
-  // Previously, the STATIC file (calendar-data.json on Pages CDN) was listed
-  // FIRST. The static file is deployed once via git push and NEVER refreshed
-  // automatically. As days pass, the events in the static file become stale
-  // — all events eventually become "past" relative to the current date.
-  //
-  // FIX: Try the LIVE provider FIRST. The live provider
-  // (nfs.faireconomy.media) returns the CURRENT week's events, refreshed
-  // every 60 seconds (CDN-cached). The static file is now a FALLBACK only,
-  // used when the live provider is down or rate-limited.
+let _lastCalendarMeta = { source: 'none', stale: false, fetchedAt: null };
+
+function getCalendarFetchMeta() {
+  return { ..._lastCalendarMeta };
+}
+
+function normalizePreMappedEvents(rawEvents, now, cutoffPast, cutoffFuture) {
+  return (Array.isArray(rawEvents) ? rawEvents : [])
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const eventDate = item.timestamp ? new Date(item.timestamp) : parseEventTime(item.date || '', item.time || '');
+      const validDate = eventDate && !Number.isNaN(eventDate.getTime()) ? eventDate : null;
+      if (validDate && validDate < cutoffPast) return null;
+      if (validDate && validDate > cutoffFuture) return null;
+      const rawImpact = item.impact || item.impact_label || 'medium';
+      const normalizedImpact = IMPACT_MAP[rawImpact] || IMPACT_MAP[String(rawImpact).toLowerCase()] || 'medium';
+      return {
+        ...item,
+        country: item.country || 'US',
+        flag: item.flag || resolveCountryFlag(item.country || 'US'),
+        impact: normalizedImpact,
+        status: getEventStatus(validDate, now),
+        timestamp: validDate ? validDate.toISOString() : (item.timestamp || null),
+      };
+    })
+    .filter((item) => item !== null)
+    .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
+}
+
+function refreshEventStatuses(events, now) {
+  return (Array.isArray(events) ? events : []).map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const d = item.timestamp ? new Date(item.timestamp) : null;
+    const validDate = d && !Number.isNaN(d.getTime()) ? d : null;
+    return {
+      ...item,
+      status: getEventStatus(validDate, now),
+    };
+  });
+}
+
+function parseKvCalendarPayload(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return { events: parsed, source: 'kv', stale: false, fetchedAt: null, legacy: true };
+    }
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.events)) {
+      const fetchedAt = typeof parsed.fetched_at === 'number' && parsed.fetched_at > 0 ? parsed.fetched_at : null;
+      return {
+        events: parsed.events,
+        source: typeof parsed.source === 'string' ? parsed.source : 'kv',
+        stale: Boolean(parsed.stale),
+        fetchedAt,
+        legacy: false,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+async function fetchCalendarFeedWithMeta() {
   const sources = [
     { url: 'https://nfs.faireconomy.media/ff_calendar_thisweek.json', type: 'direct' },
     { url: 'https://amir-btc-assistant-pages.pages.dev/calendar-data.json', type: 'pages-static' },
@@ -313,7 +369,7 @@ async function fetchCalendarFeed() {
       const body = await response.json();
       if (Array.isArray(body) && body.length > 0) {
         console.log('[CALENDAR] provider returned ' + body.length + ' events (' + source.type + ')');
-        return body;
+        return { events: body, source: source.type };
       } else {
         console.warn('[CALENDAR] provider returned empty or non-array');
       }
@@ -323,97 +379,68 @@ async function fetchCalendarFeed() {
   }
 
   console.warn('[CALENDAR] all providers failed or returned empty');
-  return [];
+  return { events: [], source: 'empty' };
 }
 
-// ROOT CAUSE FIX (RC-1): In-memory isolate cache for calendar events.
-// Survives KV TTL expiry — as long as the Worker isolate is alive, the
-// last successfully fetched events are available even if the upstream
-// goes down for an extended period. Cloudflare Workers isolates can
-// live for hours under steady traffic, so this provides a strong safety
-// net beyond the 10-minute KV TTL.
-// `_calendarIsolateCache` is set ONLY on successful fetch (events.length > 0)
-// and is returned when both KV cache and upstream fail.
-// Calendar isolate cache state has been extracted to `./src/cron/calendar-cache.js`
-// to allow safe sharing between worker-proxy.js and src/cron/scheduler.js
-// (ES modules have isolated scopes; module-level `let` here was previously
-// invisible to scheduler.js, causing silent ReferenceError in Phase 1c).
-// Access via getCalendarIsolateCache(), getCalendarIsolateCacheAt(),
-// setCalendarIsolateCache(events, ts?).
+async function fetchCalendarFeed() {
+  const result = await fetchCalendarFeedWithMeta();
+  return result.events;
+}
 
 async function fetchCalendarEvents(env) {
-  // ROOT CAUSE FIX (RC-1): the previous "stale cache fallback" used
-  // `env.APP_CACHE.get(key, { cacheTtl: 60 })` claiming KV resurrects
-  // expired keys. This is factually wrong — KV deletes keys after
-  // expirationTtl. The real safety net is the in-memory isolate cache
-  // (_calendarIsolateCache) which survives as long as the Worker isolate
-  // is alive. We also use single-flight (RC-10) to prevent cache stampede.
-
-  // ROOT CAUSE FIX (RC-10): single-flight prevents concurrent requests
-  // from all hitting the upstream when the KV cache expires. Only ONE
-  // upstream fetch runs at a time; all concurrent callers share its result.
   return singleFlight('calendar:events:fetch', async () => {
-    const _tFlightStart = Date.now();
+    const now = new Date();
 
-    // 0. Try in-memory isolate cache FIRST (instant, no I/O)
-    // ROOT CAUSE FIX: Reduced TTL from 30 min to 5 min. Calendar events
-    // change daily (new events appear, old events expire). A 30-min TTL
-    // meant the Worker could serve stale data for up to 30 minutes after
-    // the provider updated. With 5 min, the data is at most 5 min old.
-    const _isolateAge = getCalendarIsolateCacheAt() ? Date.now() - getCalendarIsolateCacheAt() : Infinity;
+    // 0. Try fresh in-memory isolate cache FIRST (< 5 min and not stale)
+    const _isolateAt = getCalendarIsolateCacheAt();
+    const _isolateAge = _isolateAt ? Date.now() - _isolateAt : Infinity;
     const _isolateCache = getCalendarIsolateCache();
-    if (_isolateCache && _isolateCache.length > 0 && _isolateAge < 300000) {
-      // Isolate cache is fresh (< 5 min) — serve immediately
-      return _isolateCache;
+    if (_isolateCache && _isolateCache.length > 0 && _isolateAge < 300000 && !_lastCalendarMeta.stale) {
+      const refreshed = refreshEventStatuses(_isolateCache, now);
+      _lastCalendarMeta = {
+        source: _lastCalendarMeta.source === 'live' ? 'live' : 'kv',
+        stale: false,
+        fetchedAt: _isolateAt,
+      };
+      return refreshed;
     }
 
     // 1. Try fresh KV cache (TTL-enforced by KV itself)
-    const _tKVRead = Date.now();
     const cachedEvents = await readAppCache(env, CALENDAR_CACHE_KEY);
-    if (cachedEvents) {
-      try {
-        const parsed = JSON.parse(cachedEvents);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          // Update isolate cache so it stays fresh
-          setCalendarIsolateCache(parsed);
-          return parsed;
-        }
-      } catch {
-        // cache corrupt — fall through to live fetch
+    const kvPayload = parseKvCalendarPayload(cachedEvents);
+    if (kvPayload && kvPayload.events.length > 0 && !kvPayload.stale) {
+      const refreshed = refreshEventStatuses(kvPayload.events, now);
+      // Preserve real fetchedAt timestamp — NEVER forge Date.now() for KV reads
+      const preservedTs = kvPayload.fetchedAt || _isolateAt || 0;
+      if (preservedTs > 0) {
+        setCalendarIsolateCache(refreshed, preservedTs);
       }
+      _lastCalendarMeta = {
+        source: 'kv',
+        stale: false,
+        fetchedAt: preservedTs || null,
+      };
+      return refreshed;
     }
 
     // 2. KV miss or empty — fetch fresh from upstream
-    const now = new Date();
-    // ROOT CAUSE FIX: cutoffPast was 2 days, which removed valid recent
-    // events from the provider's "this week" data. The provider already
-    // returns only current-week events, so we only need to filter out
-    // events that are more than 1 day in the past (to remove fully-expired
-    // events from the previous week that the provider may still include).
     const cutoffPast = new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000);
     const cutoffFuture = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
     const _tFetchStart = Date.now();
-    const rawEvents = await fetchCalendarFeed();
-    console.log('[CALENDAR] upstream fetch: ' + (Date.now() - _tFetchStart) + 'ms, rawEvents=' + (rawEvents?.length || 0) + ' isArray=' + Array.isArray(rawEvents));
+    const feedResult = await fetchCalendarFeedWithMeta();
+    const rawEvents = feedResult.events;
+    const feedSource = feedResult.source;
+    console.log('[CALENDAR] upstream fetch: ' + (Date.now() - _tFetchStart) + 'ms, source=' + feedSource + ', rawEvents=' + (rawEvents?.length || 0));
 
-    // Check if events are already mapped (from Pages static file)
-    // Pages static has: {title, country, flag, time, date, impact, impact_label, ...}
-    // Direct provider has: {title, country, date, time, impact, forecast, ...}
     const isAlreadyMapped = Array.isArray(rawEvents) && rawEvents.length > 0 && rawEvents[0]?.flag !== undefined;
+    const isStaticFallback = feedSource === 'pages-static';
 
     let events;
     if (isAlreadyMapped) {
-      // Events from Pages static are already mapped — use directly
-      events = rawEvents
-        .filter((item) => {
-          if (!item.timestamp) return true;
-          const d = new Date(item.timestamp);
-          return d >= cutoffPast && d <= cutoffFuture;
-        })
-        .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
-      console.log('[CALENDAR] using pre-mapped events: ' + events.length);
+      // Recompute status against current time when consuming pre-mapped static fallback events
+      events = normalizePreMappedEvents(rawEvents, now, cutoffPast, cutoffFuture);
+      console.log('[CALENDAR] using pre-mapped events (status recomputed): ' + events.length);
     } else {
-      // Events from direct provider — map them
       events = (Array.isArray(rawEvents) ? rawEvents : [])
         .map((item) => mapCalendarEvent(item, now, cutoffPast, cutoffFuture))
         .filter((item) => item !== null)
@@ -427,68 +454,83 @@ async function fetchCalendarEvents(env) {
     }
 
     if (events.length > 0) {
-      // Fresh fetch succeeded — write to KV cache + isolate cache
-      try {
-        await writeAppCache(
-          env,
-          CALENDAR_CACHE_KEY,
-          JSON.stringify(events),
-          getNumericEnv(env, 'CALENDAR_CACHE_TTL', 1800),
-        );
-        console.log('[CALENDAR] KV write: success (' + events.length + ' events)');
-      } catch (kvErr) {
-        console.warn('[CALENDAR] KV write FAILED: ' + (kvErr?.message || kvErr));
+      if (!isStaticFallback) {
+        const fetchedAt = Date.now();
+        const envelope = {
+          v: 2,
+          events,
+          source: 'live',
+          stale: false,
+          fetched_at: fetchedAt,
+        };
+        try {
+          await writeAppCache(
+            env,
+            CALENDAR_CACHE_KEY,
+            JSON.stringify(envelope),
+            getNumericEnv(env, 'CALENDAR_CACHE_TTL', 1800),
+          );
+          console.log('[CALENDAR] KV write: success (' + events.length + ' events)');
+        } catch (kvErr) {
+          console.warn('[CALENDAR] KV write FAILED: ' + (kvErr?.message || kvErr));
+        }
+        setCalendarIsolateCache(events, fetchedAt);
+        _lastCalendarMeta = { source: 'live', stale: false, fetchedAt };
+        return events;
       }
-      setCalendarIsolateCache(events);
-      console.log('[CALENDAR] isolate cache updated: ' + events.length + ' events');
+
+      // Static fallback succeeded with in-window events: mark explicitly stale,
+      // NEVER stamp with Date.now() or overwrite fresh KV cache.
+      _lastCalendarMeta = { source: 'pages-static', stale: true, fetchedAt: null };
       return events;
     }
 
-    // 3. Upstream returned empty or error. NEVER return empty if we have
-    // any valid cached data. Priority: isolate cache → KV cache → stale KV.
-    // This ensures the calendar ALWAYS shows the last known good data,
-    // even during extended upstream outages.
-
-    // 3a. Try isolate cache (in-memory, instant)
+    // 3. Upstream returned empty or error — serve cached fallback WITHOUT forging fresh timestamps.
+    // 3a. Try isolate cache (in-memory)
     const _fallbackCache = getCalendarIsolateCache();
     if (_fallbackCache && _fallbackCache.length > 0) {
-      console.log('[CALENDAR] upstream empty — serving isolate cache: ' + _fallbackCache.length + ' events (age=' + Math.round((Date.now() - getCalendarIsolateCacheAt()) / 1000) + 's)');
-      // Try to refresh KV with isolate cache (in case KV expired)
-      try {
-        await writeAppCache(env, CALENDAR_CACHE_KEY, JSON.stringify(_fallbackCache), 300);
-      } catch {}
-      return _fallbackCache;
+      const originalTs = getCalendarIsolateCacheAt() || null;
+      const refreshed = refreshEventStatuses(_fallbackCache, now);
+      console.log('[CALENDAR] upstream empty — serving stale isolate cache: ' + refreshed.length + ' events');
+      _lastCalendarMeta = { source: 'isolate-stale', stale: true, fetchedAt: originalTs };
+      return refreshed;
     }
 
     // 3b. Try KV cache (may still have data even if isolate cache is empty)
     try {
       const kvCached = await readAppCache(env, CALENDAR_CACHE_KEY);
-      if (kvCached) {
-        const parsed = JSON.parse(kvCached);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          console.log('[CALENDAR] upstream empty — serving KV cache: ' + parsed.length + ' events');
-          // Populate isolate cache so subsequent requests are instant
-          setCalendarIsolateCache(parsed);
-          return parsed;
+      const parsed = parseKvCalendarPayload(kvCached);
+      if (parsed && parsed.events.length > 0) {
+        const refreshed = refreshEventStatuses(parsed.events, now);
+        const originalTs = parsed.fetchedAt || null;
+        console.log('[CALENDAR] upstream empty — serving stale KV cache: ' + refreshed.length + ' events');
+        if (originalTs) {
+          setCalendarIsolateCache(refreshed, originalTs);
         }
+        _lastCalendarMeta = { source: 'kv-stale', stale: true, fetchedAt: originalTs };
+        return refreshed;
       }
     } catch {}
 
-    // 3c. Last resort: try raw KV read with long cacheTtl (edge cache)
+    // 3c. Last resort: raw KV read with edge cacheTtl
     try {
       const rawCached = await env.APP_CACHE?.get?.(CALENDAR_CACHE_KEY, { cacheTtl: 86400 });
-      if (rawCached) {
-        const stale = JSON.parse(rawCached);
-        if (Array.isArray(stale) && stale.length > 0) {
-          console.log('[CALENDAR] upstream empty — serving stale KV cache: ' + stale.length + ' events');
-          setCalendarIsolateCache(stale);
-          return stale;
+      const parsed = parseKvCalendarPayload(rawCached);
+      if (parsed && parsed.events.length > 0) {
+        const refreshed = refreshEventStatuses(parsed.events, now);
+        const originalTs = parsed.fetchedAt || null;
+        console.log('[CALENDAR] upstream empty — serving edge stale KV cache: ' + refreshed.length + ' events');
+        if (originalTs) {
+          setCalendarIsolateCache(refreshed, originalTs);
         }
+        _lastCalendarMeta = { source: 'kv-stale', stale: true, fetchedAt: originalTs };
+        return refreshed;
       }
     } catch {}
 
     // 3d. Truly no data anywhere — return empty
     console.warn('[CALENDAR] no cached data available anywhere — returning empty');
+    _lastCalendarMeta = { source: 'empty', stale: true, fetchedAt: null };
     return [];
   });
 }
@@ -644,7 +686,11 @@ async function resolveChartExchange(env, rawSymbol) {
 
   return {
     fetchCalendarFeed,
+    fetchCalendarFeedWithMeta,
     fetchCalendarEvents,
+    getCalendarFetchMeta,
+    getEasternTimeOffsetMs,
+    normalizePreMappedEvents,
     resolveChartExchange,
     mapCalendarEvent,
   };

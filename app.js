@@ -2776,16 +2776,37 @@ async function openNewsByHash(hash) {
 // Open a calendar event by ID (used by deep links from Telegram channel posts)
 async function openCalendarEventById(eventId) {
     try {
+        const targetId = String(eventId == null ? '' : eventId).trim();
+        if (!targetId) return;
         // Calendar is a sub-tab of News page, not a standalone page.
-        switchTab('news-page');
+        if (typeof switchTab === 'function') switchTab('news-page');
         if (typeof switchNewsTab === 'function') switchNewsTab('calendar');
-        // Wait a moment for calendar page to render, then find the event card
+        // Wait a moment for calendar page to render, then find the event card safely
+        // without interpolating untrusted eventId into a CSS selector string.
         setTimeout(() => {
-            const card = document.querySelector('[data-calendar-event-id="' + eventId + '"]')
-                || document.querySelector('[data-event-id="' + eventId + '"]');
+            const candidates = document.querySelectorAll('[data-calendar-event-id], [data-event-id]');
+            let card = null;
+            for (const el of candidates) {
+                if (
+                    el.getAttribute('data-calendar-event-id') === targetId ||
+                    el.getAttribute('data-event-id') === targetId
+                ) {
+                    card = el;
+                    break;
+                }
+            }
             if (card) {
-                card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                card.click();
+                if (typeof card.scrollIntoView === 'function') {
+                    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
+                const reminderBtn = typeof card.querySelector === 'function'
+                    ? card.querySelector('.ni-cal-event-reminder')
+                    : null;
+                if (reminderBtn && typeof reminderBtn.click === 'function') {
+                    reminderBtn.click();
+                } else if (typeof card.click === 'function') {
+                    card.click();
+                }
             }
         }, 800);
     } catch (e) {
@@ -3375,6 +3396,14 @@ async function loadReferralStats() {
  * خروجی: یک `Promise` با نتیجه نهایی این عملیات برمی‌گرداند.
  */
 async function loadCalendarEvents(force = false) {
+    if (typeof loadCalendarEvents._gen !== 'number') loadCalendarEvents._gen = 0;
+    if (typeof loadCalendarEvents._inFlight === 'undefined') loadCalendarEvents._inFlight = null;
+    if (typeof loadCalendarEvents._pendingForce !== 'boolean') loadCalendarEvents._pendingForce = false;
+    if (typeof loadCalendarEvents._freshLoaded !== 'boolean') loadCalendarEvents._freshLoaded = false;
+    if (typeof loadCalendarEvents._meta === 'undefined') {
+        loadCalendarEvents._meta = { source: 'none', stale: false, fetchedAt: null };
+    }
+
     const _hadCache = calendarEvents.length > 0;
     console.log('[CAL-FE] loadCalendarEvents start: force=' + force + ' hadCache=' + _hadCache + ' existing=' + calendarEvents.length);
     if (calendarEvents.length && !force) {
@@ -3383,51 +3412,122 @@ async function loadCalendarEvents(force = false) {
     }
     if (!API_BASE) return [];
     if (calendarLoading) {
+        if (force) {
+            // P3-H.33-CALENDAR: Queue forced refresh behind active in-flight load instead of dropping it
+            loadCalendarEvents._pendingForce = true;
+            if (loadCalendarEvents._inFlight) {
+                console.log('[CAL-FE] forced refresh queued behind in-flight request');
+                await loadCalendarEvents._inFlight;
+                if (loadCalendarEvents._inFlight) {
+                    return await loadCalendarEvents._inFlight;
+                }
+                if (loadCalendarEvents._pendingForce) {
+                    loadCalendarEvents._pendingForce = false;
+                    return await loadCalendarEvents(true);
+                }
+                return calendarEvents;
+            }
+        }
+        if (loadCalendarEvents._inFlight) {
+            console.log('[CAL-FE] coalescing concurrent request onto in-flight promise');
+            return await loadCalendarEvents._inFlight;
+        }
         console.log('[CAL-FE] already loading, returning existing ' + calendarEvents.length + ' events');
         return calendarEvents;
     }
+
     calendarLoading = true;
-    try {
-        const data = await apiFetch('/api/calendar/events');
-        const fresh = data.events || [];
-        console.log('[CAL-FE] API response: events=' + fresh.length + ' status=' + (data.status || '?'));
-        // ROOT CAUSE FIX for "calendar data disappears intermittently":
-        // Previously, on API error (catch block) we set calendarEvents = [],
-        // destroying previously-loaded data. And if the API returned an empty
-        // array (transient upstream failure), we also set calendarEvents = [],
-        // causing the calendar to go blank even though we had valid data
-        // from a previous successful load.
-        //
-        // NEW behaviour: only overwrite calendarEvents if the fresh data is
-        // non-empty. If the API returns empty OR errors, preserve the last
-        // good data so the calendar stays stable. The backend now also serves
-        // stale cache on upstream failure, so this frontend guard is a second
-        // line of defence.
-        if (fresh.length > 0) {
-            calendarEvents = fresh;
-            console.log('[CAL-FE] updated calendarEvents: ' + calendarEvents.length + ' events');
-            // DASHBOARD SPEED OPTIMIZATION: persist to localStorage so the
-            // next cold open can render the dashboard calendar instantly.
-            try {
-                localStorage.setItem('calendar_cache', JSON.stringify({ data: calendarEvents, ts: Date.now() }));
-            } catch (_) {}
-        } else if (calendarEvents.length === 0) {
-            // No previous data and fresh is empty — keep calendarEvents as []
-            // so the empty state shows. This is the true "no data" case.
-            calendarEvents = [];
-            console.log('[CAL-FE] empty response, no cache — calendarEvents=[]');
-        } else {
-            console.log('[CAL-FE] empty response but have cache — keeping ' + calendarEvents.length + ' events');
+    const reqGen = ++loadCalendarEvents._gen;
+    const runPromise = (async () => {
+        try {
+            const data = await apiFetch('/api/calendar/events');
+            // P3-H.33-CALENDAR: Validate API response shape before accepting events
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                console.warn('[CAL-FE] invalid API response payload — preserving ' + calendarEvents.length + ' existing events');
+                return calendarEvents;
+            }
+            if (data.status && data.status !== 'success') {
+                console.warn('[CAL-FE] non-success API status (' + data.status + ') — preserving ' + calendarEvents.length + ' existing events');
+                return calendarEvents;
+            }
+            if (!Array.isArray(data.events)) {
+                console.warn('[CAL-FE] missing/non-array events field — preserving ' + calendarEvents.length + ' existing events');
+                return calendarEvents;
+            }
+            // Request-generation guard: ignore stale responses superseded by a newer request
+            if (reqGen !== loadCalendarEvents._gen) {
+                console.log('[CAL-FE] discarding stale response gen=' + reqGen + ' current=' + loadCalendarEvents._gen);
+                return calendarEvents;
+            }
+
+            const fresh = data.events;
+            const isStale = Boolean(data.stale);
+            const source = typeof data.source === 'string' ? data.source : (isStale ? 'fallback' : 'live');
+            const fetchedAtIso = typeof data.fetched_at === 'string'
+                ? data.fetched_at
+                : (typeof data.last_updated === 'string' ? data.last_updated : null);
+            const fetchedAtMs = fetchedAtIso && !Number.isNaN(new Date(fetchedAtIso).getTime())
+                ? new Date(fetchedAtIso).getTime()
+                : null;
+
+            console.log('[CAL-FE] API response: events=' + fresh.length + ' status=' + (data.status || '?') + ' source=' + source + ' stale=' + isStale);
+            if (fresh.length > 0) {
+                // Never overwrite already-verified fresh data with stale fallback data
+                if (isStale && loadCalendarEvents._freshLoaded && calendarEvents.length > 0) {
+                    console.warn('[CAL-FE] ignoring stale fallback response — preserving ' + calendarEvents.length + ' fresh events');
+                    return calendarEvents;
+                }
+                calendarEvents = fresh;
+                if (!isStale) {
+                    loadCalendarEvents._freshLoaded = true;
+                }
+                loadCalendarEvents._meta = {
+                    source,
+                    stale: isStale,
+                    fetchedAt: fetchedAtIso || (!isStale ? new Date().toISOString() : null),
+                };
+                console.log('[CAL-FE] updated calendarEvents: ' + calendarEvents.length + ' events');
+                // Persist to localStorage — NEVER stamp stale data with Date.now()
+                try {
+                    const tsToPersist = !isStale ? Date.now() : fetchedAtMs;
+                    if (tsToPersist && tsToPersist > 0) {
+                        localStorage.setItem('calendar_cache', JSON.stringify({
+                            data: calendarEvents,
+                            ts: tsToPersist,
+                            source,
+                            stale: isStale,
+                        }));
+                    }
+                } catch (_) {}
+            } else if (calendarEvents.length === 0) {
+                calendarEvents = [];
+                loadCalendarEvents._meta = { source, stale: isStale, fetchedAt: fetchedAtIso };
+                console.log('[CAL-FE] empty response, no cache — calendarEvents=[]');
+            } else {
+                console.log('[CAL-FE] empty response but have cache — keeping ' + calendarEvents.length + ' events');
+            }
+        } catch (e) {
+            console.warn('[CAL-FE] ERROR:', e?.message || e, '— preserving ' + calendarEvents.length + ' existing events');
+        } finally {
+            if (loadCalendarEvents._inFlight === runPromise) {
+                loadCalendarEvents._inFlight = null;
+            }
+            calendarLoading = false;
         }
-    } catch (e) {
-        console.warn('[CAL-FE] ERROR:', e?.message || e, '— preserving ' + calendarEvents.length + ' existing events');
-    } finally {
-        calendarLoading = false;
+        return calendarEvents;
+    })();
+
+    loadCalendarEvents._inFlight = runPromise;
+    await runPromise;
+
+    if (loadCalendarEvents._pendingForce) {
+        loadCalendarEvents._pendingForce = false;
+        return await loadCalendarEvents(true);
     }
+
     console.log('[CAL-FE] returning: ' + calendarEvents.length + ' events');
     return calendarEvents;
 }
-
 /**
  * رویداد تقویم را به بخش‌های امروز/فردا/پس‌فردا/گذشته گروه‌بندی و مرتب می‌کند.
  * زمان‌ها به منطقه زمانی کاربر تبدیل می‌شوند.
@@ -4136,14 +4236,11 @@ const Cache = {
  */
 function escapeHtml(str) {
     if (!str) return '';
-    // P1-01 FIX (NEWSSEC-001): Canonical escapeHtml — escapes ALL 5 HTML-special
-    // characters (& < > " ') so it is safe in HTML text, double-quoted attributes
-    // (src="..."), single-quoted attributes (onclick='...'), and single-quoted
-    // JS string contexts (onclick="fn('...')"). The previous DOM-based duplicate
-    // definition at the bottom of this file (which only escaped & < >) was
-    // shadowing this one — removed. Callers that interpolate into JS string
-    // contexts (onclick="openReminderSheet('...')") rely on ' being escaped to
-    // &#39; so a value containing ' cannot break out of the string.
+    // P1-01 FIX (NEWSSEC-001) + P3-H.33-CALENDAR: Canonical escapeHtml — escapes
+    // ALL 5 HTML-special characters (& < > " ') for HTML text and HTML attribute
+    // values (e.g. data-*, title, src). NOTE: Do NOT interpolate dynamic values
+    // into inline JS onclick="..." strings — HTML parsers decode entities before
+    // JS evaluation; use data-* attributes with delegated event listeners instead.
     return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
@@ -8511,14 +8608,18 @@ function onNewsSearchInput(query) {
     if (calResults.length) {
         html += '<div class="ni-cal-time-group">' + t('news_time_group_events') + '</div>';
         calResults.forEach(e => {
+            const rawImpact = String(e.impact || 'medium').toLowerCase();
+            const safeImpact = (rawImpact === 'high' || rawImpact === 'medium' || rawImpact === 'low') ? rawImpact : 'medium';
+            const searchEventId = buildCalendarEventKey(e);
+            const ft = formatCalendarTime(e.timestamp);
             html += `
-            <div class="ni-cal-event impact-${e.impact || 'medium'}" onclick="closeNewsSearch(); switchTab('news-page'); setTimeout(() => switchNewsTab('calendar'), 300)">
+            <div class="ni-cal-event impact-${safeImpact}" data-calendar-event-id="${escapeHtml(searchEventId)}" onclick="closeNewsSearch(); switchTab('news-page'); setTimeout(() => switchNewsTab('calendar'), 300)">
                 <div class="ni-cal-event-top">
                     <div class="ni-cal-event-left">
-                        <div class="ni-cal-event-flag">${e.flag || ''}</div>
+                        <div class="ni-cal-event-flag">${escapeHtml(e.flag || '')}</div>
                         <div class="ni-cal-event-currency">${escapeHtml(e.country || '')}</div>
                     </div>
-                    <div class="ni-cal-event-time">${formatCalendarTime(e.timestamp).time || ''}</div>
+                    <div class="ni-cal-event-time">${escapeHtml(ft && ft.time ? ft.time : '')}</div>
                 </div>
                 <div class="ni-cal-event-title">${escapeHtml(e.title)}</div>
             </div>`;
@@ -8616,17 +8717,154 @@ function getCalendarTabCounts(events) {
  * Only 3 tabs: Today / Tomorrow / This Week.
  * Each tab has equal width (flex:1) and a count badge.
  */
+// ============================================================================
+// P3-H.33-CALENDAR: Canonical keys, reminder codes & safe delegated UI helpers
+// ============================================================================
+const _CAL_VALID_IMPACTS = new Set(['high', 'medium', 'low']);
+const _CAL_VALID_STATUSES = new Set(['past', 'live', 'upcoming']);
+const _CAL_VALID_TABS = new Set(['today', 'tomorrow', 'week']);
+let _niCalendarRenderedEvents = [];
+const _niReminderOpSeq = Object.create(null);
+const _niReminderPendingOps = Object.create(null);
+let _niCalendarRemindersMigrated = false;
+
+function normalizeReminderCode(value) {
+    if (value == null) return null;
+    if (value === 15 || value === '15' || value === '15m') return '15m';
+    if (value === 60 || value === '60' || value === '1h') return '1h';
+    if (value === 1440 || value === '1440' || value === '24h') return '24h';
+    const raw = String(value).trim();
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+    if (lower === '15m' || lower === '15') return '15m';
+    if (lower === '1h' || lower === '60') return '1h';
+    if (lower === '24h' || lower === '1440') return '24h';
+    const label15 = typeof t === 'function' ? t('reminder_15m') : '';
+    const label1h = typeof t === 'function' ? t('reminder_1h') : '';
+    const label24h = typeof t === 'function' ? t('reminder_24h') : '';
+    if (raw === label15 || raw === '۱۵ دقیقه قبل' || lower === '15 minutes before' || lower === '15 min before') return '15m';
+    if (raw === label1h || raw === '۱ ساعت قبل' || lower === '1 hour before') return '1h';
+    if (raw === label24h || raw === '۲۴ ساعت قبل' || lower === '24 hours before') return '24h';
+    return null;
+}
+
+function buildCalendarEventKey(eventOrTitle, timestamp, country) {
+    let titleStr, tsStr, countryStr;
+    if (eventOrTitle && typeof eventOrTitle === 'object') {
+        titleStr = String(eventOrTitle.title || '').trim();
+        tsStr = String(eventOrTitle.timestamp || '').trim();
+        countryStr = String(eventOrTitle.country || '').trim();
+    } else {
+        titleStr = String(eventOrTitle || '').trim();
+        tsStr = String(timestamp || '').trim();
+        countryStr = String(country || '').trim();
+    }
+    const base = countryStr ? `${titleStr}|${tsStr}|${countryStr}` : `${titleStr}|${tsStr}`;
+    return base.slice(0, 255);
+}
+
+function buildLegacyCalendarEventKey(eventOrTitle, timestamp) {
+    const titleStr = (eventOrTitle && typeof eventOrTitle === 'object')
+        ? String(eventOrTitle.title || '')
+        : String(eventOrTitle || '');
+    const tsStr = (eventOrTitle && typeof eventOrTitle === 'object')
+        ? String(eventOrTitle.timestamp || '')
+        : String(timestamp || '');
+    const raw = titleStr + '|' + tsStr;
+    const truncated = raw.trim().slice(0, 255);
+    return { raw, truncated };
+}
+
+function _migrateCalendarRemindersStore() {
+    if (!_niCalendarReminders || typeof _niCalendarReminders !== 'object' || Array.isArray(_niCalendarReminders)) {
+        _niCalendarReminders = {};
+        _niCalendarRemindersMigrated = true;
+        return;
+    }
+    let changed = false;
+    const migrated = {};
+    for (const [k, v] of Object.entries(_niCalendarReminders)) {
+        const code = normalizeReminderCode(v);
+        if (!code) {
+            changed = true;
+            continue;
+        }
+        const cleanKey = String(k || '').trim().slice(0, 255);
+        if (!cleanKey) {
+            changed = true;
+            continue;
+        }
+        if (cleanKey !== k || code !== v) changed = true;
+        migrated[cleanKey] = code;
+    }
+    _niCalendarReminders = migrated;
+    _niCalendarRemindersMigrated = true;
+    if (changed) {
+        try { localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders)); } catch (_) {}
+    }
+}
+
+function _getReminderForEvent(eventKey, legacyKeys) {
+    if (!_niCalendarRemindersMigrated) _migrateCalendarRemindersStore();
+    const candidates = [String(eventKey || '').trim().slice(0, 255)];
+    if (legacyKeys) {
+        if (typeof legacyKeys === 'string') {
+            candidates.push(legacyKeys.trim().slice(0, 255), legacyKeys);
+        } else if (typeof legacyKeys === 'object') {
+            if (legacyKeys.truncated) candidates.push(legacyKeys.truncated);
+            if (legacyKeys.raw) candidates.push(legacyKeys.raw);
+        }
+    }
+    for (const key of candidates) {
+        if (!key) continue;
+        if (Object.prototype.hasOwnProperty.call(_niCalendarReminders, key)) {
+            const code = normalizeReminderCode(_niCalendarReminders[key]);
+            if (code) return { matchedKey: key, code };
+        }
+    }
+    return { matchedKey: null, code: null };
+}
+
+function _ensureCalendarDelegatedListeners(container) {
+    if (!container || container._calDelegatedBound || typeof container.addEventListener !== 'function') return;
+    container._calDelegatedBound = true;
+    container.addEventListener('click', (event) => {
+        const target = event && event.target;
+        if (!target || typeof target.closest !== 'function') return;
+
+        const reminderBtn = target.closest('.ni-cal-event-reminder[data-cal-event-idx]');
+        if (reminderBtn && container.contains(reminderBtn)) {
+            const idx = Number(reminderBtn.dataset.calEventIdx);
+            const item = Number.isInteger(idx) ? _niCalendarRenderedEvents[idx] : null;
+            if (item) {
+                openReminderSheet(item.key, item.title, item.country, item.time, item.timestamp, item.legacyKeys);
+            }
+            return;
+        }
+
+        const countryBtn = target.closest('.ni-cal-country[data-cal-country]');
+        if (countryBtn && container.contains(countryBtn)) {
+            const country = String(countryBtn.dataset.calCountry || 'all');
+            filterCalCountry(country, countryBtn);
+            return;
+        }
+
+        // Note: .ni-cal-segment uses static whitelisted keys (today/tomorrow/week)
+    });
+}
+
 function buildCalendarSegmentsHtml(counts) {
     const c = counts || { today: 0, tomorrow: 0, week: 0 };
+    const _esc = typeof escapeHtml === 'function' ? escapeHtml : (v => String(v == null ? '' : v));
     const tabs = [
         { key: 'today',    label: t('cal_today'),     count: c.today },
-        { key: 'tomorrow', label: t('cal_tomorrow'),      count: c.tomorrow },
-        { key: 'week',     label: t('cal_week'),  count: c.week }
+        { key: 'tomorrow', label: t('cal_tomorrow'),  count: c.tomorrow },
+        { key: 'week',     label: t('cal_week'),      count: c.week }
     ];
-    return `<div class="ni-cal-segments">` + tabs.map(t => `
-        <button class="ni-cal-segment${currentCalendarTab === t.key ? ' active' : ''}" data-cal-tab="${t.key}" onclick="switchCalendarTab('${t.key}', this)">
-            <span class="ni-cal-segment-label">${t.label}</span>
-            <span class="ni-cal-segment-count">${t.count}</span>
+    return `<div class="ni-cal-segments">` + tabs.map(tab => `
+        <button type="button" class="ni-cal-segment${currentCalendarTab === tab.key ? ' active' : ''}" data-cal-tab="${tab.key}" onclick="switchCalendarTab('${tab.key}', this)">
+            <span class="ni-cal-segment-label">${_esc(tab.label)}</span>
+            <span class="ni-cal-segment-count">${_esc(String(tab.count))}</span>
         </button>`).join('') + `</div>`;
 }
 
@@ -8688,55 +8926,34 @@ function startCalCountdown() {
 function renderCalendarV2() {
     const container = document.getElementById('news-list');
     if (!container) return;
-
-    // ROOT CAUSE FIX for calendar jumping:
-    // Previously, every call to renderCalendarV2 replaced the entire
-    // container.innerHTML — even if the data was IDENTICAL to the previous
-    // render. This caused:
-    //   - Scroll position reset (user thrown to top)
-    //   - Visual flash (content disappears then reappears)
-    //   - Countdown interval cleared and restarted (timer hiccup)
-    //
-    // FIX: Compute a signature of everything that affects the rendered HTML.
-    // If the signature matches the last render, skip the innerHTML replacement
-    // entirely — just keep the countdown running. Only re-render when the data
-    // actually changed (new events, different tab, different country filter).
-    //
-    // The signature includes:
-    //   - currentCalendarTab (today/tomorrow/week)
-    //   - currentCalCountry (all/USD/EUR/...)
-    //   - calendarEvents content (titles + timestamps + actuals + forecasts)
-    //   - _niCalendarReminders keys (reminder button state)
-    //   - calendarLoading state
-    //   - currentLang (labels change on language switch)
-
-    if (calendarLoading) {
-        // Show skeleton — but only if not already showing skeleton
-        const skelSig = '__loading__';
-        if (container.dataset.calSignature === skelSig) return;
-        container.dataset.calSignature = skelSig;
-        if (calCountdownInterval) { clearInterval(calCountdownInterval); calCountdownInterval = null; }
-        // Show "—" placeholders for counts while loading
-        const segmentsHtml = buildCalendarSegmentsHtml({ today: '—', tomorrow: '—', week: '—', all: '—' });
-        container.innerHTML = segmentsHtml + `
-            <div class="ni-skeleton-card"></div>
-            <div class="ni-skeleton-card"></div>
-            <div class="ni-skeleton-card"></div>
-            <div class="ni-skeleton-card"></div>`;
-        return;
+    if (typeof _ensureCalendarDelegatedListeners === 'function') {
+        _ensureCalendarDelegatedListeners(container);
+    }
+    if (typeof _migrateCalendarRemindersStore === 'function' && typeof _niCalendarRemindersMigrated !== 'undefined' && !_niCalendarRemindersMigrated) {
+        _migrateCalendarRemindersStore();
     }
 
-    // ROOT CAUSE FIX: If calendarEvents is empty (first load or previous failure),
-    // show skeleton BEFORE calling loadCalendarEvents. Previously, the skeleton
-    // was only shown when calendarLoading was ALREADY true — but on the first
-    // call, calendarLoading is false (it's set inside loadCalendarEvents).
-    // This left the container blank for ~1 second until the API responded.
-    if (!calendarEvents.length) {
+    // ROOT CAUSE FIX for calendar jumping:
+    // Compute a signature of everything that affects the rendered HTML.
+    // If the signature matches the last render, skip innerHTML replacement.
+    if (calendarLoading && !calendarEvents.length) {
         const skelSig = '__loading__';
         if (container.dataset.calSignature !== skelSig) {
             container.dataset.calSignature = skelSig;
             if (calCountdownInterval) { clearInterval(calCountdownInterval); calCountdownInterval = null; }
-            const segmentsHtml = buildCalendarSegmentsHtml({ today: '—', tomorrow: '—', week: '—', all: '—' });
+            const segmentsHtml = buildCalendarSegmentsHtml({ today: '—', tomorrow: '—', week: '—' });
+            container.innerHTML = segmentsHtml + `
+                <div class="ni-skeleton-card"></div>
+                <div class="ni-skeleton-card"></div>
+                <div class="ni-skeleton-card"></div>
+                <div class="ni-skeleton-card"></div>`;
+        }
+    } else if (!calendarEvents.length) {
+        const skelSig = '__loading__';
+        if (container.dataset.calSignature !== skelSig) {
+            container.dataset.calSignature = skelSig;
+            if (calCountdownInterval) { clearInterval(calCountdownInterval); calCountdownInterval = null; }
+            const segmentsHtml = buildCalendarSegmentsHtml({ today: '—', tomorrow: '—', week: '—' });
             container.innerHTML = segmentsHtml + `
                 <div class="ni-skeleton-card"></div>
                 <div class="ni-skeleton-card"></div>
@@ -8746,6 +8963,7 @@ function renderCalendarV2() {
     }
 
     loadCalendarEvents().then(events => {
+        if (!Array.isArray(events)) events = [];
         // Compute per-tab counts ONCE so the segmented control badges are
         // always accurate, regardless of which render path is taken.
         const tabCounts = getCalendarTabCounts(events);
@@ -8754,17 +8972,16 @@ function renderCalendarV2() {
             const emptySig = '__empty_' + currentCalendarTab + '_' + currentCalCountry + '_' + currentLang;
             if (container.dataset.calSignature === emptySig) return;
             container.dataset.calSignature = emptySig;
+            if (typeof _niCalendarRenderedEvents !== 'undefined') _niCalendarRenderedEvents = [];
             if (calCountdownInterval) { clearInterval(calCountdownInterval); calCountdownInterval = null; }
             const segmentsHtml = buildCalendarSegmentsHtml(tabCounts);
-            container.innerHTML = segmentsHtml + `<div class="ni-empty">${NI_ICONS.clock}<div>${t('cal_event_empty')}</div></div>`;
+            container.innerHTML = segmentsHtml + `<div class="ni-empty">${NI_ICONS.clock}<div>${escapeHtml(t('cal_event_empty'))}</div></div>`;
             return;
         }
 
         // ROOT CAUSE FIX (calendar items 1-3): Recompute event statuses based
         // on CURRENT time. Events may come from localStorage cache (hours old)
-        // with stale status values. Without this, upcoming events could show
-        // as 'past' (or vice versa) because the cached status was computed at
-        // API-call time, not at render time.
+        // with stale status values.
         events = recomputeEventStatuses(events);
 
         // Filter by tab
@@ -8773,70 +8990,64 @@ function renderCalendarV2() {
         const todayParts = now.toLocaleDateString('en-CA', { timeZone: tz }).split('-');
         const todayStart = new Date(Date.UTC(Number(todayParts[0]), Number(todayParts[1]) - 1, Number(todayParts[2])));
         const tomorrowStart = new Date(todayStart.getTime() + 86400000);
-        const weekEnd = new Date(todayStart.getTime() + 7 * 86400000);
 
-        let filteredEvents = events.filter(e => {
-            if (!e.timestamp) return false;
+        const tabFilteredEvents = events.filter(e => {
+            if (!e || !e.timestamp) return false;
             const eventDate = new Date(e.timestamp);
             if (isNaN(eventDate.getTime())) return false;
             const eventParts = eventDate.toLocaleDateString('en-CA', { timeZone: tz }).split('-');
             const eventDay = new Date(Date.UTC(Number(eventParts[0]), Number(eventParts[1]) - 1, Number(eventParts[2])));
             if (currentCalendarTab === 'today') return eventDay.getTime() === todayStart.getTime();
             if (currentCalendarTab === 'tomorrow') return eventDay.getTime() === tomorrowStart.getTime();
-            // ROOT CAUSE FIX: "This Week" shows ALL events from the API.
-            // The API already returns only current-week events (filtered by
-            // the Worker's cutoffPast/cutoffFuture). Previously, this filter
-            // used the USER's date range (todayStart to weekEnd), which caused
-            // 0 events when the user's device date didn't align with the
-            // provider's week. Now we show all events regardless of the
-            // user's date — the API is the source of truth for "this week".
             if (currentCalendarTab === 'week') return true;
             return true;
         });
 
-        // Country filter chips
-        const availableCountries = [...new Set(filteredEvents.map(e => e.country).filter(Boolean))];
+        // Country filter chips (built from tabFilteredEvents BEFORE applying country filter)
+        const availableCountries = [...new Set(tabFilteredEvents.map(e => e.country).filter(Boolean))];
         const allCountries = ['all', ...MAJOR_CURRENCIES.filter(c => availableCountries.includes(c))];
         if (availableCountries.some(c => !MAJOR_CURRENCIES.includes(c))) {
             allCountries.push(...availableCountries.filter(c => !MAJOR_CURRENCIES.includes(c)));
         }
 
+        const buildCountriesHtml = () => `
+        <div class="ni-cal-countries">
+            <button type="button" class="ni-cal-country${currentCalCountry === 'all' ? ' active' : ''}" data-cal-country="all">${escapeHtml(t('cal_all'))}</button>
+            ${allCountries.filter(c => c !== 'all').map(c => {
+                // P3-H.33-CALENDAR FIX: look up country flag from tabFilteredEvents (or all events)
+                // so flags remain visible even when the active country filter has 0 matches.
+                const rawFlag = tabFilteredEvents.find(e => e.country === c)?.flag
+                    || events.find(e => e.country === c)?.flag
+                    || '';
+                return `<button type="button" class="ni-cal-country${currentCalCountry === c ? ' active' : ''}" data-cal-country="${escapeHtml(c)}">${escapeHtml(rawFlag)} ${escapeHtml(c)}</button>`;
+            }).join('')}
+        </div>`;
+
         // Apply country filter
+        let filteredEvents = tabFilteredEvents;
         if (currentCalCountry && currentCalCountry !== 'all') {
-            filteredEvents = filteredEvents.filter(e => e.country === currentCalCountry);
+            filteredEvents = tabFilteredEvents.filter(e => e.country === currentCalCountry);
         }
 
         if (!filteredEvents.length) {
-            const noMatchSig = '__nomatch_' + currentCalendarTab + '_' + currentCalCountry + '_' + currentLang;
+            const noMatchSig = '__nomatch_' + currentCalendarTab + '_' + currentCalCountry + '_' + currentLang + '_' + allCountries.join(',');
             if (container.dataset.calSignature === noMatchSig) return;
             container.dataset.calSignature = noMatchSig;
+            if (typeof _niCalendarRenderedEvents !== 'undefined') _niCalendarRenderedEvents = [];
             if (calCountdownInterval) { clearInterval(calCountdownInterval); calCountdownInterval = null; }
-            // Note: tabCounts reflect ALL events (not country-filtered) so the
-            // user can see e.g. "today has 1 event total, but 0 for USD" — they
-            // understand the filter is what's empty, not the calendar itself.
             const segmentsHtml = buildCalendarSegmentsHtml(tabCounts);
-            const countriesHtml = `
-            <div class="ni-cal-countries">
-                <button class="ni-cal-country${currentCalCountry === 'all' ? ' active' : ''}" onclick="filterCalCountry('all', this)">${t('cal_all')}</button>
-                ${allCountries.filter(c => c !== 'all').map(c => {
-                    const flag = filteredEvents.find(e => e.country === c)?.flag || '';
-                    return `<button class="ni-cal-country${currentCalCountry === c ? ' active' : ''}" onclick="filterCalCountry('${escapeHtml(c)}', this)">${flag} ${escapeHtml(c)}</button>`;
-                }).join('')}
-            </div>`;
-            container.innerHTML = segmentsHtml + countriesHtml + `<div class="ni-empty">${NI_ICONS.clock}<div>${t('cal_filter_empty')}</div></div>`;
+            const countriesHtml = buildCountriesHtml();
+            container.innerHTML = segmentsHtml + countriesHtml + `<div class="ni-empty">${NI_ICONS.clock}<div>${escapeHtml(t('cal_filter_empty'))}</div></div>`;
             return;
         }
 
         // ITEM 3 FIX: Sort events by status first (upcoming → live → past),
-        // then by time within each status group. This ensures past events
-        // always appear at the bottom of the list, never at the top.
+        // then by time within each status group.
         const statusOrder = { upcoming: 0, live: 1, past: 2 };
-        filteredEvents.sort((a, b) => {
+        filteredEvents = [...filteredEvents].sort((a, b) => {
             const sa = statusOrder[a.status] ?? 1;
             const sb = statusOrder[b.status] ?? 1;
             if (sa !== sb) return sa - sb;
-            // Within same status: upcoming ascending (soonest first),
-            // past descending (most recent first)
             if (a.status === 'past') {
                 return new Date(b.timestamp) - new Date(a.timestamp);
             }
@@ -8844,59 +9055,61 @@ function renderCalendarV2() {
         });
 
         // ── SIGNATURE GUARD ──
-        // Build a compact signature of everything that affects the rendered HTML.
-        // If this signature matches the last render, skip innerHTML replacement.
-        const reminderKeys = Object.keys(_niCalendarReminders).sort().join(',');
+        const reminderSig = Object.keys(_niCalendarReminders)
+            .sort()
+            .map(k => `${k}=${_niCalendarReminders[k]}`)
+            .join(',');
         const eventsSig = filteredEvents.map(e =>
-            `${e.title}|${e.timestamp}|${e.actual||''}|${e.forecast||''}|${e.previous||''}|${e.status||''}`
+            `${e.title}|${e.country || ''}|${e.timestamp}|${e.actual || ''}|${e.forecast || ''}|${e.previous || ''}|${e.status || ''}`
         ).join(';;');
-        const signature = `${currentCalendarTab}|${currentCalCountry}|${currentLang}|${eventsSig}|${reminderKeys}`;
+        const signature = `${currentCalendarTab}|${currentCalCountry}|${currentLang}|${eventsSig}|${reminderSig}`;
 
         if (container.dataset.calSignature === signature) {
-            // Data unchanged — do NOT re-render. This prevents:
-            //   - Scroll position reset
-            //   - Visual flash
-            //   - Countdown interval disruption
-            // Just ensure countdown is running (it might have been cleared).
             if (!calCountdownInterval) startCalCountdown();
             return;
         }
         container.dataset.calSignature = signature;
 
-        // Clear countdown before full re-render (will restart after innerHTML)
-        if (calCountdownInterval) { clearInterval(calCountdownInterval); calCountdownInterval = null; }
-
-        // ITEM 2 FIX: Render events in the sorted order directly — NO grouping
-        // by time period. Previously, events were grouped into morning/afternoon/
-        // evening which OVERRID the status-based sort. Past events in morning
-        // groups appeared before upcoming events in evening groups, even though
-        // the sort correctly put upcoming first. Now we render the flat sorted
-        // list so the status order (upcoming → live → past) is always respected.
-        const lang = currentLang || 'fa';
         const impactLabels = { high: t('cal_impact_high'), medium: t('cal_impact_med'), low: t('cal_impact_low') };
         const statusLabel = { past: t('cal_status_past'), live: t('cal_status_running'), upcoming: t('cal_status_waiting') };
 
-        // Segmented control with count badges (today/tomorrow/week/all)
         const segmentsHtml = buildCalendarSegmentsHtml(tabCounts);
+        const countriesHtml = buildCountriesHtml();
 
-        const countriesHtml = `
-        <div class="ni-cal-countries">
-            <button class="ni-cal-country${currentCalCountry === 'all' ? ' active' : ''}" onclick="filterCalCountry('all', this)">${t('cal_all')}</button>
-            ${allCountries.filter(c => c !== 'all').map(c => {
-                const flag = filteredEvents.find(e => e.country === c)?.flag || '';
-                return `<button class="ni-cal-country${currentCalCountry === c ? ' active' : ''}" onclick="filterCalCountry('${escapeHtml(c)}', this)">${flag} ${escapeHtml(c)}</button>`;
-            }).join('')}
-        </div>`;
-
+        const _renderedList = [];
+        const _validStatuses = typeof _CAL_VALID_STATUSES !== 'undefined' ? _CAL_VALID_STATUSES : new Set(['past', 'live', 'upcoming']);
+        const _validImpacts = typeof _CAL_VALID_IMPACTS !== 'undefined' ? _CAL_VALID_IMPACTS : new Set(['high', 'medium', 'low']);
         let eventsHtml = '';
-        filteredEvents.forEach(e => {
+        filteredEvents.forEach((e, renderIdx) => {
             const ft = formatCalendarTime(e.timestamp);
-            const timeText = ft.time || '';
-            const isPast = e.status === 'past';
-            const isLive = e.status === 'live';
-            const impact = e.impact || 'medium';
-            const eventKey = e.title + '|' + e.timestamp;
-            const hasReminder = _niCalendarReminders[eventKey];
+            const timeText = (ft && ft.time) ? ft.time : '';
+            const rawStatus = String(e.status || '').toLowerCase();
+            const safeStatus = _validStatuses.has(rawStatus) ? rawStatus : '';
+            const isPast = safeStatus === 'past';
+            const isLive = safeStatus === 'live';
+            const rawImpact = String(e.impact || 'medium').toLowerCase();
+            const safeImpact = _validImpacts.has(rawImpact) ? rawImpact : 'medium';
+            const eventKey = typeof buildCalendarEventKey === 'function'
+                ? buildCalendarEventKey(e)
+                : String((e.title || '') + '|' + (e.timestamp || '') + (e.country ? '|' + e.country : '')).trim().slice(0, 255);
+            const legacyKeys = typeof buildLegacyCalendarEventKey === 'function'
+                ? buildLegacyCalendarEventKey(e)
+                : { raw: (e.title || '') + '|' + (e.timestamp || ''), truncated: String((e.title || '') + '|' + (e.timestamp || '')).trim().slice(0, 255) };
+            const eventId = e.id ? String(e.id) : eventKey;
+            const reminderMatch = typeof _getReminderForEvent === 'function'
+                ? _getReminderForEvent(eventKey, legacyKeys)
+                : { matchedKey: null, code: _niCalendarReminders[eventKey] || _niCalendarReminders[legacyKeys.truncated] || null };
+            const hasReminder = Boolean(reminderMatch.code);
+
+            _renderedList.push({
+                key: eventKey,
+                legacyKeys,
+                id: eventId,
+                title: String(e.title || ''),
+                country: String(e.country || ''),
+                time: timeText,
+                timestamp: String(e.timestamp || ''),
+            });
 
             // Surprise indicator
             let surpriseHtml = '';
@@ -8905,7 +9118,7 @@ function renderCalendarV2() {
                 const forecastVal = parseFloat(e.forecast);
                 if (!isNaN(actualVal) && !isNaN(forecastVal)) {
                     const diff = actualVal - forecastVal;
-                    const isPositiveGood = !e.title?.toUpperCase().includes('UNEMPLOYMENT');
+                    const isPositiveGood = !String(e.title || '').toUpperCase().includes('UNEMPLOYMENT');
                     const isBetter = isPositiveGood ? diff > 0 : diff < 0;
                     const cls = Math.abs(diff) < 0.01 ? 'surprise-expected' : (isBetter ? 'surprise-better' : 'surprise-worse');
                     const icon = Math.abs(diff) < 0.01 ? NI_ICONS.clock : (isBetter ? NI_ICONS.arrowUp : NI_ICONS.arrowDown);
@@ -8914,36 +9127,39 @@ function renderCalendarV2() {
             }
 
             eventsHtml += `
-            <div class="ni-cal-event impact-${impact}${isPast ? ' past' : ''}${isLive ? ' live' : ''}">
+            <div class="ni-cal-event impact-${safeImpact}${isPast ? ' past' : ''}${isLive ? ' live' : ''}" data-calendar-event-id="${escapeHtml(eventId)}" data-cal-event-idx="${renderIdx}">
                 <div class="ni-cal-event-top">
                     <div class="ni-cal-event-left">
-                        <div class="ni-cal-event-flag">${e.flag || ''}</div>
+                        <div class="ni-cal-event-flag">${escapeHtml(e.flag || '')}</div>
                         <div>
                             <div class="ni-cal-event-currency">${escapeHtml(e.country || '')}</div>
-                            ${e.status ? `<span class="ni-cal-status ni-cal-status-${e.status}">${statusLabel[e.status] || e.status}</span>` : ''}
+                            ${safeStatus ? `<span class="ni-cal-status ni-cal-status-${safeStatus}">${escapeHtml(statusLabel[safeStatus] || safeStatus)}</span>` : ''}
                         </div>
                     </div>
                     <div style="text-align:left;">
-                        <div class="ni-cal-event-time">${timeText}</div>
-                        ${!isPast && !isLive ? `<div class="ni-cal-countdown" data-ts="${e.timestamp}">--</div>` : ''}
+                        <div class="ni-cal-event-time">${escapeHtml(timeText)}</div>
+                        ${!isPast && !isLive ? `<div class="ni-cal-countdown" data-ts="${escapeHtml(e.timestamp || '')}">--</div>` : ''}
                     </div>
                 </div>
-                <div class="ni-cal-event-title">${escapeHtml(e.title)}</div>
+                <div class="ni-cal-event-title">${escapeHtml(e.title || '')}</div>
                 <div class="ni-cal-event-stats">
-                    ${e.forecast ? `<div class="ni-cal-stat"><div class="ni-cal-stat-label">${t('cal_forecast')}</div><div class="ni-cal-stat-value">${escapeHtml(e.forecast)}</div></div>` : ''}
-                    ${e.previous ? `<div class="ni-cal-stat"><div class="ni-cal-stat-label">${t('cal_previous')}</div><div class="ni-cal-stat-value">${escapeHtml(e.previous)}</div></div>` : ''}
-                    ${e.actual ? `<div class="ni-cal-stat"><div class="ni-cal-stat-label">${t('cal_actual')}</div><div class="ni-cal-stat-value actual">${escapeHtml(e.actual)}${surpriseHtml}</div></div>` : ''}
-                    <div class="ni-cal-stat"><div class="ni-cal-stat-label">${t('cal_impact')}</div><div class="ni-cal-stat-value">${impactLabels[impact] || impactLabels.medium}</div></div>
+                    ${e.forecast ? `<div class="ni-cal-stat"><div class="ni-cal-stat-label">${escapeHtml(t('cal_forecast'))}</div><div class="ni-cal-stat-value">${escapeHtml(e.forecast)}</div></div>` : ''}
+                    ${e.previous ? `<div class="ni-cal-stat"><div class="ni-cal-stat-label">${escapeHtml(t('cal_previous'))}</div><div class="ni-cal-stat-value">${escapeHtml(e.previous)}</div></div>` : ''}
+                    ${e.actual ? `<div class="ni-cal-stat"><div class="ni-cal-stat-label">${escapeHtml(t('cal_actual'))}</div><div class="ni-cal-stat-value actual">${escapeHtml(e.actual)}${surpriseHtml}</div></div>` : ''}
+                    <div class="ni-cal-stat"><div class="ni-cal-stat-label">${escapeHtml(t('cal_impact'))}</div><div class="ni-cal-stat-value">${escapeHtml(impactLabels[safeImpact] || impactLabels.medium)}</div></div>
                 </div>
                 <div class="ni-cal-event-footer">
-                    <button class="ni-cal-event-reminder ${hasReminder ? 'active' : ''}" onclick="openReminderSheet('${escapeHtml(eventKey)}', '${escapeHtml(e.title || '')}', '${escapeHtml(e.country || '')}', '${timeText}', '${escapeHtml(e.timestamp || '')}')">
+                    <button type="button" class="ni-cal-event-reminder ${hasReminder ? 'active' : ''}" data-cal-event-idx="${renderIdx}" data-calendar-event-id="${escapeHtml(eventId)}">
                         ${hasReminder ? NI_ICONS.bell : NI_ICONS.bellOff}
-                        <span>${hasReminder ? t('reminder_active') : t('reminder_set')}</span>
+                        <span>${escapeHtml(hasReminder ? t('reminder_active') : t('reminder_set'))}</span>
                     </button>
                 </div>
             </div>`;
         });
 
+        if (typeof _niCalendarRenderedEvents !== 'undefined') {
+            _niCalendarRenderedEvents = _renderedList;
+        }
         container.innerHTML = segmentsHtml + countriesHtml + eventsHtml;
         startCalCountdown();
     });
@@ -8953,21 +9169,35 @@ function renderCalendarV2() {
 // Event Reminder System
 // ============================================================================
 
-function openReminderSheet(eventKey, title, country, time, eventTimestamp) {
-    _niCurrentReminderEvent = { key: eventKey, title, country, time, timestamp: eventTimestamp };
+function openReminderSheet(eventKey, title, country, time, eventTimestamp, legacyKeys) {
+    if (!_niCalendarRemindersMigrated) _migrateCalendarRemindersStore();
+    const canonicalKey = String(eventKey || '').trim().slice(0, 255);
+    const derivedLegacy = legacyKeys || buildLegacyCalendarEventKey(title || '', eventTimestamp || '');
+    _niCurrentReminderEvent = {
+        key: canonicalKey,
+        legacyKeys: derivedLegacy,
+        title: String(title || ''),
+        country: String(country || ''),
+        time: String(time || ''),
+        timestamp: String(eventTimestamp || ''),
+    };
     const sheet = document.getElementById('ni-reminder-sheet');
     if (!sheet) return;
     // Fill event info
     const info = document.getElementById('ni-reminder-event-info');
     if (info) {
         info.innerHTML = `
-        <div class="ni-reminder-event-info-title">${escapeHtml(title)}</div>
-        <div class="ni-reminder-event-info-meta">${escapeHtml(country)} • ${escapeHtml(time)}</div>`;
+        <div class="ni-reminder-event-info-title">${escapeHtml(title || '')}</div>
+        <div class="ni-reminder-event-info-meta">${escapeHtml(country || '')} • ${escapeHtml(time || '')}</div>`;
     }
-    // Check active reminder
-    const activeReminder = _niCalendarReminders[eventKey];
+    // Check active reminder using canonical code (15m / 1h / 24h) — NEVER translated display text
+    const { code: activeCode } = _getReminderForEvent(canonicalKey, derivedLegacy);
     document.querySelectorAll('.ni-reminder-option').forEach(opt => {
-        opt.classList.toggle('active', activeReminder === opt.querySelector('span').textContent);
+        const optCode = normalizeReminderCode(
+            (opt.dataset && opt.dataset.reminderCode) ||
+            (typeof opt.getAttribute === 'function' ? opt.getAttribute('data-reminder-code') : null)
+        );
+        opt.classList.toggle('active', Boolean(activeCode && optCode && activeCode === optCode));
     });
     sheet.style.display = 'flex';
 }
@@ -8979,83 +9209,198 @@ function closeReminderSheet() {
 }
 
 /**
- * Map Persian reminder label to lead_minutes for the backend.
+ * Map canonical reminder code (or legacy translated label) to lead_minutes.
  * Backend accepts: 15, 60, or 1440.
  */
 function _niReminderWhenToMinutes(when) {
-    if (when === t('reminder_15m') || when === '15m' || when === 15) return 15;
-    if (when === t('reminder_1h') || when === '1h' || when === 60) return 60;
-    if (when === t('reminder_24h') || when === '24h' || when === 1440) return 1440;
+    const code = normalizeReminderCode(when);
+    if (code === '15m') return 15;
+    if (code === '24h') return 1440;
     return 60; // default
 }
 
 function setEventReminder(when) {
-    if (!_niCurrentReminderEvent) return;
+    if (!_niCurrentReminderEvent) return Promise.resolve(false);
+    if (!_niCalendarRemindersMigrated) _migrateCalendarRemindersStore();
+    const code = normalizeReminderCode(when);
+    if (!code) return Promise.resolve(false);
+
     const ev = _niCurrentReminderEvent;
-    // 1. Update local cache immediately (instant UI feedback)
-    _niCalendarReminders[ev.key] = when;
-    localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders));
+    const key = String(ev.key || '').trim().slice(0, 255);
+    if (!key) return Promise.resolve(false);
+
+    // Snapshot previous state for rollback if backend sync fails
+    const prevSnapshot = {};
+    const keysToTouch = new Set([key]);
+    if (ev.legacyKeys) {
+        if (ev.legacyKeys.truncated) keysToTouch.add(ev.legacyKeys.truncated);
+        if (ev.legacyKeys.raw) keysToTouch.add(ev.legacyKeys.raw);
+    }
+    for (const k of keysToTouch) {
+        if (Object.prototype.hasOwnProperty.call(_niCalendarReminders, k)) {
+            prevSnapshot[k] = _niCalendarReminders[k];
+        }
+    }
+
+    // 1. Update local cache immediately with canonical code (15m / 1h / 24h)
+    for (const k of keysToTouch) {
+        if (k !== key) delete _niCalendarReminders[k];
+    }
+    _niCalendarReminders[key] = code;
+    try { localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders)); } catch (_) {}
     closeReminderSheet();
     renderCalendarV2();
 
-    // 2. Sync to backend (POST /api/calendar/reminders) — persists across
-    //    devices and enables the cron job to actually fire the notification.
-    //    Fail silently if offline or not in Telegram — the localStorage copy
-    //    still works as a local fallback.
-    if (!API_BASE || !isInTelegram()) return;
-    const leadMinutes = _niReminderWhenToMinutes(when);
-    apiFetch('/api/calendar/reminders', {
+    // 2. Sync to backend (POST /api/calendar/reminders) with rapid-action sequencing & rollback
+    if (!API_BASE || !isInTelegram()) return Promise.resolve(true);
+    const seq = (_niReminderOpSeq[key] || 0) + 1;
+    _niReminderOpSeq[key] = seq;
+    _niReminderPendingOps[key] = { op: 'set', code, seq };
+
+    const leadMinutes = _niReminderWhenToMinutes(code);
+    return apiFetch('/api/calendar/reminders', {
         method: 'POST',
         body: JSON.stringify({
-            event_key: ev.key,
+            event_key: key,
             event_title: ev.title || '',
             event_country: ev.country || '',
             event_timestamp: ev.timestamp || '',
             lead_minutes: leadMinutes,
         }),
+    }).then((res) => {
+        if (res && res.status === 'error') {
+            throw new Error(res.message || 'Reminder sync failed');
+        }
+        return true;
     }).catch(err => {
         console.warn('[calendar-reminder] sync failed:', err);
+        // Roll back only if no newer action has superseded this request
+        if (_niReminderOpSeq[key] === seq) {
+            delete _niCalendarReminders[key];
+            for (const [pk, pv] of Object.entries(prevSnapshot)) {
+                _niCalendarReminders[pk] = pv;
+            }
+            try { localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders)); } catch (_) {}
+            renderCalendarV2();
+            if (typeof showToast === 'function') {
+                try { showToast(t('error_generic') || 'Failed to save reminder', 'error'); } catch (_) {}
+            }
+        }
+        return false;
+    }).finally(() => {
+        if (_niReminderPendingOps[key] && _niReminderPendingOps[key].seq === seq) {
+            delete _niReminderPendingOps[key];
+        }
     });
 }
 
 function removeEventReminder() {
-    if (!_niCurrentReminderEvent) return;
+    if (!_niCurrentReminderEvent) return Promise.resolve(false);
+    if (!_niCalendarRemindersMigrated) _migrateCalendarRemindersStore();
     const ev = _niCurrentReminderEvent;
-    // 1. Remove from local cache
-    delete _niCalendarReminders[ev.key];
-    localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders));
+    const key = String(ev.key || '').trim().slice(0, 255);
+    if (!key) return Promise.resolve(false);
+
+    const existing = _getReminderForEvent(key, ev.legacyKeys);
+    const prevSnapshot = {};
+    const keysToDelete = new Set([key]);
+    if (existing.matchedKey) keysToDelete.add(existing.matchedKey);
+    if (ev.legacyKeys) {
+        if (ev.legacyKeys.truncated) keysToDelete.add(ev.legacyKeys.truncated);
+        if (ev.legacyKeys.raw) keysToDelete.add(ev.legacyKeys.raw);
+    }
+    for (const k of keysToDelete) {
+        if (Object.prototype.hasOwnProperty.call(_niCalendarReminders, k)) {
+            prevSnapshot[k] = _niCalendarReminders[k];
+        }
+    }
+
+    // 1. Remove from local cache immediately
+    for (const k of keysToDelete) {
+        delete _niCalendarReminders[k];
+    }
+    try { localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders)); } catch (_) {}
     closeReminderSheet();
     renderCalendarV2();
 
-    // 2. Delete from backend
-    if (!API_BASE || !isInTelegram()) return;
-    apiFetch('/api/calendar/reminders/' + encodeURIComponent(ev.key), {
+    // 2. Delete from backend with rapid-action sequencing & rollback on non-404 failure
+    if (!API_BASE || !isInTelegram()) return Promise.resolve(true);
+    const seq = (_niReminderOpSeq[key] || 0) + 1;
+    _niReminderOpSeq[key] = seq;
+    _niReminderPendingOps[key] = { op: 'delete', seq };
+
+    const deleteTargetKey = existing.matchedKey || key;
+    return apiFetch('/api/calendar/reminders/' + encodeURIComponent(deleteTargetKey), {
         method: 'DELETE',
+    }).then((res) => {
+        if (res && res.status === 'error' && res.code !== 404) {
+            throw new Error(res.message || 'Reminder delete failed');
+        }
+        return true;
     }).catch(err => {
+        // 404 means the reminder is already absent on the server — keep deleted state reconciled
+        const msg = String(err && err.message || '');
+        if (err && (err.status === 404 || /\b404\b/.test(msg))) {
+            return true;
+        }
         console.warn('[calendar-reminder] delete sync failed:', err);
+        if (_niReminderOpSeq[key] === seq) {
+            for (const [pk, pv] of Object.entries(prevSnapshot)) {
+                _niCalendarReminders[pk] = pv;
+            }
+            try { localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders)); } catch (_) {}
+            renderCalendarV2();
+            if (typeof showToast === 'function') {
+                try { showToast(t('error_generic') || 'Failed to remove reminder', 'error'); } catch (_) {}
+            }
+        }
+        return false;
+    }).finally(() => {
+        if (_niReminderPendingOps[key] && _niReminderPendingOps[key].seq === seq) {
+            delete _niReminderPendingOps[key];
+        }
     });
 }
 
 /**
  * Sync reminders from backend → localStorage.
- * Called on bootstrap to merge server-side reminders with local cache.
- * Merges (server takes precedence on conflict) so users see their reminders
- * across devices.
+ * Reconciles deleted server entries (authoritative server snapshot minus any
+ * currently in-flight local user operations), stores canonical codes (15m/1h/24h),
+ * and updates the Calendar UI if currently visible.
  */
 async function syncRemindersFromBackend() {
     if (!API_BASE || !isInTelegram()) return;
+    if (!_niCalendarRemindersMigrated) _migrateCalendarRemindersStore();
     try {
         const data = await apiFetch('/api/calendar/reminders');
         if (data && data.status === 'success' && Array.isArray(data.reminders)) {
+            const nextReminders = {};
             for (const r of data.reminders) {
-                // Convert lead_minutes back to label for UI (uses t() for current language)
-                let when;
-                if (r.lead_minutes === 15) when = t('reminder_15m');
-                else if (r.lead_minutes === 1440) when = t('reminder_24h');
-                else when = t('reminder_1h');
-                _niCalendarReminders[r.event_key] = when;
+                if (!r || !r.event_key) continue;
+                const cleanKey = String(r.event_key).trim().slice(0, 255);
+                if (!cleanKey) continue;
+                const code = normalizeReminderCode(r.lead_minutes) || '1h';
+                nextReminders[cleanKey] = code;
             }
-            localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders));
+            // Preserve any currently in-flight optimistic user operations
+            for (const [pendingKey, pending] of Object.entries(_niReminderPendingOps)) {
+                if (!pending) continue;
+                if (pending.op === 'set' && pending.code) {
+                    nextReminders[pendingKey] = pending.code;
+                } else if (pending.op === 'delete') {
+                    delete nextReminders[pendingKey];
+                }
+            }
+            _niCalendarReminders = nextReminders;
+            try { localStorage.setItem('ni_cal_reminders', JSON.stringify(_niCalendarReminders)); } catch (_) {}
+
+            // Update UI if Calendar tab is currently active
+            const activeNewsTab = typeof document !== 'undefined'
+                ? document.querySelector('.ni-tab.active')?.dataset?.news
+                : null;
+            if (activeNewsTab === 'calendar' && typeof renderCalendarV2 === 'function') {
+                renderCalendarV2();
+            }
         }
     } catch (err) {
         // Non-fatal — localStorage cache still works
@@ -16021,19 +16366,22 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     } catch (_) { /* bad cache — ignore */ }
 
-    // Calendar: hydrate from localStorage and render dashboard calendar immediately.
+    // Calendar: hydrate from localStorage (bounded by documented 7-day max age)
+    // and render dashboard calendar immediately while background force refresh runs.
+    const CALENDAR_LS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (weekly calendar horizon)
     try {
         const calCacheStr = localStorage.getItem('calendar_cache');
         if (calCacheStr) {
             const parsed = JSON.parse(calCacheStr);
-            // ROOT CAUSE FIX (F-2): Render stale cache as a placeholder even
-            // if >1h old. Calendar data changes weekly — 24h-old data is
-            // still useful. The API will refresh in the background.
-            // Previously, if cache was >1h old, calendarEvents stayed []
-            // and the user saw skeleton/empty until the API responded.
-            if (parsed && parsed.ts && Array.isArray(parsed.data) && parsed.data.length > 0) {
+            const ageMs = (parsed && typeof parsed.ts === 'number' && parsed.ts > 0)
+                ? (Date.now() - parsed.ts)
+                : Infinity;
+            if (ageMs >= 0 && ageMs < CALENDAR_LS_MAX_AGE_MS && Array.isArray(parsed.data) && parsed.data.length > 0) {
                 calendarEvents = parsed.data;
                 renderDashboardCalendar();
+            } else if (ageMs >= CALENDAR_LS_MAX_AGE_MS) {
+                // Evict expired >7-day calendar cache so prior-week events never flash
+                localStorage.removeItem('calendar_cache');
             }
         }
     } catch (_) { /* bad cache — ignore */ }

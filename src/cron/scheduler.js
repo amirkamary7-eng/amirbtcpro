@@ -4,6 +4,8 @@
 // worker-proxy.js `scheduled()` shell retains: _dbTraceEnabled lazy init + this call.
 // ═════════════════════════════════════════════════════════════════════════════
 
+const CALENDAR_CACHE_KEY = 'calendar:events';
+
 export async function runScheduled(controller, env, ctx, deps) {
   const {
     withPhasePool,
@@ -21,6 +23,8 @@ export async function runScheduled(controller, env, ctx, deps) {
     retryFailedMissionRewards,
     retryFailedRefunds,
     fetchCalendarFeed,
+    fetchCalendarFeedWithMeta,
+    normalizePreMappedEvents,
     mapCalendarEvent,
     notificationPlatformRepo,
     marketOverviewSvc,
@@ -45,6 +49,7 @@ export async function runScheduled(controller, env, ctx, deps) {
         ...extra,
       };
       // In-memory (fast, but per-isolate)
+      if (!Array.isArray(globalThis._cronMonitorLog)) globalThis._cronMonitorLog = [];
       globalThis._cronMonitorLog.push(entry);
       if (globalThis._cronMonitorLog.length > 200) {
         globalThis._cronMonitorLog = globalThis._cronMonitorLog.slice(-200);
@@ -449,20 +454,35 @@ export async function runScheduled(controller, env, ctx, deps) {
       // ── PHASE 1c: Calendar cache refresh (15-min only) ──
       if (isEvery15Min) {
         try {
-          const rawEvents = await fetchCalendarFeed();
+          let rawEvents;
+          let feedSource = 'direct';
+          if (typeof fetchCalendarFeedWithMeta === 'function') {
+            const feedResult = await fetchCalendarFeedWithMeta();
+            rawEvents = feedResult && Array.isArray(feedResult.events) ? feedResult.events : [];
+            feedSource = feedResult && feedResult.source ? feedResult.source : 'empty';
+          } else {
+            rawEvents = await fetchCalendarFeed();
+          }
           if (Array.isArray(rawEvents) && rawEvents.length > 0) {
             const now = new Date();
             const cutoffPast = new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000);
             const cutoffFuture = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-            const events = rawEvents
-              .map((item) => mapCalendarEvent(item, now, cutoffPast, cutoffFuture))
-              .filter((item) => item !== null)
-              .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
-            if (events.length > 0) {
-              setCalendarIsolateCache(events);
-              try { await writeAppCache(env, CALENDAR_CACHE_KEY, JSON.stringify(events), 600); } catch {}
+            const isAlreadyMapped = rawEvents[0]?.flag !== undefined;
+            const events = isAlreadyMapped && typeof normalizePreMappedEvents === 'function'
+              ? normalizePreMappedEvents(rawEvents, now, cutoffPast, cutoffFuture)
+              : rawEvents
+                  .map((item) => mapCalendarEvent(item, now, cutoffPast, cutoffFuture))
+                  .filter((item) => item !== null)
+                  .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
+            if (events.length > 0 && feedSource !== 'pages-static') {
+              const fetchedAt = Date.now();
+              setCalendarIsolateCache(events, fetchedAt);
+              const envelope = { v: 2, events, source: 'live', stale: false, fetched_at: fetchedAt };
+              try { await writeAppCache(env, CALENDAR_CACHE_KEY, JSON.stringify(envelope), 600); } catch {}
               console.log('[CRON] calendar cache refreshed: ' + events.length + ' events');
-              _logPhase('phase1c-calendar-cache', 'ok', { events: events.length });
+              _logPhase('phase1c-calendar-cache', 'ok', { events: events.length, source: feedSource });
+            } else if (feedSource === 'pages-static') {
+              _logPhase('phase1c-calendar-cache', 'skipped_static_fallback', { events: events.length });
             }
           }
           _logPhase('phase1c', 'complete');
