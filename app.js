@@ -1053,6 +1053,13 @@ async function _bootstrapUserImpl() {
             const authEpoch = (typeof _authTransitionEpoch === 'number' && _authTransitionEpoch > 0) ? _authTransitionEpoch : 1;
             loadForexData(false, { retryAfterAuth: true, authEpoch }).catch(() => {});
         }
+        // P3-H.33-B3b: Centralized post-bootstrap news auth-retry.
+        // Coalesced inside loadNews._state using integer _authTransitionEpoch
+        // (never retains raw initData). Zero extra network calls if fresh cache exists.
+        if (API_BASE && typeof loadNews === 'function') {
+            const authEpoch = (typeof _authTransitionEpoch === 'number' && _authTransitionEpoch > 0) ? _authTransitionEpoch : 1;
+            loadNews(false, false, { retryAfterAuth: true, authEpoch }).catch(() => {});
+        }
         // CSS-level admin visibility — add class AFTER bootstrap confirms admin status
         if (isCurrentUserAdmin) {
             document.body.classList.add('admin-ready');
@@ -7203,6 +7210,11 @@ let _newsLoadGen = 0;
 // M1 FIX: track whether the last news fetch failed due to auth (401).
 // When true, renderNews shows "Open in Telegram" instead of misleading "no news".
 let _newsAuthFailed = false;
+// P3-H.33-B3b: Track whether newsCache currently holds a cold-start localStorage
+// snapshot vs a verified non-stale live API load. Stale LS snapshots must never
+// suppress a live fetch, mark tabLoaded.news=true, or silently refresh news_cache.ts.
+let _newsHydratedFromLs = false;
+let _newsFreshLoaded = false;
 
 let displayedNews = [];
 let newsLoadObserver = null;
@@ -7220,6 +7232,7 @@ let _niHeroTimer = null;
 let _niHeroStartX = 0;
 let _niHeroDragActive = false;
 let _niCurrentSearchQuery = '';
+let _niSearchNewsResults = [];
 let _niCurrentReminderEvent = null;
 let _niCurrentShareNews = null;
 let _niCalendarReminders = safeJsonParseLocalStorage('ni_cal_reminders', {});
@@ -7410,201 +7423,41 @@ function setupInfiniteScroll() {
  * ورودی: پارامترهای `force = false` را دریافت می‌کند.
  * خروجی: یک `Promise` با نتیجه نهایی این عملیات برمی‌گرداند.
  */
-async function loadNews(force = false, append = false) {
-    // P1-07 FIX (NEWSFE-004): Assign a generation token to this call. Before
-    // applying the fetched result to newsCache, we check if this token is still
-    // the latest. If a newer loadNews() call started while we were fetching
-    // (e.g. user clicked "Load More" page 4 while a 180s poll for page 1 was
-    // in-flight), the older response is discarded so it cannot overwrite the
-    // newer state. This also prevents the poll from destroying pages 2,3,...
-    // that the user loaded via "Load More": the poll (non-append, page 1) and
-    // the append (page N) both capture their own token; whichever started LAST
-    // wins, and the older one's result is ignored.
-    const myToken = ++_newsLoadGen;
-    try {
-        if (!force && !append) {
-            const cached = Cache.get('news');
-            if (cached) {
-                // ROOT CAUSE FIX (item 1 permanent): Sanitize titles from
-                // in-memory cache too. Old cached titles may have AI-translation
-                // duplication artifacts that were stored before the fix.
-                newsCache = cached.map(n => ({ ...n, title: sanitizeNewsTitle(n.title) }));
-                renderNews(document.querySelector('.ni-tab.active')?.dataset?.news || 'all');
-                loadNews(true);
-                return;
-            }
-        }
-        const container = document.getElementById('news-list');
-        if (!container) return;
+async function loadNews(force = false, append = false, opts = {}) {
+    const isAppend = append === true;
+    const options = (append && typeof append === 'object') ? append : (opts || {});
+    const isForce = force === true;
+    const retryAfterAuth = !isAppend && Boolean(options && options.retryAfterAuth);
+    const rawEpoch = options && options.authEpoch !== undefined && options.authEpoch !== null
+        ? options.authEpoch
+        : (typeof _authTransitionEpoch === 'number' ? _authTransitionEpoch : null);
+    const authEpoch = rawEpoch === null ? 'auth' : String(rawEpoch);
 
-        // ITEM 2 FIX: Capture the active tab at fetch START. But when force=true
-        // (background refresh from cache-hit path), do NOT show skeleton — the
-        // cached data is already rendered. Showing skeleton overwrites the
-        // visible content causing a "blank then reappear" flash (Item 1 bug).
-        const activeTab = document.querySelector('.ni-tab.active')?.dataset?.news || 'all';
-        // Only show skeleton on the FIRST load (no cached data). Background
-        // refreshes (force=true) skip the skeleton to avoid content flashing.
-        const isFirstLoad = !force && !append && !newsCache.length;
-        if (isFirstLoad && activeTab !== 'calendar' && activeTab !== 'saved') {
-            container.innerHTML = `
-                <div class="skeleton-hero"></div>
-                ${Array(4).fill(`
-                <div class="skeleton-card">
-                    <div class="skeleton-card-thumb"></div>
-                    <div class="skeleton-card-body">
-                        <div class="skeleton-line w-30"></div>
-                        <div class="skeleton-line w-90"></div>
-                        <div class="skeleton-line w-70"></div>
-                        <div class="skeleton-line w-50"></div>
-                    </div>
-                </div>`).join('')}
-            `;
-        }
+    const st = loadNews._state || (loadNews._state = {
+        activePromise: null,
+        activeForce: false,
+        queuedForcePromise: null,
+        queuedAuthRetryPromise: null,
+        lastAuthRetryEpoch: null,
+        activeAppendPromise: null,
+    });
 
-        const page = append ? newsPage + 1 : 1;
-        let articles = [];
-        let hasMore = false;
-        let total = 0;
-        let fetchSucceeded = false;
-
-        try {
-            const json = await apiFetch(`/api/farsi-news?page=${page}&limit=20`);
-            if (json.data?.length) {
-                articles = json.data.map(a => ({
-                    title: sanitizeNewsTitle(a.title), body: a.description, source: a.source,
-                    image: a.image, url: a.url, time: a.time_ago,
-                    pub_date: a.pub_date || null, // ISO timestamp for Tehran time conversion
-                    category: a.category || 'crypto',
-                    sentiment: a.sentiment || 'neutral',
-                    summary: a.summary || '',
-                    ai_summary: a.ai_summary || null,
-                    ai_status: a.ai_status || 'pending',
-                    source_name: a.source_name || a.source || '',
-                    // PHASE 6 FIX: preserve backend AI-enriched fields so the
-                    // modal tags (impact, coins) render and the hero slider
-                    // can use the real AI-classified impact. Previously these
-                    // were dropped in mapping, so the modal never showed the
-                    // impact/coins tags and niImpactLevel had to recompute
-                    // from sentiment + title keywords.
-                    impact: a.impact || 'low',
-                    impact_reason: a.impact_reason || '',
-                    coins: Array.isArray(a.coins) ? a.coins : [],
-                    importance_score: a.importance_score || 0,
-                    importance_tags: Array.isArray(a.importance_tags) ? a.importance_tags : [],
-                    published_at: a.published_at || null,
-                }));
-                fetchSucceeded = true;
-            }
-            hasMore = json.pagination?.hasMore || false;
-            total = json.pagination?.total || 0;
-            if (json.categoryCounts) {
-                categoryCounts = json.categoryCounts;
-                updateNewsBadges();
-            } else if (json.category_counts) {
-                categoryCounts = json.category_counts;
-                updateNewsBadges();
-            }
-            // M1 FIX: clear any previous auth-error flag on success
-            _newsAuthFailed = false;
-        } catch (e) {
-            console.warn('Farsi news API error:', e);
-            // M1 FIX: Distinguish auth failure (401) from genuine "no news".
-            if (e?.status === 401) {
-                _newsAuthFailed = true;
-            }
-        }
-
-        // ITEM 1 FIX: If the fetch failed or returned empty, do NOT overwrite
-        // the existing newsCache with an empty array. This was the root cause
-        // of news "disappearing" — a transient API failure would wipe all
-        // cached data. Now we preserve the existing cache and only update
-        // when we have valid new data.
-        if (!fetchSucceeded || articles.length === 0) {
-            // If we have cached data, keep it and just re-render (no blank)
-            if (newsCache.length > 0 && !append) {
-                // Re-render existing cache — don't overwrite with empty
-                const currentTab = document.querySelector('.ni-tab.active')?.dataset?.news || 'all';
-                renderNews(currentTab);
-            }
-            return;
-        }
-
-        // P1-07 FIX (NEWSFE-004): Stale-response guard. If a NEWER loadNews()
-        // call started while we were awaiting the fetch (e.g. the 180s poll
-        // started AFTER the user's "Load More" append), discard this result so
-        // it cannot overwrite the newer state. This specifically prevents:
-        //   1. A non-append poll (page 1) overwriting an append (page N) that
-        //      started later — which would destroy the user's loaded pages 2,3,...
-        //   2. An older append (page 2) overwriting a newer non-append (page 1)
-        //      that started after — which would corrupt pagination state.
-        // The token check is AFTER the await, so it catches in-flight races.
-        if (myToken !== _newsLoadGen) {
-            return;
-        }
-
-        if (append) {
-            newsCache = [...newsCache, ...articles];
-        } else {
-            newsCache = articles;
-        }
-        newsPage = page;
-        newsHasMore = hasMore;
-        newsTotalCount = total;
-
-        // Infer counts from cache if API didn't provide
-        if (!categoryCounts.all) {
-            categoryCounts.all = newsCache.length;
-            categoryCounts.crypto = newsCache.filter(n => n.category === 'crypto').length;
-            categoryCounts.forex = newsCache.filter(n => n.category === 'forex').length;
-            updateNewsBadges();
-        }
-
-        // Phase 10.5: Reduced from 300s (5 min) to 120s (2 min) so stale
-        // ai_status='pending' data clears faster after a summary is generated.
-        Cache.set('news', newsCache, 120);
-
-        // ITEM 2 FIX: Re-read the CURRENTLY active tab at render time, not
-        // the tab that was active when the fetch started. If the user switched
-        // tabs during the fetch, we must render the tab they're NOW looking at,
-        // not the stale one. This prevents wrong-content-after-tab-switch bug.
-        const currentTabAtRender = document.querySelector('.ni-tab.active')?.dataset?.news || 'all';
-
-        // ROOT CAUSE FIX for news "پرش" (flash/jump):
-        // When the cache-hit path renders immediately, then the background
-        // force=true fetch completes, it calls renderNews again — replacing
-        // the entire innerHTML even if the data is nearly identical. This
-        // causes a visible flash where content disappears and reappears.
-        // FIX: Only re-render if the news data actually changed. Build a
-        // simple signature from article titles+times+summaries and compare
-        // with the last render. If identical, skip the re-render.
-        if (!append && newsCache.length > 0) {
-            const newsSig = newsCache.map(n => `${n.title}|${n.time}|${n.ai_summary || ''}|${n.ai_status || ''}`).join(';;');
-            if (container.dataset.newsSig === newsSig) {
-                // Data unchanged — skip re-render to avoid flash
-                return;
-            }
-            container.dataset.newsSig = newsSig;
-        }
-
-        if (!append) {
-            const savedScroll = window.scrollY;
-            renderNews(currentTabAtRender);
-            // Restore scroll after re-render
-            requestAnimationFrame(() => window.scrollTo(0, savedScroll));
-        } else {
-            // Append: just re-render, scroll stays naturally
-            renderNews(currentTabAtRender);
-        }
-
+    const isLsHydrated = () => (typeof _newsHydratedFromLs !== 'undefined') ? Boolean(_newsHydratedFromLs) : false;
+    const setLsHydrated = (val) => {
+        if (typeof _newsHydratedFromLs !== 'undefined') _newsHydratedFromLs = Boolean(val);
+    };
+    const isFreshLoaded = () => (typeof _newsFreshLoaded !== 'undefined') ? Boolean(_newsFreshLoaded) : false;
+    const setFreshLoaded = (val) => {
+        if (typeof _newsFreshLoaded !== 'undefined') _newsFreshLoaded = Boolean(val);
+    };
+    const hasVerifiedCache = () => !isLsHydrated() && Boolean(Cache.get('news')?.length);
+    const safeRenderNews = (tab) => {
+        if (typeof renderNews === 'function') renderNews(tab);
+    };
+    const safeRefreshDashboardAndModal = () => {
         // NEWSFE-006 + NEWSFE-007 FIX: Refresh dashboard important-news and
         // the open news modal so AI summaries (which become ready via cron
         // between polls) are reflected without requiring a page reload.
-        // Previously: dashboard important-news rendered once at bootstrap and
-        // never updated; news modal showed "در حال تولید..." forever even
-        // after the AI summary was generated. Now, after each successful
-        // loadNews (including the 180s poll), we re-render the dashboard
-        // important-news section (if it exists) and refresh the open news
-        // modal (if one is showing an article whose ai_status changed).
         try {
             // NEWSFE-007: Refresh dashboard important-news section
             if (typeof renderImportantNewsFromCache === 'function') {
@@ -7629,14 +7482,368 @@ async function loadNews(force = false, append = false) {
                 }
             }
         } catch (_) { /* non-fatal — UI refresh best-effort */ }
-    } catch (e) {
-        console.error('News error:', e);
-        // ITEM 1 FIX: Don't overwrite with error state if we still have data
-        if (!newsCache.length) {
+    };
+
+    async function _runNewsFetch(runForce, runAppend) {
+        // P1-07 FIX (NEWSFE-004): Assign a generation token to this call. Before
+        // applying the fetched result to newsCache, we check if this token is still
+        // the latest. If a newer loadNews() call started while we were fetching
+        // (e.g. user clicked "Load More" page 4 while a 180s poll for page 1 was
+        // in-flight), the older response is discarded so it cannot overwrite the
+        // newer state.
+        const myToken = ++_newsLoadGen;
+        try {
+            if (!runForce && !runAppend && !isLsHydrated()) {
+                const cached = Cache.get('news');
+                if (cached?.length) {
+                    if (myToken !== _newsLoadGen) {
+                        return;
+                    }
+                    // ROOT CAUSE FIX (item 1 permanent): Sanitize titles from
+                    // in-memory cache too. Old cached titles may have AI-translation
+                    // duplication artifacts that were stored before the fix.
+                    newsCache = cached.map(n => ({ ...n, title: sanitizeNewsTitle(n.title) }));
+                    setLsHydrated(false);
+                    setFreshLoaded(true);
+                    if (typeof tabLoaded === 'object' && tabLoaded) tabLoaded.news = true;
+                    // P3-H.33-B3b: Verified in-memory cache hit satisfies non-forced
+                    // request without firing a duplicate background loadNews(true)
+                    // and without silently refreshing localStorage news_cache.ts.
+                    const cachedTab = document.querySelector('.ni-tab.active')?.dataset?.news || 'all';
+                    safeRenderNews(cachedTab);
+                    return;
+                }
+            }
+
             const container = document.getElementById('news-list');
-            if (container) container.innerHTML = `<div class="empty-state">${t('news_error')}</div>`;
+
+            // ITEM 2 FIX: Capture the active tab at fetch START. Background
+            // refreshes (force=true) or hydrated loads skip the skeleton to avoid
+            // content flashing.
+            const activeTab = document.querySelector('.ni-tab.active')?.dataset?.news || 'all';
+            const isFirstLoad = !runForce && !runAppend && !newsCache.length;
+            if (container && isFirstLoad && activeTab !== 'calendar' && activeTab !== 'saved') {
+                container.innerHTML = `
+                    <div class="skeleton-hero"></div>
+                    ${Array(4).fill(`
+                    <div class="skeleton-card">
+                        <div class="skeleton-card-thumb"></div>
+                        <div class="skeleton-card-body">
+                            <div class="skeleton-line w-30"></div>
+                            <div class="skeleton-line w-90"></div>
+                            <div class="skeleton-line w-70"></div>
+                            <div class="skeleton-line w-50"></div>
+                        </div>
+                    </div>`).join('')}
+                `;
+            }
+
+            // P3-H.33-B3b: Bounded cold-start Telegram auth readiness wait (2500ms)
+            // before issuing /api/farsi-news when inside Telegram and initData is still pending.
+            if (
+                typeof ensureTelegramAuthReady === 'function' &&
+                typeof isInTelegram === 'function' && isInTelegram() &&
+                typeof isTelegramAuthReady === 'function' && !isTelegramAuthReady()
+            ) {
+                let authReady = false;
+                try {
+                    authReady = Boolean(await ensureTelegramAuthReady(2500));
+                } catch (_) { /* bounded auth wait failure — defer to post-auth epoch retry */ }
+                if (myToken !== _newsLoadGen) {
+                    return;
+                }
+                if (authReady) {
+                    if (typeof _notifyAuthStateChange === 'function') _notifyAuthStateChange();
+                } else if (!isTelegramAuthReady()) {
+                    // Auth still unavailable after 2500ms (or wait rejected): skip apiFetch
+                    // (avoids a second 8000ms wait and a guaranteed-401 request), preserve
+                    // hydrated fallback without promoting to fresh cache/tabLoaded, and
+                    // clear any cold-start loading skeleton so the News tab never remains
+                    // stuck indefinitely on a skeleton if authentication never becomes ready.
+                    if (!runAppend && container) {
+                        const currentTab = document.querySelector('.ni-tab.active')?.dataset?.news || 'all';
+                        if (currentTab !== 'calendar' && currentTab !== 'saved') {
+                            if (typeof renderNews === 'function') {
+                                safeRenderNews(currentTab);
+                            } else if (!newsCache.length) {
+                                container.innerHTML = `<div class="empty-state">${t('news_error')}</div>`;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+
+            const page = runAppend ? newsPage + 1 : 1;
+            let articles = [];
+            let hasMore = false;
+            let total = 0;
+            let fetchSucceeded = false;
+            let isStaleBackend = false;
+
+            try {
+                const json = await apiFetch(`/api/farsi-news?page=${page}&limit=20`);
+                if (myToken !== _newsLoadGen) {
+                    return;
+                }
+                if (json && json.status !== 'error' && Array.isArray(json.data) && json.data.length) {
+                    articles = json.data.map(a => ({
+                        title: sanitizeNewsTitle(a.title), body: a.description, source: a.source,
+                        image: a.image, url: a.url, time: a.time_ago,
+                        pub_date: a.pub_date || null, // ISO timestamp for Tehran time conversion
+                        category: a.category || 'crypto',
+                        sentiment: a.sentiment || 'neutral',
+                        summary: a.summary || '',
+                        ai_summary: a.ai_summary || null,
+                        ai_status: a.ai_status || 'pending',
+                        source_name: a.source_name || a.source || '',
+                        // PHASE 6 FIX: preserve backend AI-enriched fields so the
+                        // modal tags (impact, coins) render and the hero slider
+                        // can use the real AI-classified impact.
+                        impact: a.impact || 'low',
+                        impact_reason: a.impact_reason || '',
+                        coins: Array.isArray(a.coins) ? a.coins : [],
+                        importance_score: a.importance_score || 0,
+                        importance_tags: Array.isArray(a.importance_tags) ? a.importance_tags : [],
+                        published_at: a.published_at || null,
+                    }));
+                    fetchSucceeded = true;
+                    isStaleBackend = json.stale === true;
+                }
+                hasMore = json?.pagination?.hasMore || false;
+                total = json?.pagination?.total || 0;
+                if (fetchSucceeded) {
+                    if (json.categoryCounts) {
+                        categoryCounts = json.categoryCounts;
+                        if (typeof updateNewsBadges === 'function') updateNewsBadges();
+                    } else if (json.category_counts) {
+                        categoryCounts = json.category_counts;
+                        if (typeof updateNewsBadges === 'function') updateNewsBadges();
+                    }
+                    // M1 FIX: clear any previous auth-error flag on success
+                    _newsAuthFailed = false;
+                }
+            } catch (e) {
+                if (myToken !== _newsLoadGen) {
+                    return;
+                }
+                console.warn('Farsi news API error:', e);
+                // M1 FIX: Distinguish auth failure (401) from genuine "no news".
+                if (e?.status === 401 || /401/.test(String(e?.message || ''))) {
+                    _newsAuthFailed = true;
+                }
+            }
+
+            // P1-07 FIX (NEWSFE-004): Stale-response guard after await.
+            if (myToken !== _newsLoadGen) {
+                return;
+            }
+
+            // ITEM 1 FIX: If the fetch failed or returned empty, do NOT overwrite
+            // the existing newsCache with an empty array, and NEVER promote stale
+            // localStorage data into fresh 120s/LS caches or tabLoaded.news=true.
+            if (!fetchSucceeded || articles.length === 0) {
+                if (!runAppend && container) {
+                    const currentTab = document.querySelector('.ni-tab.active')?.dataset?.news || 'all';
+                    safeRenderNews(currentTab);
+                }
+                return;
+            }
+
+            if (runAppend) {
+                newsCache = [...newsCache, ...articles];
+            } else {
+                newsCache = articles;
+            }
+            newsPage = page;
+            newsHasMore = hasMore;
+            newsTotalCount = total;
+            setLsHydrated(false);
+
+            // Infer counts from cache if API didn't provide
+            if (!categoryCounts.all) {
+                categoryCounts.all = newsCache.length;
+                categoryCounts.crypto = newsCache.filter(n => n.category === 'crypto').length;
+                categoryCounts.forex = newsCache.filter(n => n.category === 'forex').length;
+                if (typeof updateNewsBadges === 'function') updateNewsBadges();
+            }
+
+            if (!isStaleBackend) {
+                // Phase 10.5: Reduced from 300s (5 min) to 120s (2 min) so stale
+                // ai_status='pending' data clears faster after a summary is generated.
+                setFreshLoaded(true);
+                if (typeof tabLoaded === 'object' && tabLoaded) tabLoaded.news = true;
+                Cache.set('news', newsCache, 120);
+                // Persist fresh page-1 news to localStorage for instant cold-open render.
+                // Never written on stale responses, errors, or cache hits.
+                if (!runAppend) {
+                    try {
+                        localStorage.setItem('news_cache', JSON.stringify({ data: newsCache, ts: Date.now() }));
+                    } catch (_) {}
+                }
+            } else if (!runAppend) {
+                // Degraded/stale backend payload: render it for resilience, but never
+                // promote it into fresh 120s/localStorage caches or mark verified fresh.
+                setFreshLoaded(false);
+            }
+
+            // ITEM 2 FIX: Re-read the CURRENTLY active tab at render time.
+            const currentTabAtRender = document.querySelector('.ni-tab.active')?.dataset?.news || 'all';
+
+            if (container) {
+                // ROOT CAUSE FIX for news "پرش" (flash/jump): skip redundant DOM
+                // rewrite if the rendered signature is identical.
+                let skipListRender = false;
+                if (!runAppend && newsCache.length > 0) {
+                    const newsSig = newsCache.map(n => `${n.title}|${n.time}|${n.ai_summary || ''}|${n.ai_status || ''}`).join(';;');
+                    if (container.dataset && container.dataset.newsSig === newsSig) {
+                        skipListRender = true;
+                    } else if (container.dataset) {
+                        container.dataset.newsSig = newsSig;
+                    }
+                }
+
+                if (!skipListRender) {
+                    if (!runAppend) {
+                        const savedScroll = (typeof window !== 'undefined' && typeof window.scrollY === 'number') ? window.scrollY : 0;
+                        safeRenderNews(currentTabAtRender);
+                        // Restore scroll after re-render
+                        if (typeof requestAnimationFrame === 'function') {
+                            requestAnimationFrame(() => { if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, savedScroll); });
+                        }
+                    } else {
+                        safeRenderNews(currentTabAtRender);
+                    }
+                }
+            }
+
+            safeRefreshDashboardAndModal();
+        } catch (e) {
+            if (myToken !== _newsLoadGen) {
+                return;
+            }
+            console.error('News error:', e);
+            // ITEM 1 FIX: Don't overwrite with error state if we still have data
+            if (!newsCache.length) {
+                const container = document.getElementById('news-list');
+                if (container) container.innerHTML = `<div class="empty-state">${t('news_error')}</div>`;
+            }
         }
     }
+
+    function startActive(runForce) {
+        let promise;
+        promise = Promise.resolve(_runNewsFetch(runForce, false)).finally(() => {
+            if (st.activePromise === promise) {
+                st.activePromise = null;
+                st.activeForce = false;
+            }
+        });
+        st.activePromise = promise;
+        st.activeForce = Boolean(runForce);
+        return promise;
+    }
+
+    // Pagination append path (loadMoreNews) runs independently of page-1 coalescing,
+    // coalescing duplicate concurrent append calls while preserving _newsLoadGen ordering.
+    if (isAppend) {
+        if (st.activeAppendPromise) {
+            return st.activeAppendPromise;
+        }
+        let appendPromise;
+        appendPromise = Promise.resolve(_runNewsFetch(false, true)).finally(() => {
+            if (st.activeAppendPromise === appendPromise) {
+                st.activeAppendPromise = null;
+            }
+        });
+        st.activeAppendPromise = appendPromise;
+        return appendPromise;
+    }
+
+    if (isForce) {
+        if (st.queuedForcePromise) {
+            return st.queuedForcePromise;
+        }
+        if (st.activePromise) {
+            if (st.activeForce) {
+                return st.activePromise;
+            }
+            // Serialize forced refresh behind active non-forced request
+            const prior = st.activePromise;
+            let queued;
+            queued = (async () => {
+                try { await prior; } catch (_) {}
+                let hops = 0;
+                while (st.activePromise && !st.activeForce && hops++ < 3) {
+                    const waitTarget = st.activePromise;
+                    try { await waitTarget; } catch (_) {}
+                }
+                const nextRun = (st.activePromise && st.activeForce)
+                    ? st.activePromise
+                    : startActive(true);
+                if (st.queuedForcePromise === queued) st.queuedForcePromise = null;
+                return await nextRun;
+            })().finally(() => {
+                if (st.queuedForcePromise === queued) st.queuedForcePromise = null;
+            });
+            st.queuedForcePromise = queued;
+            return st.queuedForcePromise;
+        }
+        return startActive(true);
+    }
+
+    if (retryAfterAuth) {
+        if (st.queuedAuthRetryPromise) {
+            st.lastAuthRetryEpoch = authEpoch;
+            return st.queuedAuthRetryPromise;
+        }
+        if (st.lastAuthRetryEpoch === authEpoch) {
+            return st.queuedForcePromise || st.activePromise || undefined;
+        }
+        if (!st.activePromise && !st.queuedForcePromise && hasVerifiedCache()) {
+            st.lastAuthRetryEpoch = authEpoch;
+            return;
+        }
+        st.lastAuthRetryEpoch = authEpoch;
+        if (st.queuedForcePromise) {
+            return st.queuedForcePromise;
+        }
+        if (st.activePromise) {
+            let retryPromise;
+            retryPromise = (async () => {
+                let hops = 0;
+                while ((st.activePromise || st.queuedForcePromise) && hops++ < 3) {
+                    if (st.queuedForcePromise) {
+                        if (st.queuedAuthRetryPromise === retryPromise) st.queuedAuthRetryPromise = null;
+                        return await st.queuedForcePromise;
+                    }
+                    const waitTarget = st.activePromise;
+                    if (!waitTarget) break;
+                    try { await waitTarget; } catch (_) {}
+                }
+                if (hasVerifiedCache()) {
+                    if (st.queuedAuthRetryPromise === retryPromise) st.queuedAuthRetryPromise = null;
+                    return;
+                }
+                const nextRun = st.queuedForcePromise || st.activePromise || startActive(false);
+                if (st.queuedAuthRetryPromise === retryPromise) st.queuedAuthRetryPromise = null;
+                return await nextRun;
+            })().finally(() => {
+                if (st.queuedAuthRetryPromise === retryPromise) st.queuedAuthRetryPromise = null;
+            });
+            st.queuedAuthRetryPromise = retryPromise;
+            return st.queuedAuthRetryPromise;
+        }
+        return startActive(false);
+    }
+
+    if (st.queuedForcePromise) {
+        return st.queuedForcePromise;
+    }
+    if (st.activePromise) {
+        return st.activePromise;
+    }
+    return startActive(false);
 }
 
 function loadMoreNews() {
@@ -8256,6 +8463,7 @@ function onNewsSearchInput(query) {
     if (!results) return;
 
     if (!_niCurrentSearchQuery) {
+        _niSearchNewsResults = [];
         results.innerHTML = '';
         return;
     }
@@ -8265,6 +8473,7 @@ function onNewsSearchInput(query) {
         const haystack = (n.title + ' ' + (n.summary || '') + ' ' + (n.source || '') + ' ' + (n.category || '')).toLowerCase();
         return haystack.includes(_niCurrentSearchQuery);
     }).slice(0, 10);
+    _niSearchNewsResults = newsResults;
 
     const calResults = calendarEvents.filter(e => {
         const haystack = (e.title + ' ' + (e.country || '') + ' ' + (e.currency || '')).toLowerCase();
@@ -8281,12 +8490,13 @@ function onNewsSearchInput(query) {
 
     if (newsResults.length) {
         html += '<div class="ni-cal-time-group">' + t('news_time_group_news') + '</div>';
-        newsResults.forEach(n => {
-            // PHASE 6 FIX: use displayedNews.indexOf (not newsCache.indexOf) for
-            // correct modal index when filters are active.
-            const idx = displayedNews.indexOf(n);
+        newsResults.forEach((n, searchIdx) => {
+            // P3-H.33-B3b FIX: Bind each search result to its search result index
+            // via openNewsSearchResult(searchIdx) rather than displayedNews.indexOf(n),
+            // which returned -1 or a stale index when searching from Dashboard or
+            // while category/filter/calendar/saved tabs were active.
             html += `
-            <div class="ni-card" style="animation-delay:0s" onclick="closeNewsSearch(); switchTab('news-page'); setTimeout(() => openNewsModal(${idx}), 300)">
+            <div class="ni-card" style="animation-delay:0s" onclick="openNewsSearchResult(${searchIdx})">
                 <div class="ni-card-top">
                     <div class="ni-card-body">
                         <div class="ni-card-badges">${niBadgeHtml(n.sentiment)}</div>
@@ -8316,6 +8526,52 @@ function onNewsSearchInput(query) {
     }
 
     results.innerHTML = html;
+}
+
+/**
+ * P3-H.33-B3b: Open the exact news article clicked from search results,
+ * regardless of whether displayedNews is empty (Dashboard), filtered by
+ * category/sentiment/priority/time, or re-rendered after switchTab('news-page').
+ */
+function openNewsSearchResult(searchIdx) {
+    const article = Array.isArray(_niSearchNewsResults) ? _niSearchNewsResults[searchIdx] : null;
+    if (!article) return;
+
+    if (typeof closeNewsSearch === 'function') closeNewsSearch();
+    if (typeof switchTab === 'function') switchTab('news-page');
+
+    const matchArticleIndex = (list) => {
+        if (!Array.isArray(list) || !list.length) return -1;
+        const byRef = list.indexOf(article);
+        if (byRef !== -1) return byRef;
+        if (article.url) {
+            const byUrl = list.findIndex(item => item && item.url === article.url);
+            if (byUrl !== -1) return byUrl;
+        }
+        if (article.title) {
+            const byTitle = list.findIndex(item => item && item.title === article.title);
+            if (byTitle !== -1) return byTitle;
+        }
+        return -1;
+    };
+
+    setTimeout(() => {
+        const displayedIdx = matchArticleIndex(displayedNews);
+        if (displayedIdx !== -1 && typeof openNewsModal === 'function') {
+            openNewsModal(displayedIdx);
+            return;
+        }
+        const cacheIdx = matchArticleIndex(newsCache);
+        const resolvedArticle = cacheIdx !== -1 ? newsCache[cacheIdx] : article;
+        try {
+            if (typeof window !== 'undefined' && window.MissionBus && resolvedArticle) {
+                window.MissionBus.fire('news_article_open', resolvedArticle.url || resolvedArticle.id || resolvedArticle.title || String(searchIdx));
+            }
+        } catch (_) {}
+        if (typeof openNewsModalWith === 'function') {
+            openNewsModalWith(resolvedArticle);
+        }
+    }, 300);
 }
 
 // ============================================================================
@@ -14062,19 +14318,21 @@ async function loadImportantNews() {
         // leave tabLoaded.news=false so the next News tab visit re-attempts
         // the fetch.
         if (newsCache.length > 0) {
-            tabLoaded.news = true;
+            // P3-H.33-B3b: Never treat a cold-start localStorage snapshot as a
+            // verified live load. Only mark tabLoaded.news=true after a real
+            // fresh fetch/verified cache hit populated newsCache.
+            if (!_newsHydratedFromLs && _newsFreshLoaded) {
+                tabLoaded.news = true;
+            }
         }
         if (!newsCache.length) {
             container.innerHTML = `<div class="dc-empty">${t('dashboard_no_news')}</div>`;
             return;
         }
 
-        // DASHBOARD SPEED OPTIMIZATION: persist news to localStorage so the
-        // next cold open can render instantly without waiting for the API.
-        try {
-            localStorage.setItem('news_cache', JSON.stringify({ data: newsCache, ts: Date.now() }));
-        } catch (_) {}
-
+        // P3-H.33-B3b: localStorage news_cache persistence now happens strictly
+        // inside loadNews() upon a verified non-stale live API response — never
+        // here, so failed/stale cold-start fetches cannot refresh news_cache.ts.
         _renderImportantNewsInto(container);
     } catch (e) {
         const c = document.getElementById('important-news');
@@ -15753,8 +16011,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (newsCacheStr) {
             const parsed = JSON.parse(newsCacheStr);
             // Phase 10.5: Reduced from 5 min to 2 min for faster ai_status refresh
-            if (parsed && parsed.ts && (Date.now() - parsed.ts < 2 * 60 * 1000) && Array.isArray(parsed.data)) {
-                newsCache = parsed.data;
+            if (parsed && parsed.ts && (Date.now() - parsed.ts < 2 * 60 * 1000) && Array.isArray(parsed.data) && parsed.data.length > 0) {
+                newsCache = parsed.data.map(n => ({ ...n, title: sanitizeNewsTitle(n.title) }));
+                _newsHydratedFromLs = true;
+                _newsFreshLoaded = false;
                 // Render important news from cache (non-blocking, instant)
                 renderImportantNewsFromCache();
             }
@@ -16093,6 +16353,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // If user is on the forex tab, re-render it
                 if (currentMarketTab === 'forex') renderMarket();
             }).catch(() => {});
+            // P3-H.33-B3b: Bounded post-bootstrap news auth retry using _authTransitionEpoch
+            if (typeof loadNews === 'function') {
+                loadNews(false, false, { retryAfterAuth: true, authEpoch }).then(() => {
+                    if (typeof renderImportantNewsFromCache === 'function') {
+                        renderImportantNewsFromCache();
+                    }
+                }).catch(() => {});
+            }
         }
         if (!_maintenanceBlocked) {
             // P0 FIX: Mission loading was gated on _joinLockShown which is
@@ -16330,6 +16598,7 @@ window.shareNewsTo = shareNewsTo;
 window.openNewsSearch = openNewsSearch;
 window.closeNewsSearch = closeNewsSearch;
 window.onNewsSearchInput = onNewsSearchInput;
+window.openNewsSearchResult = openNewsSearchResult;
 window.niGoToSlide = niGoToSlide;
 window.openReminderSheet = openReminderSheet;
 window.closeReminderSheet = closeReminderSheet;
