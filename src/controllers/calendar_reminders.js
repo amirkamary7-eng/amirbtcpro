@@ -40,7 +40,7 @@ export function createCalendarReminderHandlers(deps) {
       return jsonResponse(buildBodyFieldValidationError('body', 'type_error', 'Input should be a valid object', payload ?? null), { status: 422 }, env);
     }
 
-    const eventKey = String(payload.event_key || '').slice(0, 255);
+    const eventKey = String(payload.event_key || '').trim().slice(0, 255);
     if (!eventKey) {
       return jsonResponse(buildBodyFieldValidationError('event_key', 'string_too_short', 'event_key is required', payload.event_key), { status: 422 }, env);
     }
@@ -50,8 +50,12 @@ export function createCalendarReminderHandlers(deps) {
       return jsonResponse(buildBodyFieldValidationError('lead_minutes', 'value_error', 'lead_minutes must be 15, 60, or 1440', payload.lead_minutes), { status: 422 }, env);
     }
 
-    if (!payload.event_timestamp) {
-      return jsonResponse(buildBodyFieldValidationError('event_timestamp', 'missing', 'event_timestamp is required', null), { status: 422 }, env);
+    if (!payload.event_timestamp || (typeof payload.event_timestamp !== 'string' && typeof payload.event_timestamp !== 'number')) {
+      return jsonResponse(buildBodyFieldValidationError('event_timestamp', 'missing', 'event_timestamp is required', payload.event_timestamp ?? null), { status: 422 }, env);
+    }
+    const parsedTimestamp = new Date(payload.event_timestamp);
+    if (Number.isNaN(parsedTimestamp.getTime())) {
+      return jsonResponse(buildBodyFieldValidationError('event_timestamp', 'value_error', 'event_timestamp must be a valid date/timestamp', payload.event_timestamp), { status: 422 }, env);
     }
 
     try {
@@ -60,7 +64,7 @@ export function createCalendarReminderHandlers(deps) {
         event_key: eventKey,
         event_title: String(payload.event_title || '').slice(0, 256),
         event_country: String(payload.event_country || '').slice(0, 16),
-        event_timestamp: payload.event_timestamp,
+        event_timestamp: parsedTimestamp.toISOString(),
         lead_minutes: leadMinutes,
       });
       return jsonResponse({ status: 'success', reminder }, {}, env);
@@ -102,9 +106,19 @@ export function createCalendarReminderHandlers(deps) {
       return jsonResponse({ status: 'error', message: 'Database not configured' }, { status: 503 }, env);
     }
 
+    let decodedKey;
+    try {
+      decodedKey = decodeURIComponent(String(eventKey ?? '')).trim().slice(0, 255);
+    } catch {
+      return jsonResponse({ status: 'error', message: 'Invalid event key encoding' }, { status: 400 }, env);
+    }
+    if (!decodedKey) {
+      return jsonResponse({ status: 'error', message: 'event_key is required' }, { status: 400 }, env);
+    }
+
     try {
       await calendarReminderRepo.ensureSchema(env);
-      const deleted = await calendarReminderRepo.remove(env, authResult.user.id, decodeURIComponent(eventKey));
+      const deleted = await calendarReminderRepo.remove(env, authResult.user.id, decodedKey);
       if (!deleted) {
         return jsonResponse({ status: 'error', message: 'Reminder not found' }, { status: 404 }, env);
       }

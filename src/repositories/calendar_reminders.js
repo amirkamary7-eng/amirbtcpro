@@ -77,7 +77,7 @@ export function createCalendarReminderRepository(deps) {
        RETURNING id, user_id, event_key, event_title, event_country, event_timestamp, lead_minutes, fired_at, created_at`,
       [
         String(userId),
-        String(reminder.event_key || '').slice(0, 255),
+        String(reminder.event_key || '').trim().slice(0, 255),
         String(reminder.event_title || '').slice(0, 256),
         String(reminder.event_country || '').slice(0, 16),
         reminder.event_timestamp ? new Date(reminder.event_timestamp).toISOString() : null,
@@ -92,10 +92,12 @@ export function createCalendarReminderRepository(deps) {
    * Returns true if a row was deleted.
    */
   async function remove(env, userId, eventKey) {
+    const normalizedKey = String(eventKey || '').trim().slice(0, 255);
+    if (!normalizedKey) return false;
     const result = await queryDb(
       env,
       `DELETE FROM calendar_reminders WHERE user_id = $1 AND event_key = $2 RETURNING id`,
-      [String(userId), String(eventKey)],
+      [String(userId), normalizedKey],
     );
     return result.rows.length > 0;
   }
