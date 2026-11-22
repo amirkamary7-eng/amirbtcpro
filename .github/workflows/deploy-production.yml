@@ -1,39 +1,31 @@
-# Production deploy workflow (trigger after production_branch config update)
-# Triggers on push to main (auto-deploys after tests pass) AND workflow_dispatch (manual).
+# Production deploy workflow (manual-only dispatch; automatic push deploy disabled).
+# Triggers ONLY on workflow_dispatch (manual), always gated by npm test.
 # Deploys BOTH the Cloudflare Worker (production env) and Cloudflare Pages.
 #
 # The CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are already
 # configured in GitHub and verified working (staging deploys authenticate
 # successfully).
 #
-# Note: The staging workflow (deploy-staging.yml) handles staging. This
-# workflow handles production. Both run in parallel on push to main.
+# Note: The staging workflow (deploy-staging.yml) handles automatic staging
+# deploys on push to main. Production deploys never run automatically on push.
 #
-# SEC-09 FIX (Phase 20):
+# SEC-09 & H-2 FIX:
+#   * Manual-only trigger: automatic push-to-main deploy removed; only bare
+#     workflow_dispatch triggers production deploys.
+#   * GitHub Environment protection wiring: production migration and deploy
+#     jobs declare `environment: production` so GitHub Environment required
+#     reviewers and branch restrictions apply when configured in GitHub UI.
 #   * permissions: contents: read — the workflow only needs to check out the
 #     repo; deploys authenticate with CLOUDFLARE_* secrets, not GITHUB_TOKEN.
-#     Previously NO permissions block existed, so the token inherited the
-#     repo/org default (potentially read/write).
-#   * the workflow_dispatch `skip_tests` input was REMOVED: it allowed a
-#     manual dispatch to deploy production with the test job fully skipped.
-#     Usage audit (read-only GitHub API, Phase 20): 0 of 651 production
-#     workflow runs ever used workflow_dispatch — the hatch was dead code.
-#     Manual dispatch remains available; tests now ALWAYS run first.
-#   * owner-side hardening (branch protection on main, GitHub Environment
-#     protection/approvals on a `Production` environment, GITHUB_TOKEN
-#     default-permissions repo setting) is documented in
-#     docs/DEPLOY_SECURITY.md — those CANNOT be set from workflow YAML.
+#   * the workflow_dispatch `skip_tests` input was REMOVED: manual dispatch
+#     always runs the full test suite before any migration or deploy.
+#   * owner-side hardening (branch protection on main, Required reviewers &
+#     main-only deployment branch policy on `production` environment,
+#     GITHUB_TOKEN default-permissions) is documented in docs/DEPLOY_SECURITY.md.
 
 name: Deploy Production
 
 on:
-  push:
-    branches: main
-    paths-ignore:
-      - "*.md"
-      - "docs/**"
-      - ".gitignore"
-      - "qa-screenshots/**"
   workflow_dispatch:
 
 permissions:
@@ -74,6 +66,7 @@ jobs:
   migrate-db:
     name: Migrate Database (Production)
     needs: test
+    environment: production
     # SEC-09: strict gate — previously `if: always() && (skip_tests=='true' ||
     # needs.test.result=='success')`; on push events (the only trigger ever
     # used — 0 dispatch runs in 651-run history) the condition always
@@ -202,6 +195,7 @@ jobs:
   deploy-worker:
     name: Deploy Worker (Production)
     needs: [test, migrate-db]
+    environment: production
     # Both test AND migrate-db must succeed (strict needs-chain — the
     # skip_tests bypass arm was removed; see the SEC-09 note at the top).
     # If migrate-db fails, deploy-worker is BLOCKED.
@@ -222,6 +216,7 @@ jobs:
   deploy-pages:
     name: Deploy Pages (Production)
     needs: [test, migrate-db]
+    environment: production
     # Same gate as deploy-worker: strict needs-chain (test AND migrate-db
     # must both succeed; the skip_tests bypass arm was removed).
     runs-on: ubuntu-latest
@@ -234,6 +229,9 @@ jobs:
         run: npm ci
       - name: Build Pages dist
         run: node scripts/prepare-pages.mjs
+        env:
+          PAGES_DEPLOY_TARGET: production
+          WORKER_API_URL: https://amir-btc-assistant-api-production.amirkamari9939.workers.dev
       - name: Deploy Pages to Production
         # ROOT CAUSE: The Cloudflare Pages project's "production branch" setting
         # (configured in the dashboard) is NOT 'main'. When wrangler deploys with

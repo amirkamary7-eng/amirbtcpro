@@ -18,7 +18,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, '..');
-const outputDir = path.join(projectRoot, 'webapp', 'pages-dist');
+const outputDir = process.env.PAGES_OUTPUT_DIR ? path.resolve(projectRoot, process.env.PAGES_OUTPUT_DIR) : path.join(projectRoot, 'webapp', 'pages-dist');
 
 const hashedFiles = [
   'shared-utils.js',
@@ -375,7 +375,7 @@ async function main() {
   const pagesConfig = getValidatedBuildConfig();
   const buildId = generateBuildId();
   console.log(`Build ID: ${buildId}`);
-  console.log(`Build mode: ${pagesConfig.mode} (Telegram App ID: ${pagesConfig.telegramAppId})`);
+  console.log(`Build target: ${pagesConfig.deployTarget}, mode: ${pagesConfig.mode} (Telegram App ID: ${pagesConfig.telegramAppId || 'none'})`);
   console.log('Preparing Pages build output...');
 
   await ensureCleanOutput();
@@ -431,6 +431,13 @@ async function main() {
   await writeVersionJson(buildId);
 
   await writeHeadersFile(pagesConfig);
+
+  await writeFile(
+    path.join(outputDir, '_routes.json'),
+    JSON.stringify({ version: 1, include: ['/api/*'], exclude: [] }, null, 2) + '\n',
+    'utf8',
+  );
+  console.log('  _routes.json written (include: ["/api/*"])');
 
   console.log(`\n✅ Pages build complete: ${outputDir}`);
   console.log(`   Build ID: ${buildId}`);
