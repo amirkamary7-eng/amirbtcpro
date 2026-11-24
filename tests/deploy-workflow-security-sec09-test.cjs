@@ -20,9 +20,13 @@
  *   * skip_tests input removed; all job gates are strict needs-chains
  *     (push-event semantics proven identical: skip_tests is empty on push,
  *     so the old conditions always reduced to needs.*.result == 'success').
- *   * DEPLOY_SECURITY.md rewritten to match reality + a manual owner
- *     hardening runbook (branch protection, environment protection, token
- *     default-permissions) — explicitly NOT claimed to be already protected.
+ *   * H-2 hardening: deploy-production.yml automatic push-to-main trigger
+ *     removed (manual bare workflow_dispatch only), and GitHub Environment
+ *     wiring added (`environment: production` on migrate-db / deploy-worker /
+ *     deploy-pages; `environment: staging` on deploy-staging).
+ *   * DEPLOY_SECURITY.md kept aligned with reality + a manual owner
+ *     hardening runbook (branch protection, environment protection rules,
+ *     token default-permissions) — explicitly NOT claimed UI-protected.
  *
  * NOTE ON YAML VALIDATION: no YAML parser exists in the dependency tree, so
  * this file uses structural text assertions (same precedent as
@@ -143,24 +147,34 @@ test('SEC09-Y7: needs-chain is strict (test -> migrate-db -> deploys -> verify)'
 // SECTION 3 — Triggers, pinning, deploy surface unchanged
 // ═══════════════════════════════════════════════════════════════════════════
 
-test('SEC09-Y8: production triggers are push to main only + bare workflow_dispatch (no inputs)', () => {
+test('SEC09-Y8: production trigger is manual bare workflow_dispatch only (no push) + environment: production', () => {
   const onBlock = PROD.split('jobs:')[0];
-  assert.ok(/push:/.test(onBlock), 'push trigger must exist');
-  assert.ok(/branches:\s*main\s*$/m.test(onBlock) || /branches:\s*\n\s*- main\s*$/m.test(onBlock),
-    'push trigger must target main only (flow or block style)');
-  assert.ok(!/branches:\s*\*/.test(onBlock) && !/branches:\s*\[/.test(onBlock),
-    'push trigger must not use wildcards or multi-branch lists');
-  const dispatchMatch = onBlock.match(/workflow_dispatch:\s*(\n\s+\S.*)?/);
-  assert.ok(dispatchMatch, 'workflow_dispatch must exist (manual dispatch preserved)');
-  assert.ok(!dispatchMatch[1], 'workflow_dispatch must have NO inputs (skip_tests removed)');
+  const onCodeLines = codeLines(onBlock);
+  assert.ok(!onCodeLines.some((l) => /^\s*push\s*:/.test(l)),
+    'deploy-production.yml must NOT auto-deploy on push (H-2 manual-only production gate)');
+  const dispatchIdx = onCodeLines.findIndex((l) => /^\s*workflow_dispatch:\s*$/.test(l));
+  assert.ok(dispatchIdx > -1, 'workflow_dispatch must exist (manual dispatch required)');
+  const afterDispatch = onCodeLines[dispatchIdx + 1] || '';
+  assert.ok(!/^\s{4,}\S/.test(afterDispatch),
+    'workflow_dispatch must have NO inputs (skip_tests removed)');
+  assert.ok(!/^    environment:/m.test(jobBlock(PROD, 'test')),
+    'test job must run immediately without waiting on environment approval');
+  for (const jobName of ['migrate-db', 'deploy-worker', 'deploy-pages']) {
+    assert.match(jobBlock(PROD, jobName), /^    environment:\s*production\s*$/m,
+      `production job ${jobName} must declare environment: production`);
+  }
 });
 
-test('SEC09-Y9: staging trigger is push to main only (no manual dispatch)', () => {
-  const onBlock = STG.split('jobs:')[0];
-  assert.ok(/push:/.test(onBlock), 'push trigger must exist');
-  assert.ok(/branches:\s*main\s*$/m.test(onBlock) || /branches:\s*\n\s*- main\s*$/m.test(onBlock),
+test('SEC09-Y9: staging trigger is push to main only (no manual dispatch) + environment: staging', () => {
+  const onCode = codeLines(STG.split('jobs:')[0]).join('\n');
+  assert.ok(/push:/.test(onCode), 'push trigger must exist');
+  assert.ok(/branches:\s*main\s*$/m.test(onCode) || /branches:\s*\n\s*- main\s*$/m.test(onCode),
     'push trigger must target main only (flow or block style)');
-  assert.ok(!/workflow_dispatch/.test(onBlock), 'staging must not add manual dispatch');
+  assert.ok(!/workflow_dispatch/.test(onCode), 'staging must not add manual dispatch');
+  assert.ok(!/^    environment:/m.test(jobBlock(STG, 'test')),
+    'staging test job must not require an environment gate');
+  assert.match(jobBlock(STG, 'deploy-staging'), /^    environment:\s*staging\s*$/m,
+    'deploy-staging job must declare environment: staging');
 });
 
 test('SEC09-Y10: every `uses:` action is pinned to a full commit SHA', () => {
@@ -218,13 +232,15 @@ test('SEC09-D1: the doc no longer claims production is manual-only / Actions dep
   }
 });
 
-test('SEC09-D2: the doc documents the real production pipeline + the SEC-09 changes', () => {
+test('SEC09-D2: the doc documents the real production pipeline + SEC-09 & H-2 hardening', () => {
   assert.ok(DEPLOY_DOC.includes('deploy-production.yml'), 'must reference deploy-production.yml');
   assert.ok(DEPLOY_DOC.includes('workflow_dispatch'), 'must document the manual dispatch path');
   assert.ok(DEPLOY_DOC.includes('contents: read'), 'must document the permissions restriction');
   assert.ok(DEPLOY_DOC.includes('skip_tests'), 'must document the skip_tests removal');
   assert.ok(DEPLOY_DOC.includes('migrate-db'), 'must document the production migration job');
   assert.ok(DEPLOY_DOC.includes('SUPABASE_DATABASE_URL'), 'must document the DB secret');
+  assert.ok(DEPLOY_DOC.includes('environment: production'), 'must document production environment wiring');
+  assert.ok(DEPLOY_DOC.includes('environment: staging'), 'must document staging environment wiring');
 });
 
 test('SEC09-D3: the doc explicitly reports owner-manual protections as NOT yet enabled (no false safety)', () => {

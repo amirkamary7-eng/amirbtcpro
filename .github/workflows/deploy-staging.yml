@@ -1,7 +1,7 @@
 # Staging-only deploy workflow.
-# Production deploys are handled by deploy-production.yml (push to main,
-# test-gated; manual dispatch also available — always test-gated after the
-# SEC-09 fix). See docs/DEPLOY_SECURITY.md for the full deploy policy.
+# Production deploys are handled separately by deploy-production.yml (manual
+# dispatch only, test-gated, environment: production). See
+# docs/DEPLOY_SECURITY.md for the full deploy policy.
 
 name: Deploy Staging
 
@@ -41,6 +41,7 @@ jobs:
   deploy-staging:
     name: Deploy Worker (Staging Only)
     needs: test
+    environment: staging
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

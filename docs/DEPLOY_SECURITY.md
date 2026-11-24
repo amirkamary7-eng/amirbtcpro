@@ -4,17 +4,14 @@
 
 ---
 
-## ۰. وضعیت واقعی (SEC-09 FIX — Phase 20)
+## ۰. وضعیت واقعی (SEC-09 + H-2)
 
-این سند قبلاً با رفتار واقعی workflowها تناقض داشت (ادعای «production فقط دستی»
-در حالی که `deploy-production.yml` از ابتدا روی push به main به‌صورت خودکار
-دیپلوی می‌کرد). از Phase 20 این سند با رفتار واقعی هماهنگ شده است.
+در Phase 20 (SEC-09) دسترسی `GITHUB_TOKEN` به `contents: read` محدود شد و ورودی `skip_tests` حذف گردید. در اصلاحیه **H-2** (Pre-Staging Safety) دو تغییر زیر در workflowها اعمال شد:
 
-**نکته مهم درباره GitHub Environment:** در زمان نگارش، محیط‌های `Production` و
-`staging` در مخزن **وجود دارند اما هیچ Protection Rule (تأییدیه/محدودیت
-branch) روی آن‌ها فعال نیست** و workflowها فعلاً به هیچ Environmentای reference
-نمی‌دهند. افزودن `environment:` به jobها بدون فعال‌سازی Protection از سمت مالک،
-«محافظت» ایجاد نمی‌کند — فقط پس از تنظیم دستی Protection معنا پیدا می‌کند.
+1. **Production فقط دستی (`workflow_dispatch`):** تریگر خودکار `push: main` از `.github/workflows/deploy-production.yml` حذف شد تا هیچ push یا merge روی `main` به‌طور خودکار به production دیپلوی نشود.
+2. **اتصال GitHub Environments در YAML:** jobهای `migrate-db`، `deploy-worker` و `deploy-pages` در `deploy-production.yml` دارای `environment: production` هستند و job `deploy-staging` در `deploy-staging.yml` دارای `environment: staging` است.
+
+**نکته مهم درباره GitHub Environment (تنظیم دستی مالک):** با وجود تعریف `environment: production` و `environment: staging` در YAML، قانون‌های حفاظتی داخل GitHub UI (مانند Required reviewers و محدودیت branch روی `main`) از طریق کد قابل اعمال نیستند و **در مخزن هنوز فعال نیست** (یا فعلاً خاموش هستند) تا زمانی که مالک در GitHub Settings آن‌ها را فعال کند.
 
 ---
 
@@ -23,6 +20,8 @@ branch) روی آن‌ها فعال نیست** و workflowها فعلاً به �
 | قانون | توضیح | وضعیت |
 |--------|--------|--------|
 | **تست اجباری** | بدون pass شدن `npm test` هیچ deployای (staging یا production) انجام نمی‌شود | ✅ در هر دو workflow به‌صورت strict needs-chain |
+| **production فقط با trigger دستی** | `deploy-production.yml` فقط روی `workflow_dispatch` اجرا می‌شود (بدون auto-deploy روی push) | ✅ H-2 |
+| **Environment wiring** | `environment: production` روی `migrate-db` / `deploy-worker` / `deploy-pages` و `environment: staging` روی `deploy-staging` | ✅ H-2 (Protection Ruleهای UI نیازمند تنظیم مالک) |
 | **سطح دسترسی توکن** | هر دو workflow با `permissions: contents: read` اجرا می‌شوند (least-privilege GITHUB_TOKEN) | ✅ Phase 20 (SEC-09) |
 | **بدون عبور از تست** | ورودی `skip_tests` از workflow حذف شد (۰ استفاده در ۶۵۱ اجرای تاریخچه — API-verified)؛ dispatch دستی هم همیشه تست را اجرا می‌کند | ✅ Phase 20 (SEC-09) |
 | **main محافظت‌شده** | direct push ممنوع، فقط از طریق PR | ⚠️ **فعال نیست** — نیازمند تنظیم دستی (بخش ۵) |
@@ -33,22 +32,20 @@ branch) روی آن‌ها فعال نیست** و workflowها فعلاً به �
 
 ```
 GitHub push → main (فایل‌های non-doc)
-    │
-    ├── Deploy Staging workflow
-    │       ├── npm test ──→ FAIL → stops here
-    │       └── npm test ──→ PASS → wrangler deploy --env staging
-    │                                 └── amir-btc-assistant-api-staging (خودکار)
-    │
-    └── Deploy Production workflow (parallel)
+    └── Deploy Staging workflow (.github/workflows/deploy-staging.yml)
             ├── npm test ──→ FAIL → stops here
-            ├── migrate-db (psql -f scripts/00-migrate.sql روی SUPABASE_DATABASE_URL
-            │               + بررسی‌های idempotency و schema) ──→ FAIL → deployها BLOCK
-            ├── deploy-worker ──→ wrangler deploy --env production
-            ├── deploy-pages  ──→ wrangler pages deploy + rollout promote
-            └── verify ──→ probingهای http روی Worker/Pages production
+            └── npm test ──→ PASS → deploy-staging (environment: staging)
+                                      └── wrangler deploy --env staging
+                                            └── amir-btc-assistant-api-staging (خودکار)
 
-workflow_dispatch (دستی، فقط Deploy Production)
-    └── همان زنجیره؛ تست همیشه اجرا می‌شود (skip_tests حذف شده)
+workflow_dispatch (فقط دستی — .github/workflows/deploy-production.yml)
+    ├── npm test ──→ FAIL → stops here
+    ├── migrate-db (environment: production; psql -f scripts/00-migrate.sql روی SUPABASE_DATABASE_URL
+    │               + بررسی‌های idempotency و schema) ──→ FAIL → deployها BLOCK
+    ├── deploy-worker (environment: production) ──→ wrangler deploy --env production
+    ├── deploy-pages  (environment: production; PAGES_DEPLOY_TARGET=production + WORKER_API_URL)
+    │                  ──→ wrangler pages deploy + rollout promote
+    └── verify ──→ probingهای http روی Worker/Pages production
 
 Local (فقط توسط اپراتور)
     └── npm run cf:deploy:production (هشدار تعاملی + تأیید)
@@ -58,8 +55,9 @@ Local (فقط توسط اپراتور)
 
 | | Deploy Staging | Deploy Production |
 |---|---|---|
-| Trigger | push به main (non-doc) + — | push به main (non-doc) + workflow_dispatch |
-| تست | `npm test` (gate) | `npm test` (gate) |
+| Trigger | push به main (non-doc)، بدون workflow_dispatch | **فقط `workflow_dispatch` (دستی، بدون push)** |
+| GitHub Environment | `environment: staging` (روی `deploy-staging`) | `environment: production` (روی `migrate-db`, `deploy-worker`, `deploy-pages`) |
+| تست | `npm test` (gate) | `npm test` (gate، بدون `environment:` تا سریع fail شود) |
 | Migration DB | ندارد | `scripts/00-migrate.sql` (idempotent، ۲بار اجرا: atomic + idempotency test) |
 | خروجی | Worker staging | Worker production + Pages production + verify probes |
 | Secrets | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | همان‌ها + `SUPABASE_DATABASE_URL` |
@@ -71,7 +69,8 @@ Local (فقط توسط اپراتور)
 
 فایل‌ها: `.github/workflows/deploy-staging.yml` و `.github/workflows/deploy-production.yml`
 
-- **توسط:** push به main (فایل‌های non-doc) — production از طریق workflow_dispatch هم قابل اجراست
+- **Staging trigger:** push به `main` (فایل‌های non-doc)؛ بدون `workflow_dispatch`؛ deploy با `environment: staging`
+- **Production trigger:** فقط `workflow_dispatch` (بدون push خودکار به `main`)؛ jobهای `migrate-db`، `deploy-worker` و `deploy-pages` با `environment: production`
 - **مرحله ۱:** `npm test` — اگر fail شود، هیچ deployای انجام نمی‌شود
 - **مرحله ۲ (فقط production):** migrate-db → deploy-worker و deploy-pages → verify
 - **permissions:** `contents: read` (هر دو workflow، Phase 20)
@@ -104,23 +103,17 @@ GitHub UI تنظیم شوند. تا پیش از فعال‌سازی، وضعیت
    - [ ] Require a pull request before merging (approvals: 1)
    - [ ] Require status checks: `Run Worker Tests`
    - [ ] Do not allow force pushes / deletions
-2. **GitHub Environment protection** — محیط‌های `Production`/`staging` موجود
-   اما **بدون Protection Rule** هستند. برای تأییدیه قبل از deploy:
-   Settings → Environments → `Production` → Required reviewers + deployment
-   branch policy (فقط `main`). سپس در workflow به jobهای deploy اضافه شود:
-   ```yaml
-   deploy-worker:
-     environment: Production   # پس از فعال‌سازی Protection معنا پیدا می‌کند
-   ```
-   تا Protection فعال نشده باشد، این خط «محافظت» ایجاد نمی‌کند — فقط history
-   می‌سازد؛ به همین دلیل در Phase 20 به workflow اضافه نشد.
+2. **GitHub Environment Protection Rules** — workflowها از نظر YAML به `environment: production` و `environment: staging` متصل شده‌اند، اما **قوانین Protection در GitHub UI در زمان نگارش فعال نیست**:
+   Settings → Environments → `production` (و `staging`):
+   - [ ] Required reviewers (تأیید دستی انسان پیش از اجرای `migrate-db` و deployهای production)
+   - [ ] Deployment branches: محدود به `Selected branches` → فقط `main`
+   بدون فعال‌سازی این قوانین در GitHub UI، اعلان `environment:` به‌تنهایی جلوی اجرای دستی روی شاخه‌های دیگر یا بدون reviewer را نمی‌گیرد.
 3. **GITHUB_TOKEN default permissions** — تنظیم repo-level:
    Settings → Actions → General → Workflow permissions → **Read repository
    contents** (با وجود `permissions:` صریح در workflowها، این تنظیم برای
    workflowهای آینده safety-net است.)
 
 ---
-
 ## ۶. GitHub Secrets مورد نیاز
 
 در **Settings → Secrets and variables → Actions → Repository secrets:**
@@ -185,11 +178,13 @@ policyهای per-user نیازمند plumbing `SET LOCAL` در کل زنجیره
 
 | لایه | محافظت | وضعیت |
 |------|--------|--------|
+| Production trigger | فقط `workflow_dispatch` (push خودکار حذف شد) | ✅ H-2 |
 | GitHub Actions permissions | `contents: read` در هر دو workflow | ✅ Phase 20 |
 | GitHub Actions تست | strict needs-chain؛ skip_tests حذف | ✅ Phase 20 |
+| Environment YAML wiring | `environment: production` و `environment: staging` | ✅ H-2 |
 | Migration gate | deployها نیاز به موفقیت migrate-db دارند | ✅ |
 | Migration safety | static DDL guards + idempotency re-run در CI | ✅ |
 | Branch Protection | main نیاز به PR + review + CI pass | ⚠️ **باید دستی تنظیم شود (فعلاً خاموش)** |
-| Environment Protection | تأییدیه قبل از deploy production | ⚠️ **باید دستی تنظیم شود (فعلاً خاموش)** |
+| Environment Protection UI | Required reviewers + main-only branch policy در GitHub UI | ⚠️ **باید دستی تنظیم شود (فعلاً خاموش)** |
 | GitHub Secrets | API Token محدود؛ SUPABASE URL هرگز در log نیست | ✅ (scope توکن قابل‌تأیید از داشبورد نیست) |
 | DB least-privilege | 01-revoke دستی + F-02 در 00-migrate | ⚠️ اجرای 01-revoke روی live نیازمند تأیید مالک |
