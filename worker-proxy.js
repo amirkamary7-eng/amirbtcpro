@@ -57,6 +57,8 @@ import { createMembershipRepository } from './src/repositories/membership.js';
 import { createMembershipHandlers } from './src/controllers/membership.js';
 import { createMembershipAuthority } from './src/services/membership_authority.js';
 import { ENTITLEMENT_CONFIG, getMissionRewardAmount, getReferralRewardAmount, getDailyClaimAmount } from './src/services/entitlement_config.js';
+// H-3 FIX: Explicit environment identity validation & isolation (APP_ENV / BOT_USERNAME / WEBAPP_URL).
+import { resolveBotUsername, resolveValidatedWebAppUrl } from './src/config/env-identity.js';
 
 // ── N13 FIX: unified entitlement injection object ──────────────────────────
 // ENTITLEMENT_CONFIG is DATA-ONLY (frozen config object). The reward helpers
@@ -1560,19 +1562,22 @@ function resolveRequiredChannel(env) {
 }
 
 function resolveWebAppUrl(env, { cacheBust = true } = {}) {
-  // WEBAPP_URL must be set as a secret (wrangler secret put WEBAPP_URL --env production)
-  // to the Cloudflare Pages domain, e.g. https://ebac5d41.amir-btc-assistant-pages.pages.dev
-  const baseUrl = String(env.WEBAPP_URL || '').trim();
+  // H-3 FIX: Validate WEBAPP_URL against APP_ENV so staging/development never
+  // fall back to or emit Production URLs, and invalid/missing values fail closed.
+  if (typeof resolveValidatedWebAppUrl === 'function') {
+    return resolveValidatedWebAppUrl(env, { cacheBust });
+  }
+  // Isolated sandbox fallback used only by extractFn unit tests without imports.
+  const baseUrl = String(env?.WEBAPP_URL || '').trim();
   if (!baseUrl || !cacheBust) return baseUrl;
-
-  // Append daily cache-busting param to prevent Telegram WebView from serving stale HTML.
-  // Telegram WebView caches aggressively by URL — a static URL = cached page.
-  // Changes daily, so every deploy is guaranteed to reach users within 24h.
-  // The inline version-check script in index.html handles sub-daily updates.
-  const dayStamp = Math.floor(Date.now() / 86400000).toString(36);
-  const url = new URL(baseUrl);
-  url.searchParams.set('_v', dayStamp);
-  return url.toString();
+  try {
+    const dayStamp = Math.floor(Date.now() / 86400000).toString(36);
+    const url = new URL(baseUrl);
+    url.searchParams.set('_v', dayStamp);
+    return url.toString();
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -1763,7 +1768,7 @@ function buildStartReplyPayload(env, chatId, isMember, startParam) {
 
   // Build WebApp URL with startapp parameter if referral is present
   let webAppUrl = resolveWebAppUrl(env);
-  if (startParam) {
+  if (startParam && webAppUrl) {
     const url = new URL(webAppUrl);
     url.searchParams.set('startapp', startParam);
     webAppUrl = url.toString();
@@ -4002,7 +4007,8 @@ function handleHealth(env) {
     // [START-E2E] Added for /start diagnostics — booleans only, no values exposed.
     // If webapp_url_set=false, the /start MEMBER reply has an empty web_app url
     // → Telegram rejects sendMessage with 400 → user sees nothing.
-    webapp_url_set: Boolean(env.WEBAPP_URL && String(env.WEBAPP_URL).trim()),
+    // H-3 FIX: reflects validated WEBAPP_URL for the active APP_ENV (fail-closed).
+    webapp_url_set: Boolean(webAppUrl),
     // If required_channel is the default 'amir_btc_2024', the channel may not be
     // configured for this deployment (getChatMember will fail → user treated as non-member).
     required_channel_set: Boolean(resolveRequiredChannel(env) && resolveRequiredChannel(env) !== 'amir_btc_2024'),
@@ -4142,6 +4148,7 @@ const {
   isDatabaseConfigured,
   normalizeOptionalString,
   resolveWebAppUrl,
+  resolveBotUsername,
   safeError,
   getMissionRewardAmount,
   economyService,
@@ -4437,6 +4444,8 @@ const userHandlers = createUserHandlers({
   // MISSION-ABUSE FIX: auto-fire daily_login mission on bootstrap.
   // walletHandlers is created above (line ~6809) so it's in scope here.
   fireDailyLoginMission: (...args) => walletHandlers.fireDailyLoginMission(...args),
+  // H-3 FIX: validated BOT_USERNAME resolver (prevents cross-env Production bot leakage).
+  resolveBotUsername,
 });
 const notifyHandlers = createNotifyHandlers({
   jsonResponse,
@@ -5268,7 +5277,7 @@ async function handleTelegramWebhook(request, env) {
         const pendingRef = (env.JOIN_CACHE && typeof env.JOIN_CACHE.get === 'function')
           ? await env.JOIN_CACHE.get(`pending_ref:${userId}`)
           : null;
-        if (pendingRef) {
+        if (pendingRef && callbackWebAppUrl) {
           const url = new URL(callbackWebAppUrl);
           url.searchParams.set('startapp', pendingRef);
           callbackWebAppUrl = url.toString();
@@ -7540,7 +7549,7 @@ export default {
           server_time: new Date().toISOString(),
           config: {
             bot_configured: isBotConfigured(env),
-            webapp_url_set: Boolean(env.WEBAPP_URL && String(env.WEBAPP_URL).trim()),
+            webapp_url_set: Boolean(resolveWebAppUrl(env, { cacheBust: false })),
             required_channel_set: Boolean(resolveRequiredChannel(env) && resolveRequiredChannel(env) !== 'amir_btc_2024'),
             webhook_secret_set: Boolean(env.TELEGRAM_WEBHOOK_SECRET),
           },

@@ -49,6 +49,7 @@ export function createReferralRewardsService({
   isDatabaseConfigured,
   normalizeOptionalString,
   resolveWebAppUrl,
+  resolveBotUsername,
   safeError,
   getMissionRewardAmount,
   economyService,
@@ -203,9 +204,13 @@ async function creditReferralWithReward(env, inviterId, referralId, inviteeId, a
   if (notificationService && result && !result.idempotent) {
     try {
       const newBalance = result.newBalance || 0;
-      const botUsername = String(env.BOT_USERNAME || '');
+      const botUsername = typeof resolveBotUsername === 'function'
+        ? resolveBotUsername(env)
+        : String(env?.BOT_USERNAME || '').trim().replace(/^@+/, '');
       const webAppUrl = resolveWebAppUrl(env);
-      const referralCenterUrl = webAppUrl ? `${webAppUrl}?startapp=referral_center` : null;
+      const referralCenterUrl = webAppUrl
+        ? `${webAppUrl}${webAppUrl.includes('?') ? '&' : '?'}startapp=referral_center`
+        : null;
       const myReferralLink = botUsername ? `https://t.me/${botUsername}?start=ref_${inviterId}` : null;
 
       // NT-005 fix (UX copy audit): unit unified to AB — the wallet, the
