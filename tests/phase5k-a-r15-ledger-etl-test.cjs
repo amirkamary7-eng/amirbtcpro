@@ -596,6 +596,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     previewLedgerEtlTransformation,
     assertLedgerEtlRowMatchesExisting,
     replayLedgerTransactionsEtl,
+    runAuthorizedLedgerEtlMigration,
     verifyLedgerEtlBalanceParity,
     verifyUserLedgerParity,
     validateCheckinMetadataStrict,
@@ -714,7 +715,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
 
     // Reverse/shuffle copy of canonicalSourceRows to prove replay sorting is strictly id ASC
     const reversedInput = [...canonicalSourceRows].reverse();
-    const replayRes = await replayLedgerTransactionsEtl(db, reversedInput);
+    const replayRes = await runAuthorizedLedgerEtlMigration(db, reversedInput);
 
     assert.strictEqual(replayRes.ok, true);
     assert.strictEqual(replayRes.totalRows, 345);
@@ -753,11 +754,11 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
   it("5. Identical rerun is safe: skips all 345 identical rows without firing triggers or changing balances", async () => {
     const db = createFreshInMemoryDb();
 
-    const firstRun = await replayLedgerTransactionsEtl(db, canonicalSourceRows);
+    const firstRun = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows);
     assert.strictEqual(firstRun.insertedCount, 345);
     assert.strictEqual(firstRun.skippedCount, 0);
 
-    const secondRun = await replayLedgerTransactionsEtl(db, canonicalSourceRows);
+    const secondRun = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows);
     assert.strictEqual(secondRun.ok, true);
     assert.strictEqual(secondRun.insertedCount, 0, "Identical rerun must insert 0 rows");
     assert.strictEqual(secondRun.skippedCount, 345, "Identical rerun must verify and skip all 345 rows");
@@ -770,14 +771,14 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
 
   it("6. Conflicting existing row with same ID causes a hard failure (never blindly uses INSERT OR IGNORE)", async () => {
     const db = createFreshInMemoryDb();
-    await replayLedgerTransactionsEtl(db, canonicalSourceRows);
+    await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows);
 
     // Tamper with a single field in the source batch for an already-persisted ID (e.g. id=19 or id=110)
     const conflictingAmountBatch = canonicalSourceRows.map((r) =>
       r.id === 110 ? { ...r, amount: 999 } : r
     );
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, conflictingAmountBatch),
+      async () => await runAuthorizedLedgerEtlMigration(db, conflictingAmountBatch),
       /ETL_IDEMPOTENCY_CONFLICT_MISMATCH \[tx id=110\]: field "amount" differs/
     );
 
@@ -785,7 +786,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
       r.id === 8 ? { ...r, user_id: "7489650456" } : r
     );
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, conflictingUserBatch),
+      async () => await runAuthorizedLedgerEtlMigration(db, conflictingUserBatch),
       /ETL_IDEMPOTENCY_CONFLICT_MISMATCH \[tx id=8\]: field "user_id" differs/
     );
 
@@ -793,7 +794,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
       r.id === 19 ? { ...r, metadata: { spin_id: 999, bonus_origin: "tampered" } } : r
     );
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, conflictingMetadataBatch),
+      async () => await runAuthorizedLedgerEtlMigration(db, conflictingMetadataBatch),
       /ETL_IDEMPOTENCY_CONFLICT_MISMATCH \[tx id=19\]: field "metadata" differs/
     );
 
@@ -801,7 +802,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
       r.id === 21 ? { ...r, description: "Tampered description" } : r
     );
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, conflictingDescBatch),
+      async () => await runAuthorizedLedgerEtlMigration(db, conflictingDescBatch),
       /ETL_IDEMPOTENCY_CONFLICT_MISMATCH \[tx id=21\]: field "description" differs/
     );
 
@@ -830,7 +831,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     // Now replaying row id=19 (which transforms to ref_id = 'bonus:wheel_831704732_2026-07-24_7') must fail on uq_token_tx_ref_id
     const singleRow19Batch = canonicalSourceRows.filter((r) => r.id === 19);
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, singleRow19Batch),
+      async () => await runAuthorizedLedgerEtlMigration(db, singleRow19Batch),
       /ETL_UNIQUE_CONSTRAINT_COLLISION \[tx id=19, ref_id="bonus:wheel_831704732_2026-07-24_7"\]/
     );
   });
@@ -841,7 +842,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     // First attempt: interrupt after 150 inserted rows
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
           interruptAfterInsertedCount: 150,
         }),
       /ETL_REPLAY_INTERRUPTED: Simulated interruption after 150 inserted rows/
@@ -852,7 +853,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
 
     // Resume from the beginning with no interruption:
     // First 150 rows are verified-and-skipped, remaining 195 rows are inserted
-    const resumeRes = await replayLedgerTransactionsEtl(db, canonicalSourceRows);
+    const resumeRes = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows);
     assert.strictEqual(resumeRes.ok, true);
     assert.strictEqual(resumeRes.skippedCount, 150, "Resume must verify and skip the 150 already-inserted rows");
     assert.strictEqual(resumeRes.insertedCount, 195, "Resume must insert the remaining 195 rows");
@@ -867,7 +868,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
 
   it("9. Existing daily-check-in validators and live check-in claims remain green alongside migrated daily_claim rows", async () => {
     const db = createFreshInMemoryDb();
-    await replayLedgerTransactionsEtl(db, canonicalSourceRows);
+    await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows);
 
     // Verify `daily_checkin` rows in the DB pass `validateCheckinMetadataStrict` and `reconstructStreakFromLedger`
     // while `daily_claim` rows remain isolated under `tx_type = 'daily_claim'`
@@ -978,10 +979,10 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     const db = createFreshInMemoryDb();
     const rowHigh = canonicalSourceRows.find((r) => r.id === 110); // user 831704732
     const rowLow = canonicalSourceRows.find((r) => r.id === 8); // user 831704732
-    await replayLedgerTransactionsEtl(db, [rowHigh]);
+    await runAuthorizedLedgerEtlMigration(db, [rowHigh]);
 
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, [rowLow, rowHigh]),
+      async () => await runAuthorizedLedgerEtlMigration(db, [rowLow, rowHigh]),
       /ETL_OUT_OF_ORDER_DB_STATE: Cannot insert tx id=8 for user_id="831704732" because higher tx id=110 already exists/
     );
   });
@@ -1045,7 +1046,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
       },
     ];
 
-    const res = await replayLedgerTransactionsEtl(db, validDebitBatch);
+    const res = await runAuthorizedLedgerEtlMigration(db, validDebitBatch);
     assert.strictEqual(res.ok, true);
     assert.strictEqual(res.insertedCount, 4);
     assert.strictEqual(res.transformedCount, 1); // id=30 daily_claim
@@ -1063,7 +1064,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     assert.strictEqual(Number(persisted[1].amount), -20);
     assert.strictEqual(Number(persisted[2].amount), -30);
 
-    const rerunRes = await replayLedgerTransactionsEtl(db, validDebitBatch);
+    const rerunRes = await runAuthorizedLedgerEtlMigration(db, validDebitBatch);
     assert.strictEqual(rerunRes.insertedCount, 0);
     assert.strictEqual(rerunRes.skippedCount, 4);
 
@@ -1086,7 +1087,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     ];
 
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, overdraftBatch),
+      async () => await runAuthorizedLedgerEtlMigration(db, overdraftBatch),
       /ETL_CONSTRAINT_FAILURE \[tx id=40\]:.*CHECK constraint failed: balance >= 0/
     );
 
@@ -1100,7 +1101,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     // (c) Negative debit as a user's very first transaction (0 - 10 = -10 < 0) must also fail hard
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, [
+        await runAuthorizedLedgerEtlMigration(db, [
           {
             id: 50,
             user_id: "900002",
@@ -1234,7 +1235,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     assert.strictEqual(sortedPreview.totalRows, 345);
 
     const db = createFreshInMemoryDb();
-    const sortedReplay = await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(0, 5), {
+    const sortedReplay = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows.slice(0, 5), {
       enforceInputSorted: true,
     });
     assert.strictEqual(sortedReplay.ok, true);
@@ -1254,7 +1255,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     const dbUnsorted = createFreshInMemoryDb();
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(dbUnsorted, swappedRows, {
+        await runAuthorizedLedgerEtlMigration(dbUnsorted, swappedRows, {
           enforceInputSorted: true,
         }),
       /ETL_INPUT_ORDER_VIOLATION: Source rows are not ordered by id ASC at index 1 \(id=1 after id=2\)/
@@ -1272,7 +1273,7 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     // Rows id=1..122 (with id=3 absent -> 121 rows) must be inserted; id=123 and higher must not be inserted yet.
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
           interruptBeforeTxId: 123,
         }),
       /ETL_REPLAY_INTERRUPTED: Simulated interruption before tx id=123 \(inserted=121, skipped=0\)/
@@ -1298,14 +1299,14 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     // Even if a retry hits the same interruptBeforeTxId=123 again, it verifies-and-skips the 121 rows and halts cleanly
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
           interruptBeforeTxId: 123,
         }),
       /ETL_REPLAY_INTERRUPTED: Simulated interruption before tx id=123 \(inserted=0, skipped=121\)/
     );
 
     // Now resume to completion without interruption
-    const resumeRes = await replayLedgerTransactionsEtl(db, canonicalSourceRows);
+    const resumeRes = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows);
     assert.strictEqual(resumeRes.ok, true);
     assert.strictEqual(resumeRes.skippedCount, 121, "Must verify and skip all 121 rows < 123");
     assert.strictEqual(resumeRes.insertedCount, 224, "Must insert row 123 and all remaining rows (224 rows)");
@@ -1321,5 +1322,63 @@ describe("Phase 5K-A-R15 — Ledger ETL Transformation & Idempotent Replay Verif
     assert.strictEqual(finalParity.totalBalance, 2280);
     assert.strictEqual(finalParity.totalSeq, 345);
   });
-});
 
+  it("15. [R33 Security Gate] Direct or forged calls to replayLedgerTransactionsEtl are strictly blocked (ETL_CAPABILITY_FORBIDDEN) with zero writes, while runAuthorizedLedgerEtlMigration succeeds", async () => {
+    const ledgerMod = await import("../tgcloud/lib/wallet-ledger.js");
+    assert.strictEqual(
+      Object.prototype.hasOwnProperty.call(ledgerMod, "INTERNAL_ETL_CAPABILITY"),
+      false,
+      "INTERNAL_ETL_CAPABILITY must remain module-private and unexported"
+    );
+
+    const db = createFreshInMemoryDb();
+    const unauthorizedOptions = [
+      undefined,
+      {},
+      { __capability: true },
+      { __capability: "INTERNAL_ETL_CAPABILITY" },
+      { __capability: Symbol("INTERNAL_ETL_CAPABILITY") },
+      { __capability: Symbol.for("INTERNAL_ETL_CAPABILITY") },
+    ];
+
+    for (const badOpt of unauthorizedOptions) {
+      await assert.rejects(
+        async () => await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(0, 3), badOpt),
+        /ETL_CAPABILITY_FORBIDDEN/
+      );
+    }
+
+    // Confirm zero SQLite writes occurred from any unauthorized attempt
+    const txAfterDenied = await db.get("SELECT COUNT(*) AS cnt FROM token_transactions");
+    const balAfterDenied = await db.get("SELECT COUNT(*) AS cnt FROM token_balances");
+    assert.strictEqual(Number(txAfterDenied.cnt), 0, "Denied ETL calls must write 0 rows to token_transactions");
+    assert.strictEqual(Number(balAfterDenied.cnt), 0, "Denied ETL calls must write 0 rows to token_balances");
+
+    // Confirm no tgcloud HTTP/RPC/bot entrypoint imports or exposes ETL runners
+    const exposedEntrypoints = [
+      "tgcloud/endpoints/rpc.js",
+      "tgcloud/endpoints/bootstrap.js",
+      "tgcloud/endpoints/ledger_snapshot.js",
+      "tgcloud/handlers/message.js",
+      "tgcloud/handlers/callback_query.js",
+      "tgcloud/lib/router.js",
+      "tgcloud/lib/core-endpoints.js",
+      "tgcloud/lib/bot-dispatcher.js",
+    ];
+    for (const rel of exposedEntrypoints) {
+      const src = fs.readFileSync(path.join(__dirname, "..", rel), "utf8");
+      assert.strictEqual(
+        /runAuthorizedLedgerEtlMigration|replayLedgerTransactionsEtl/.test(src),
+        false,
+        `Runtime module ${rel} must never import or expose ledger ETL runners`
+      );
+    }
+
+    // Positive path: legitimate authorized runner succeeds and updates ledger atomically
+    const okRes = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows.slice(0, 3));
+    assert.strictEqual(okRes.ok, true);
+    assert.strictEqual(okRes.insertedCount, 3);
+    const txAfterOk = await db.get("SELECT COUNT(*) AS cnt FROM token_transactions");
+    assert.strictEqual(Number(txAfterOk.cnt), 3);
+  });
+});

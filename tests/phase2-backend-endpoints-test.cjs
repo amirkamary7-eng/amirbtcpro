@@ -19,7 +19,10 @@ const path = require("path");
 const assert = require("assert");
 
 const APP_ID = process.env.TGCLOUD_APP_ID || "app8755978320";
-const RAW_TOKEN = process.env.TGCLOUD_TOKEN || "app8755978320:M3Kq5U0r0tWxEWGoJuFxzzNOIGzv1GlQ3GsS1ioubYg";
+const RAW_TOKEN = process.env.TGCLOUD_TOKEN || "";
+if (!RAW_TOKEN) {
+  throw new Error("TGCLOUD_TOKEN environment variable is required to run live Telegram Serverless cloud acceptance tests (fail-closed: no silent skip or fallback token)");
+}
 const PREFIX = "p2acc_";
 
 const TGCLOUD_DIR = path.resolve(__dirname, "../tgcloud");
@@ -34,6 +37,7 @@ function loadSources() {
     "s2s-queue.js",
     "migration-runner.js",
     "security-boundary.js",
+    "staging-config.js",
     "sql-adapter.js",
     "cloudflare-bridge.js",
     "core-endpoints.js",
