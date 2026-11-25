@@ -36,6 +36,8 @@ export function createUserHandlers(deps) {
     // (getMaxWatchlist()) can use the correct watchlist limit (7 vs 20) from
     // the very first render, without waiting for MembershipApp.loadCard().
     membershipAuthority,
+    // H-3 FIX: validated BOT_USERNAME resolver injected from worker-proxy.js.
+    resolveBotUsername,
   } = deps;
 
   /**
@@ -332,7 +334,7 @@ export function createUserHandlers(deps) {
       return jsonResponse({
         status: 'success',
         user: userRepo.normalizeRow(userRow || { telegram_id: userId, lang: 'fa', channel_joined: false }, watchlist),
-        watchlist, bot_username: String(env.BOT_USERNAME || ''), channel_joined: channelJoined, is_admin: isUserAdmin,
+        watchlist, bot_username: typeof resolveBotUsername === 'function' ? resolveBotUsername(env) : String(env.BOT_USERNAME || '').trim().replace(/^@+/, ''), channel_joined: channelJoined, is_admin: isUserAdmin,
         // Watchlist premium fix: frontend reads this to set MembershipApp cache
         // eagerly (no waiting for lazy loadCard() on profile open).
         is_premium: isPremiumUser,
