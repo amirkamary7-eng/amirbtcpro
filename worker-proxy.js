@@ -58,7 +58,7 @@ import { createMembershipHandlers } from './src/controllers/membership.js';
 import { createMembershipAuthority } from './src/services/membership_authority.js';
 import { ENTITLEMENT_CONFIG, getMissionRewardAmount, getReferralRewardAmount, getDailyClaimAmount } from './src/services/entitlement_config.js';
 // H-3 FIX: Explicit environment identity validation & isolation (APP_ENV / BOT_USERNAME / WEBAPP_URL).
-import { resolveBotUsername, resolveValidatedWebAppUrl } from './src/config/env-identity.js';
+import { resolveAppEnv, resolveBotUsername, resolveValidatedWebAppUrl } from './src/config/env-identity.js';
 
 // ── N13 FIX: unified entitlement injection object ──────────────────────────
 // ENTITLEMENT_CONFIG is DATA-ONLY (frozen config object). The reward helpers
@@ -9465,6 +9465,7 @@ export default {
     // PHASE 2 SAFE OPTIMIZATION: Initialize DB trace flag for cron context too.
     _dbTraceEnabled = _dbTraceEnabled ?? (String(env.DB_TRACE_ENABLED || '').toLowerCase() === 'true');
     return runScheduled(controller, env, ctx, {
+      resolveAppEnv,
       withPhasePool,
       sendTelegramMessage,
       queryDb,

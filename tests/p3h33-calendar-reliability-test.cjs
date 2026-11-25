@@ -1018,7 +1018,7 @@ test('CAL-CRON-01: scheduler Phase 1c writes calendar:events to KV without Refer
 
   await schedMod.runScheduled(
     { cron: '*/15 * * * *' },
-    {},
+    { APP_ENV: 'production' },
     { waitUntil: (p) => waitPromises.push(p) },
     {
       withPhasePool: async (_env, fn) => fn(fakePool),
@@ -1062,7 +1062,7 @@ test('CAL-CRON-01: scheduler Phase 1c writes calendar:events to KV without Refer
   const staticWait = [];
   await schedMod.runScheduled(
     { cron: '*/15 * * * *' },
-    {},
+    { APP_ENV: 'production' },
     { waitUntil: (p) => staticWait.push(p) },
     {
       withPhasePool: async (_env, fn) => fn(fakePool),
