@@ -6,6 +6,114 @@
 
 const CALENDAR_CACHE_KEY = 'calendar:events';
 
+// M-3 FIX: Supported Worker cron schedules (Cloudflare Free Plan 3-trigger layout).
+// Any schedule outside this allowlist (e.g. */30 * * * *, 0 * * * *, empty/missing)
+// is rejected fail-closed before opening DB pools or executing any job.
+const _SUPPORTED_CRON_EXPRESSIONS = Object.freeze([
+  '* * * * *',
+  '*/5 * * * *',
+  '*/15 * * * *',
+]);
+
+function _resolveCronAppEnv(env, customResolver) {
+  if (typeof customResolver === 'function') {
+    const resolved = customResolver(env);
+    if (resolved === 'production' || resolved === 'staging' || resolved === 'development') {
+      return resolved;
+    }
+    return 'unknown';
+  }
+  if (!env || typeof env !== 'object') return 'unknown';
+  const raw = env.APP_ENV;
+  if (raw === 'production' || raw === 'staging' || raw === 'development') {
+    return raw;
+  }
+  return 'unknown';
+}
+
+function _isStagingCronEnabled(env) {
+  // Strictly fail-closed: only exact string "true" opts in.
+  return Boolean(env && typeof env === 'object' && env.STAGING_CRON_ENABLED === 'true');
+}
+
+function _evaluateCronPolicy(controller, env, options = {}) {
+  const appEnv = _resolveCronAppEnv(env, options && options.resolveAppEnv);
+  const rawCron = (controller && typeof controller.cron === 'string')
+    ? controller.cron.trim()
+    : '';
+
+  if (!rawCron || !_SUPPORTED_CRON_EXPRESSIONS.includes(rawCron)) {
+    return Object.freeze({
+      allowed: false,
+      allowProductionJobs: false,
+      appEnv,
+      cronExpr: rawCron,
+      reason: 'UNSUPPORTED_CRON_EXPRESSION',
+    });
+  }
+
+  if (appEnv === 'unknown') {
+    return Object.freeze({
+      allowed: false,
+      allowProductionJobs: false,
+      appEnv,
+      cronExpr: rawCron,
+      reason: 'UNKNOWN_APP_ENV',
+    });
+  }
+
+  if (appEnv === 'development') {
+    return Object.freeze({
+      allowed: false,
+      allowProductionJobs: false,
+      appEnv,
+      cronExpr: rawCron,
+      reason: 'DEVELOPMENT_CRON_DISABLED',
+    });
+  }
+
+  if (appEnv === 'staging') {
+    if (!_isStagingCronEnabled(env)) {
+      return Object.freeze({
+        allowed: false,
+        allowProductionJobs: false,
+        appEnv,
+        cronExpr: rawCron,
+        reason: 'STAGING_CRON_DISABLED',
+      });
+    }
+    // Defense-in-depth: even if STAGING_CRON_ENABLED="true" is toggled explicitly,
+    // Production background jobs (Telegram alerts/broadcasts/queues, wallet retries,
+    // external CMC/AI batching) MUST NOT run in Staging.
+    return Object.freeze({
+      allowed: true,
+      allowProductionJobs: false,
+      appEnv,
+      cronExpr: rawCron,
+      reason: 'PRODUCTION_JOBS_BLOCKED_IN_STAGING',
+    });
+  }
+
+  // appEnv === "production" with supported cron expression
+  return Object.freeze({
+    allowed: true,
+    allowProductionJobs: true,
+    appEnv: 'production',
+    cronExpr: rawCron,
+    reason: null,
+  });
+}
+
+export const SUPPORTED_CRON_EXPRESSIONS = _SUPPORTED_CRON_EXPRESSIONS;
+
+export function isStagingCronEnabled(env) {
+  return _isStagingCronEnabled(env);
+}
+
+export function evaluateCronPolicy(controller, env, options = {}) {
+  return _evaluateCronPolicy(controller, env, options);
+}
+
 export async function runScheduled(controller, env, ctx, deps) {
   const {
     withPhasePool,
@@ -35,7 +143,8 @@ export async function runScheduled(controller, env, ctx, deps) {
     const _cronTickId = Date.now() + '_' + Math.random().toString(36).slice(2, 8);
     const _cronTickStart = Date.now();
     const _cronTickMinute = new Date().getUTCMinutes();
-    const _cronTickExpr = controller.cron || '* * * * *';
+    const _cronPolicy = _evaluateCronPolicy(controller, env, { resolveAppEnv: deps && deps.resolveAppEnv });
+    const _cronTickExpr = _cronPolicy.cronExpr || '<missing>';
 
     const _logPhase = (phase, status, extra) => {
       const entry = {
@@ -61,7 +170,19 @@ export async function runScheduled(controller, env, ctx, deps) {
       // /api/cron-monitor reads from in-memory log (same-isolate only).
       // This is acceptable — cron monitoring is a dev diagnostic, not critical.
     };
-    _logPhase('start', 'begin');
+    _logPhase('start', 'begin', { appEnv: _cronPolicy.appEnv });
+
+    // M-3 FIX: Fail-closed cron isolation gate.
+    // Prevents duplicate Staging/Dev cron runs, unsupported schedules (e.g. */30 * * * *),
+    // unknown APP_ENV runs, and Production background jobs from firing outside Production.
+    if (!_cronPolicy.allowed || !_cronPolicy.allowProductionJobs) {
+      _logPhase(
+        'cron-guard',
+        _cronPolicy.allowed ? 'skipped_production_jobs' : 'blocked',
+        { appEnv: _cronPolicy.appEnv, reason: _cronPolicy.reason }
+      );
+      return _cronPolicy;
+    }
 
     // ═══════════════════════════════════════════════════════════════════
     // ROOT-CAUSE FIX for exceededCpu on cron triggers:
@@ -92,7 +213,7 @@ export async function runScheduled(controller, env, ctx, deps) {
     //   Alternate: alerts OR calendar (~3ms CPU) + broadcast batch (~2ms CPU)
     // ═══════════════════════════════════════════════════════════════════
 
-    const cronExpr = controller.cron || '* * * * *';
+    const cronExpr = _cronPolicy.cronExpr;
     const isEveryMinute = cronExpr === '* * * * *';
     const isEvery5Min = cronExpr === '*/5 * * * *';
     const isEvery15Min = cronExpr === '*/15 * * * *';
