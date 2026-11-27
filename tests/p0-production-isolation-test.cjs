@@ -21,7 +21,7 @@ const mod = require("node:module");
 const vm = require("node:vm");
 const { DatabaseSync } = require("node:sqlite");
 
-const ROOT = "/app/amirbtcpro-clean";
+const ROOT = path.resolve(__dirname, "..");
 
 mod.registerHooks({
   resolve(specifier, context, nextResolve) {
