@@ -8,11 +8,16 @@
 #     secrets (none are referenced anyway) and the automatic GITHUB_TOKEN is
 #     capped below.
 #   * permissions: contents: read — checkout only, no writes of any kind.
-#   * No secrets, no Cloudflare credentials, no database access, no
-#     migration, no Pages publish: the job only runs `npm ci` (hard-fails if
-#     package-lock.json is out of sync) and `npm test` (hermetic suite —
-#     pg-mem / recorded pools, no external services, verified green without
-#     any credentials).
+#   * No secrets, no Cloudflare credentials, no live Telegram credentials, no
+#     database access, no migration, no Pages publish: the job runs `npm ci`
+#     (hard-fails if package-lock.json is out of sync), hermetic Worker tests
+#     (`npm run test:worker`), and hermetic Telegram Serverless local-runtime
+#     tests (`npm run test:tgcloud:local`, backed by local `node:sqlite` — NOT
+#     live Telegram cloud runtime proof).
+#   * Cloud-write acceptance suites (`tests/phase1-sqlite-schema-acceptance-test.cjs`
+#     and `tests/phase2-backend-endpoints-test.cjs`) are intentionally excluded
+#     from PR CI so CI never writes to the live Telegram database and never
+#     masquerades missing credentials as passing cloud tests.
 #   * Job timeout + per-PR concurrency (new pushes cancel superseded runs)
 #     prevent runaway executions.
 #   * Actions pinned to the same commit SHAs already used and verified in
@@ -33,11 +38,12 @@ concurrency:
 
 jobs:
   npm-test:
-    name: npm test
+    name: Worker & Telegram Local Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
       # The pull_request checkout is a depth-1 checkout of the PR MERGE ref
       # with NO local `main` ref. The baseline suite's NEWS-REGRESSION-04
       # guard-rail (tests/chat-ai-quota-image-retention-test.cjs) runs
@@ -49,10 +55,16 @@ jobs:
       # GENUINELY validate the diff instead of failing environmentally.
       - name: Provide base branch ref
         run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/heads/main
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+
       - name: Install dependencies (validates package-lock.json)
         run: npm ci
-      - name: Run worker tests
-        run: npm test
+
+      - name: Run Worker tests (pg-mem / hermetic)
+        run: npm run test:worker
+
+      - name: Run Telegram Serverless local-runtime tests (node:sqlite / hermetic — not live Telegram proof)
+        run: npm run test:tgcloud:local

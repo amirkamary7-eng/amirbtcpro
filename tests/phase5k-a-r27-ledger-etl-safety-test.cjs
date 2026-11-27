@@ -54,6 +54,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
   let resetLedgerTablesForEtlRecovery;
   let previewLedgerEtlTransformation;
   let replayLedgerTransactionsEtl;
+  let runAuthorizedLedgerEtlMigration;
   let verifyLedgerEtlBalanceParity;
   let createFreshInMemoryDb;
   let canonicalSourceRows;
@@ -68,6 +69,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     resetLedgerTablesForEtlRecovery = ledgerMod.resetLedgerTablesForEtlRecovery;
     previewLedgerEtlTransformation = ledgerMod.previewLedgerEtlTransformation;
     replayLedgerTransactionsEtl = ledgerMod.replayLedgerTransactionsEtl;
+    runAuthorizedLedgerEtlMigration = ledgerMod.runAuthorizedLedgerEtlMigration;
     verifyLedgerEtlBalanceParity = ledgerMod.verifyLedgerEtlBalanceParity;
 
     const helpers = loadR15Helpers(R14_BASELINE_BALANCES);
@@ -126,7 +128,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     assert.strictEqual(emptyPrefixCheck.nextTxId, 1);
 
     // (b) Partial prefix state after inserting 120 rows via maxInserts
-    const partialRun = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const partialRun = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
       maxInserts: 120,
     });
@@ -154,7 +156,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     );
 
     // (c) Complete state after replaying remaining rows
-    const finishRun = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const finishRun = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
     });
     assert.strictEqual(finishRun.skippedCount, 120);
@@ -194,7 +196,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     for (const invalidVal of [0, -1, -100, 1.5, NaN, "50", true]) {
       await assert.rejects(
         async () =>
-          await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+          await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
             maxInserts: invalidVal,
           }),
         /ETL_INVALID_MAX_INSERTS/
@@ -202,7 +204,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     }
 
     // Batch 1: insert first 80 rows
-    const b1 = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const b1 = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
       maxInserts: 80,
     });
@@ -214,7 +216,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     assert.strictEqual(b1.nextTxId, canonicalSourceRows[80].id);
 
     // Batch 2: insert next 80 rows (total 160)
-    const b2 = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const b2 = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
       maxInserts: 80,
     });
@@ -228,7 +230,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     // Batch 3: simulate isolate timeout after 35 new inserts inside a maxInserts=80 batch
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
           enforceInputSorted: true,
           maxInserts: 80,
           interruptAfterInsertedCount: 35,
@@ -243,7 +245,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     assert.strictEqual(midPrefix.remainingCount, 150);
 
     // Batch 3 Retry: skips 195, inserts 80 (total 275, remaining 70)
-    const b3Retry = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const b3Retry = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
       maxInserts: 80,
     });
@@ -254,7 +256,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     assert.strictEqual(b3Retry.stoppedByMaxInserts, true);
 
     // Batch 4 (final): skips 275, inserts remaining 70 (70 < maxInserts=80)
-    const b4 = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const b4 = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
       maxInserts: 80,
     });
@@ -266,7 +268,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     assert.strictEqual(b4.nextTxId, null);
 
     // Batch 5 (idempotent extra call): skips all 345, inserts 0
-    const b5 = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const b5 = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
       maxInserts: 80,
     });
@@ -289,7 +291,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     // (a) Calling maxInserts with a non-canonical start slice (e.g. slice(50, 150) starting at id=52) on empty DB is rejected
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(50, 150), {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows.slice(50, 150), {
           maxInserts: 50,
         }),
       /ETL_DISJOINT_SLICE_FORBIDDEN: Bounded or canonical replay must start from the beginning of the dataset \(expected first tx id=1, got id=52\)/
@@ -300,7 +302,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     assert.strictEqual(snap0.transactionCount, 0);
 
     // (b) Reproduce R26 Experiment 3 hazard: commit 10 rows (id=1..11), then attempt to run a disjoint slice
-    await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
       maxInserts: 10,
     });
@@ -312,7 +314,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     // Attempting to execute disjoint slice(50, 150) or slice(10, 100) MUST fail before any write!
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(50, 150), {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows.slice(50, 150), {
           enforceInputSorted: true,
         }),
       /ETL_DISJOINT_SLICE_FORBIDDEN: Destination token_transactions already contains 10 rows \(id=1\.\.11\) that are missing from the replay input starting at id=52/
@@ -320,7 +322,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
 
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(10, 100), {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows.slice(10, 100), {
           enforceInputSorted: true,
         }),
       /ETL_DISJOINT_SLICE_FORBIDDEN: Destination token_transactions already contains 10 rows \(id=1\.\.11\) that are missing from the replay input starting at id=12/
@@ -337,7 +339,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     assert.strictEqual(prefixCheck.prefixCount, 10);
 
     // Now resume properly with the full canonical dataset: completes all 345 rows cleanly!
-    const resumeRes = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const resumeRes = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       enforceInputSorted: true,
     });
     assert.strictEqual(resumeRes.skippedCount, 10);
@@ -370,7 +372,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     );
 
     // Replay 15 rows, then deliberately wedge the DB by manually inserting out-of-order row id=250
-    await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       maxInserts: 15,
     });
     const preview = previewLedgerEtlTransformation(canonicalSourceRows);
@@ -399,7 +401,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
       /ETL_DESTINATION_PREFIX_GAP_DETECTED: At prefix index=15, expected tx id=17 but found tx id=250/
     );
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, canonicalSourceRows),
+      async () => await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows),
       /ETL_DESTINATION_PREFIX_GAP_DETECTED|ETL_OUT_OF_ORDER_DB_STATE/
     );
 
@@ -458,7 +460,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     let completed = false;
     let batchesRun = 0;
     while (!completed) {
-      const batchRes = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+      const batchRes = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
         enforceInputSorted: true,
         maxInserts: 100,
       });
@@ -537,7 +539,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
   it("7. Atomic recovery reset engine rollback on mid-recovery failure and independent trigger restoration", async () => {
     const db = createFreshInMemoryDb();
 
-    await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(0, 5), {
+    await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows.slice(0, 5), {
       maxInserts: 5,
     });
     const snapBefore = await exportDestinationLedgerSnapshot(db);
@@ -572,7 +574,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     // Calling slice(50, 150) without maxInserts on empty DB with enforceInputSorted: true MUST throw
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(50, 150), {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows.slice(50, 150), {
           enforceInputSorted: true,
         }),
       /ETL_DISJOINT_SLICE_FORBIDDEN: Bounded or canonical replay must start from the beginning of the dataset \(expected first tx id=1, got id=52\)/
@@ -587,7 +589,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
 
     // Empty array rejected
     await assert.rejects(
-      async () => await replayLedgerTransactionsEtl(db, []),
+      async () => await runAuthorizedLedgerEtlMigration(db, []),
       /ETL_EMPTY_SOURCE_BATCH/
     );
     await assert.rejects(
@@ -599,7 +601,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     for (const invalidCount of [0, -5, NaN, "345"]) {
       await assert.rejects(
         async () =>
-          await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+          await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
             expectedTotalRows: invalidCount,
           }),
         /ETL_INVALID_EXPECTED_TOTAL_ROWS/
@@ -609,14 +611,14 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     // Mismatched expectedTotalRows
     await assert.rejects(
       async () =>
-        await replayLedgerTransactionsEtl(db, canonicalSourceRows.slice(0, 50), {
+        await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows.slice(0, 50), {
           expectedTotalRows: 345,
         }),
       /ETL_TOTAL_ROWS_MISMATCH: Expected exactly 345 rows in replay input, got 50/
     );
 
     // Matching expectedTotalRows succeeds
-    const replayRes = await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    const replayRes = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       expectedTotalRows: 345,
       maxInserts: 10,
     });
@@ -627,7 +629,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
     const db = createFreshInMemoryDb();
 
     // Insert first 10 rows
-    await replayLedgerTransactionsEtl(db, canonicalSourceRows, {
+    await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
       maxInserts: 10,
     });
 
@@ -747,7 +749,7 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
         /INVALID_TABLE_PREFIX/
       );
       await assert.rejects(
-        async () => await replayLedgerTransactionsEtl(db, canonicalSourceRows, { prefix: badPrefix }),
+        async () => await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, { prefix: badPrefix }),
         /INVALID_TABLE_PREFIX/
       );
       await assert.rejects(
@@ -755,5 +757,36 @@ describe("Phase 5K-A-R27 — Ledger ETL Snapshot, Scoped Recovery & Bounded Batc
         /INVALID_TABLE_PREFIX/
       );
     }
+  });
+
+  it("13. [R33 Security Gate] Unauthorized direct replayLedgerTransactionsEtl calls fail closed before prefix/batch writes, while runAuthorizedLedgerEtlMigration succeeds with bounded batches", async () => {
+    const db = createFreshInMemoryDb();
+
+    for (const forgedOpt of [
+      { maxInserts: 10 },
+      { maxInserts: 10, __capability: Symbol("INTERNAL_ETL_CAPABILITY") },
+      { expectedTotalRows: 345, __capability: Symbol.for("INTERNAL_ETL_CAPABILITY") },
+      { __capability: "INTERNAL_ETL_CAPABILITY" },
+    ]) {
+      await assert.rejects(
+        async () => await replayLedgerTransactionsEtl(db, canonicalSourceRows, forgedOpt),
+        /ETL_CAPABILITY_FORBIDDEN/
+      );
+    }
+
+    const snapAfterDenied = await exportDestinationLedgerSnapshot(db);
+    assert.strictEqual(snapAfterDenied.transactionCount, 0, "Denied direct replay must leave destination empty");
+    assert.strictEqual(snapAfterDenied.balanceUserCount, 0, "Denied direct replay must not touch token_balances");
+
+    // Legitimate authorized path succeeds with bounded batch execution
+    const batch1 = await runAuthorizedLedgerEtlMigration(db, canonicalSourceRows, {
+      maxInserts: 25,
+      enforceInputSorted: true,
+    });
+    assert.strictEqual(batch1.ok, true);
+    assert.strictEqual(batch1.insertedCount, 25);
+    assert.strictEqual(batch1.complete, false);
+    assert.strictEqual(batch1.stoppedByMaxInserts, true);
+    assert.strictEqual(batch1.remainingCount, 320);
   });
 });
