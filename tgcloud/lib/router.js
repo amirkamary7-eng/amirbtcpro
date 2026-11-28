@@ -455,6 +455,9 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/advertisements/required-channels") {
         return await handlers.handleAdvertisementsRequiredChannels(baseCtx);
       }
+      if (method === "GET" && pathname === "/api/rewards/vpn/plans") {
+        return await handlers.handleGetVpnPlans(baseCtx);
+      }
       if (method === "GET" && /^\/api\/content\/[A-Za-z0-9_-]+$/.test(pathname)) {
         const key = pathname.split("/").pop();
         return await handlers.handleGetContent(baseCtx, key);
@@ -607,6 +610,9 @@ export function createTelegramServerlessApp({
       if (method === "GET" && (pathname === "/api/wallet/history" || pathname === "/api/wallet/ledger")) {
         return await handlers.handleGetWalletHistory(authedCtx);
       }
+      if (method === "GET" && pathname === "/api/wallet/claim") {
+        return await handlers.handleGetClaimStatus(authedCtx);
+      }
       if (method === "POST" && pathname === "/api/wallet/claim") {
         return await handlers.handleClaimDailyCheckin(authedCtx);
       }
@@ -621,6 +627,9 @@ export function createTelegramServerlessApp({
       }
       if (method === "GET" && pathname === "/api/wheel/status") {
         return await handlers.handleWheelStatus(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/wheel/spin") {
+        return await handlers.handleWheelSpin(authedCtx);
       }
       if (method === "GET" && pathname === "/api/wheel/history") {
         return await handlers.handleWheelHistory(authedCtx);
@@ -707,14 +716,66 @@ export function createTelegramServerlessApp({
       }
 
       // ── Cosmetics Store
+      if (method === "GET" && pathname === "/api/cosmetics/mine") {
+        return await handlers.handleGetMyCosmetics(authedCtx);
+      }
       if (method === "GET" && (pathname === "/api/cosmetics" || pathname === "/api/cosmetics/catalog" || pathname === "/api/cosmetics/me")) {
         return await handlers.handleListCosmetics(authedCtx);
       }
       if (method === "POST" && pathname === "/api/cosmetics/purchase") {
         return await handlers.handlePurchaseCosmetic(authedCtx);
       }
+      if (method === "POST" && /^\/api\/cosmetics\/[^/]+\/purchase$/.test(pathname)) {
+        const cosmeticId = pathname.split("/")[3];
+        return await handlers.handlePurchaseCosmeticById(authedCtx, cosmeticId);
+      }
+      if (method === "POST" && /^\/api\/cosmetics\/[^/]+\/activate$/.test(pathname)) {
+        const cosmeticId = pathname.split("/")[3];
+        return await handlers.handleActivateCosmetic(authedCtx, cosmeticId);
+      }
 
-      // ── Notifications
+      // ── VPN Market & Reward Purchases
+      if (method === "POST" && pathname === "/api/rewards/vpn/purchase") {
+        return await handlers.handlePurchaseVpnPlan(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/rewards/purchases") {
+        return await handlers.handleGetRewardPurchases(authedCtx);
+      }
+
+      // ── Calendar Reminders
+      if (method === "GET" && pathname === "/api/calendar/reminders") {
+        return await handlers.handleListCalendarReminders(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/calendar/reminders") {
+        return await handlers.handleUpsertCalendarReminder(authedCtx);
+      }
+      if (method === "DELETE" && pathname === "/api/calendar/reminders") {
+        return await handlers.handleDeleteCalendarReminder(authedCtx, "");
+      }
+      if (method === "DELETE" && /^\/api\/calendar\/reminders\/[^/]+$/.test(pathname)) {
+        const rawKey = pathname.slice("/api/calendar/reminders/".length);
+        return await handlers.handleDeleteCalendarReminder(authedCtx, rawKey);
+      }
+
+      // ── Advertisements Popup Impression
+      if (method === "POST" && /^\/api\/advertisements\/popups\/[^/]+\/shown$/.test(pathname)) {
+        const popupId = pathname.split("/")[4];
+        return await handlers.handleMarkPopupShown(authedCtx, popupId);
+      }
+
+      // ── Notifications & Settings
+      if (method === "GET" && pathname === "/api/notifications/settings") {
+        return await handlers.handleGetNotificationSettings(authedCtx);
+      }
+      if ((method === "PUT" || method === "POST") && pathname === "/api/notifications/settings") {
+        return await handlers.handleUpdateNotificationSettings(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/notifications/platform/settings") {
+        return await handlers.handleGetNotificationPlatformSettings(authedCtx);
+      }
+      if ((method === "PUT" || method === "POST") && pathname === "/api/notifications/platform/settings") {
+        return await handlers.handleUpdateNotificationPlatformSettings(authedCtx);
+      }
       if (method === "GET" && pathname === "/api/notifications") {
         return await handlers.handleListNotifications(authedCtx);
       }
@@ -728,12 +789,18 @@ export function createTelegramServerlessApp({
         const notifId = pathname.split("/")[3];
         return await handlers.handleMarkNotificationRead(authedCtx, notifId);
       }
+      if (method === "DELETE" && pathname === "/api/notifications") {
+        return await handlers.handleDeleteAllNotifications(authedCtx);
+      }
       if (method === "DELETE" && /^\/api\/notifications\/\d+$/.test(pathname)) {
         const notifId = pathname.split("/").pop();
         return await handlers.handleDeleteNotification(authedCtx, notifId);
       }
       if (method === "POST" && pathname === "/api/notif-diag-report") {
         return await handlers.handleNotifDiagReport(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/notify") {
+        return await handlers.handleNotifyUser(authedCtx);
       }
 
       // ── VIP Membership

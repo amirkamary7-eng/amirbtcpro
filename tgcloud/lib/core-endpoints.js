@@ -274,6 +274,109 @@ export function getTehranDateStartEpochSec(tehranDateStr) {
   return Math.floor(candidateMs / 1000);
 }
 
+export function getNextTehranMidnightISO(nowInput = new Date()) {
+  const todayStr = getTehranDateString(nowInput);
+  const [year, month, day] = String(todayStr).split("-").map(Number);
+  const nextMidnightUtcMs = Date.UTC(year, month - 1, day + 1, 0, 0, 0) - (3 * 3600 + 30 * 60) * 1000;
+  return new Date(nextMidnightUtcMs).toISOString();
+}
+
+function parseTimestampSec(val) {
+  if (val === null || val === undefined || val === "") return null;
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return val > 1e12 ? Math.floor(val / 1000) : Math.floor(val);
+  }
+  const s = String(val).trim();
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return n > 1e12 ? Math.floor(n / 1000) : n;
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : null;
+}
+
+function safeParseJsonObject(raw, fallback = {}) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const VPN_PLANS = Object.freeze([
+  Object.freeze({ id: "vpn_1gb", gb: 1, costAb: 200, premiumOnly: false, durationDays: 7, durationFa: "۷ روز", durationEn: "7 days", planName: "VPN 1GB (7 days)" }),
+  Object.freeze({ id: "vpn_2gb", gb: 2, costAb: 200, premiumOnly: true, durationDays: 7, durationFa: "۷ روز", durationEn: "7 days", planName: "VPN 2GB (7 days)" }),
+  Object.freeze({ id: "vpn_4gb", gb: 4, costAb: 300, premiumOnly: true, durationDays: 7, durationFa: "۷ روز", durationEn: "7 days", planName: "VPN 4GB (7 days)" }),
+  Object.freeze({ id: "vpn_6gb", gb: 6, costAb: 400, premiumOnly: true, durationDays: 30, durationFa: "۳۰ روز", durationEn: "30 days", planName: "VPN 6GB (30 days)" }),
+  Object.freeze({ id: "vpn_8gb", gb: 8, costAb: 500, premiumOnly: true, durationDays: 30, durationFa: "۳۰ روز", durationEn: "30 days", planName: "VPN 8GB (30 days)" }),
+  Object.freeze({ id: "vpn_10gb", gb: 10, costAb: 600, premiumOnly: true, durationDays: 30, durationFa: "۳۰ روز", durationEn: "30 days", planName: "VPN 10GB (30 days)" }),
+]);
+
+const VALID_NOTIFICATION_CHANNELS = Object.freeze(["none", "mini_app", "telegram", "both"]);
+const PLATFORM_CHANNEL_COLUMNS = Object.freeze([
+  "ch_referral",
+  "ch_wallet",
+  "ch_price_alert",
+  "ch_analysis",
+  "ch_breaking_news",
+  "ch_announcements",
+  "ch_promotions",
+  "ch_challenges",
+  "ch_tickets",
+  "ch_calendar",
+  "ch_news",
+  "ch_market",
+  "ch_wheel",
+  "ch_mission",
+  "ch_security",
+  "ch_system",
+]);
+const PLATFORM_CHANNEL_DEFAULTS = Object.freeze({
+  ch_referral: "mini_app",
+  ch_wallet: "both",
+  ch_price_alert: "both",
+  ch_analysis: "both",
+  ch_breaking_news: "both",
+  ch_announcements: "mini_app",
+  ch_promotions: "none",
+  ch_challenges: "mini_app",
+  ch_tickets: "both",
+  ch_calendar: "both",
+  ch_news: "both",
+  ch_market: "both",
+  ch_wheel: "mini_app",
+  ch_mission: "both",
+  ch_security: "both",
+  ch_system: "mini_app",
+});
+const LEGACY_NOTIFICATION_COLUMNS = Object.freeze([
+  "analysis",
+  "calendar",
+  "price_alert",
+  "market",
+  "news",
+  "referral",
+  "reward",
+  "ticket",
+  "system",
+  "marketing",
+]);
+const LEGACY_NOTIFICATION_DEFAULTS = Object.freeze({
+  analysis: true,
+  calendar: false,
+  price_alert: false,
+  market: false,
+  news: false,
+  referral: false,
+  reward: false,
+  ticket: false,
+  system: false,
+  marketing: false,
+});
+
 export function createCoreEndpointHandlers({
   privilegedGateway,
   cloudflareBridge,
@@ -758,6 +861,122 @@ export function createCoreEndpointHandlers({
        FROM ${p}users WHERE telegram_id = :uid`,
       { ":uid": uid }
     );
+  }
+
+  async function resolveIsPremiumUser(db, uid, nowSec) {
+    assertPublicDbProxyEnforced(db, "resolveIsPremiumUser");
+    const cleanUid = String(uid);
+    const userRow = await db.get(
+      `SELECT is_premium FROM ${p}users WHERE telegram_id = :uid`,
+      { ":uid": cleanUid }
+    );
+    if (Number(userRow?.is_premium || 0) === 1) {
+      return true;
+    }
+    const vipRow = await db.get(
+      `SELECT membership_level, membership_status, expire_at
+       FROM ${p}membership_users WHERE telegram_id = :uid`,
+      { ":uid": cleanUid }
+    );
+    if (!vipRow) return false;
+    const status = String(vipRow.membership_status || "").toUpperCase();
+    const level = String(vipRow.membership_level || "").toUpperCase();
+    if (status !== "APPROVED" && status !== "ACTIVE") return false;
+    if (!["VIP", "PREMIUM", "ELITE"].includes(level)) return false;
+    const expSec = parseTimestampSec(vipRow.expire_at);
+    if (expSec !== null && expSec <= nowSec) return false;
+    return true;
+  }
+
+  function randomFloatUnit() {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      const arr = new Uint32Array(1);
+      crypto.getRandomValues(arr);
+      return arr[0] / 4294967296;
+    }
+    return Math.random();
+  }
+
+  function formatVpnTrackingId(tehranDateStr) {
+    const compactDate = String(tehranDateStr || "1970-01-01").replace(/-/g, "");
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let suffix = "";
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      const bytes = new Uint8Array(6);
+      crypto.getRandomValues(bytes);
+      for (let i = 0; i < 6; i++) suffix += chars[bytes[i] % chars.length];
+    } else {
+      for (let i = 0; i < 6; i++) suffix += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return `VPN-${compactDate}-${suffix}`;
+  }
+
+  async function persistFailedRefundRecord(db, { userId, amount, refundRefId, originalRefId, source, description, metadata = {} }) {
+    try {
+      await db.run(
+        `INSERT INTO ${p}pending_refunds
+           (user_id, amount, refund_ref_id, original_ref_id, source, description, metadata, status)
+         VALUES (:uid, :amt, :rref, :oref, :src, :desc, :meta, 'pending')
+         ON CONFLICT(refund_ref_id) WHERE status = 'pending' DO NOTHING`,
+        {
+          ":uid": String(userId),
+          ":amt": Number(amount),
+          ":rref": String(refundRefId),
+          ":oref": originalRefId ? String(originalRefId) : null,
+          ":src": String(source || "system"),
+          ":desc": String(description || "Pending auto-refund"),
+          ":meta": JSON.stringify(metadata || {}),
+        }
+      );
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  async function resolveNextPurchaseRefId(db, uid, baseRefId, options = {}) {
+    const includeRewardPurchaseFailures = Boolean(options.includeRewardPurchaseFailures);
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const cand = attempt === 0 ? baseRefId : `${baseRefId}:r${attempt}`;
+      const tx = await db.get(
+        `SELECT id FROM ${p}token_transactions WHERE ref_id = :ref LIMIT 1`,
+        { ":ref": cand }
+      );
+      if (!tx) {
+        if (includeRewardPurchaseFailures) {
+          const rpFail = await db.get(
+            `SELECT id FROM ${p}reward_purchases
+             WHERE user_id = :uid AND tx_ref_id = :ref AND status IN ('cancelled', 'failed')
+             LIMIT 1`,
+            { ":uid": uid, ":ref": cand }
+          );
+          if (rpFail) continue;
+        }
+        return cand;
+      }
+      const autoRefundRef = `refund:tx:${tx.id}`;
+      const explicitRefundRef = `${cand}_refund`;
+      const hasRefundTx = await db.get(
+        `SELECT id FROM ${p}token_transactions WHERE ref_id IN (:r1, :r2) LIMIT 1`,
+        { ":r1": autoRefundRef, ":r2": explicitRefundRef }
+      );
+      if (hasRefundTx) continue;
+      const hasPendingRefund = await db.get(
+        `SELECT id FROM ${p}pending_refunds WHERE original_ref_id = :ref LIMIT 1`,
+        { ":ref": cand }
+      );
+      if (hasPendingRefund) continue;
+      if (includeRewardPurchaseFailures) {
+        const rpFail = await db.get(
+          `SELECT id FROM ${p}reward_purchases
+           WHERE user_id = :uid AND tx_ref_id = :ref AND status IN ('cancelled', 'failed')
+           LIMIT 1`,
+          { ":uid": uid, ":ref": cand }
+        );
+        if (rpFail) continue;
+      }
+      return cand;
+    }
+    throw new Error("PURCHASE_RETRY_LIMIT_EXCEEDED: Too many failed purchase attempts");
   }
 
   async function buildUserBootstrapPayload(db, userRow, isAdmin, extra = {}) {
@@ -1279,8 +1498,9 @@ export function createCoreEndpointHandlers({
                 refId: `referral:${inviterId}:${uid}`,
                 description: `Referral reward for invitee ${uid}`,
                 source: "referral_engine",
+                nowSec,
               },
-              { prefix: p, requireActiveUser: true }
+              { prefix: p, requireActiveUser: true, nowSec }
             );
 
             if (interruptStage === "after_credit_tokens") {
@@ -1687,6 +1907,46 @@ export function createCoreEndpointHandlers({
       });
     },
 
+    async handleGetClaimStatus(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/wallet/claim");
+      const uid = String(ctx.user.id);
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const claimDate = getTehranDateString(nowMs);
+      const yesterdayDate = getPreviousCalendarDateString(claimDate);
+
+      const existingStreak = await ctx.db.get(
+        `SELECT streak_day, last_claim_date, cycle_count FROM ${p}daily_checkin_streaks WHERE user_id = :uid`,
+        { ":uid": uid }
+      );
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+
+      const claimedToday = Boolean(existingStreak && existingStreak.last_claim_date === claimDate);
+      const effectiveStreakDay = !existingStreak
+        ? 0
+        : claimedToday
+          ? Number(existingStreak.streak_day || 1)
+          : existingStreak.last_claim_date === yesterdayDate
+            ? Number(existingStreak.streak_day || 0)
+            : 0;
+      const nextDay = (effectiveStreakDay % 7) + 1;
+      const dailyReward = claimedToday
+        ? (effectiveStreakDay === 7 ? 50 : 10)
+        : (nextDay === 7 ? 50 : 10);
+
+      return ctx.json({
+        status: "success",
+        claimed_today: claimedToday,
+        daily_reward: dailyReward,
+        is_premium: isPremium,
+        streak_day: effectiveStreakDay,
+        cycle_count: Number(existingStreak?.cycle_count || 0),
+        last_claim_date: existingStreak?.last_claim_date || null,
+        claim_date: claimDate,
+        streak_rewards: [10, 10, 10, 10, 10, 10, 50],
+      });
+    },
+
     async handleClaimDailyCheckin(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/wallet/claim");
       const uid = String(ctx.user.id);
@@ -1744,23 +2004,31 @@ export function createCoreEndpointHandlers({
           claimDate,
           baseReward,
           bonusReward,
+          nowSec,
         },
-        { prefix: p }
+        { prefix: p, nowSec }
       );
 
       const alreadyClaimed = Boolean(result.idempotent || result.alreadyClaimed);
+      const grantedAmount = alreadyClaimed ? 0 : totalReward;
       return ctx.json({
         status: "success",
         claimed: !alreadyClaimed,
         already_claimed: alreadyClaimed,
-        reward: alreadyClaimed ? 0 : totalReward,
+        reward: grantedAmount,
+        amount: grantedAmount,
+        daily_reward: totalReward,
         base_reward: baseReward,
         bonus_reward: alreadyClaimed ? 0 : bonusReward,
         balance: result.balance,
+        newBalance: result.balance,
+        new_balance: result.balance,
+        new_tier: computeWalletTier(result.balance),
         seq: result.seq,
         streak_day: Number(result.streak?.streak_day ?? nextStreakDay),
         cycle_count: Number(result.streak?.cycle_count ?? existingStreak?.cycle_count ?? 0),
         claim_date: claimDate,
+        streak_rewards: [10, 10, 10, 10, 10, 10, 50],
       });
     },
 
@@ -1908,8 +2176,9 @@ export function createCoreEndpointHandlers({
           dailyDate: missionDef.isWeekly ? weekStartStr : todayStr,
           weekStart: missionDef.isWeekly ? weekStartStr : null,
           targetCount: missionDef.targetCount,
+          nowSec,
         },
-        { prefix: p }
+        { prefix: p, nowSec }
       );
 
       const alreadyRewarded = Boolean(res.idempotent || res.alreadyRewarded);
@@ -2009,10 +2278,12 @@ export function createCoreEndpointHandlers({
         return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "Invalid alert parameters" }, 400);
       }
 
-      await ensureUserRecord(ctx.db, ctx.user);
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
 
       // Check alert quota & economy config
-      const todayStr = new Date().toISOString().slice(0, 10);
+      const todayStr = new Date(nowMs).toISOString().slice(0, 10);
       const cfg = await ctx.db.get(
         `SELECT free_per_day, cost_per_extra, premium_free_per_day, is_enabled
          FROM ${p}alert_config WHERE alert_type = 'price_target'`
@@ -2043,8 +2314,9 @@ export function createCoreEndpointHandlers({
               refId: clientRef,
               description: `Extra price alert fee for ${symbol} @ ${price}`,
               source: "alert_economy",
+              nowSec,
             },
-            { prefix: p }
+            { prefix: p, nowSec }
           );
           chargedTx = debitRes.transaction;
         } catch (err) {
@@ -2054,8 +2326,6 @@ export function createCoreEndpointHandlers({
           throw err;
         }
       }
-
-      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       let insertedAlert = null;
       const alertId = String(ctx.body?.id || `alt_${Date.now()}_${Math.floor(Math.random() * 10000)}`);
       try {
@@ -2092,8 +2362,9 @@ export function createCoreEndpointHandlers({
               originalTxId: chargedTx.id,
               userId: uid,
               reason: "Auto-refund on failed price_alerts insert",
+              nowSec,
             },
-            { prefix: p }
+            { prefix: p, nowSec }
           );
         }
         if (String(err?.message || "").includes("PRICE_ALERT_CREATE_FENCED")) {
@@ -3154,18 +3425,108 @@ export function createCoreEndpointHandlers({
     async handleListCosmetics(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/cosmetics");
       const uid = String(ctx.user.id);
-      const items = await ctx.db.all(
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      const rows = await ctx.db.all(
         `SELECT c.*,
+           o.id AS ownership_id,
            o.is_active AS owned_active,
+           o.purchased_at AS owned_purchased_at,
+           o.activated_at AS owned_activated_at,
            CASE WHEN o.id IS NOT NULL THEN 1 ELSE 0 END AS owned
          FROM ${p}profile_cosmetics c
          LEFT JOIN ${p}user_cosmetic_ownership o
            ON o.cosmetic_id = c.id AND o.user_id = :uid
          WHERE c.active = 1
-         ORDER BY c.token_cost ASC`,
+         ORDER BY c.token_cost ASC, c.id ASC`,
         { ":uid": uid }
       );
-      return ctx.json({ status: "success", cosmetics: items || [] });
+      let activeCosmetic = null;
+      const items = (rows || []).map((r) => {
+        const owned = Boolean(r.ownership_id);
+        const isActive = Number(r.owned_active || 0) === 1;
+        const metadata = safeParseJsonObject(r.metadata, {});
+        if (isActive) {
+          activeCosmetic = {
+            cosmetic_id: r.id,
+            cosmetic_key: r.cosmetic_key,
+            title: r.title,
+            rarity: r.rarity,
+            type: r.type,
+            metadata,
+          };
+        }
+        return {
+          ...r,
+          token_cost: Number(r.token_cost || 0),
+          premium_required: Boolean(r.premium_required),
+          active: Boolean(r.active),
+          metadata,
+          owned,
+          owned_active: isActive ? 1 : 0,
+          is_active: isActive,
+          locked: !owned && !isPremium,
+        };
+      });
+      return ctx.json({
+        status: "success",
+        is_premium: isPremium,
+        active_cosmetic: activeCosmetic,
+        items,
+        cosmetics: items,
+      });
+    },
+
+    async handleGetMyCosmetics(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/cosmetics/mine");
+      const uid = String(ctx.user.id);
+      const rows = await ctx.db.all(
+        `SELECT o.id AS ownership_id, o.cosmetic_id, o.tokens_spent, o.is_active,
+           o.purchased_at, o.activated_at,
+           c.cosmetic_key, c.title, c.description, c.rarity, c.type, c.preview_url, c.metadata
+         FROM ${p}user_cosmetic_ownership o
+         JOIN ${p}profile_cosmetics c ON c.id = o.cosmetic_id
+         WHERE o.user_id = :uid
+         ORDER BY o.is_active DESC, o.purchased_at DESC, o.id DESC`,
+        { ":uid": uid }
+      );
+      let activeCosmeticId = null;
+      let activeCosmetic = null;
+      const items = (rows || []).map((r) => {
+        const isActive = Number(r.is_active || 0) === 1;
+        const metadata = safeParseJsonObject(r.metadata, {});
+        if (isActive) {
+          activeCosmeticId = r.cosmetic_id;
+          activeCosmetic = {
+            cosmetic_id: r.cosmetic_id,
+            cosmetic_key: r.cosmetic_key,
+            title: r.title,
+            rarity: r.rarity,
+            type: r.type,
+            metadata,
+          };
+        }
+        return {
+          cosmetic_id: r.cosmetic_id,
+          cosmetic_key: r.cosmetic_key,
+          title: r.title,
+          description: r.description || null,
+          rarity: r.rarity,
+          type: r.type,
+          preview_url: r.preview_url || null,
+          metadata,
+          tokens_spent: Number(r.tokens_spent || 0),
+          is_active: isActive,
+          purchased_at: r.purchased_at,
+          activated_at: r.activated_at || null,
+        };
+      });
+      return ctx.json({
+        status: "success",
+        items,
+        active_cosmetic_id: activeCosmeticId,
+        active_cosmetic: activeCosmetic,
+      });
     },
 
     async handlePurchaseCosmetic(ctx) {
@@ -3176,7 +3537,30 @@ export function createCoreEndpointHandlers({
         return ctx.json({ status: "error", code: "MISSING_COSMETIC_ID", message: "cosmetic_id is required" }, 400);
       }
 
-      await ensureUserRecord(ctx.db, ctx.user);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+
+      // Enforce R33 maintenance / deletion fence before premium gate to preserve fail-closed ledger lock semantics
+      const fenceRow = await ctx.db.get(
+        `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      if (Number(fenceRow?.allowed || 0) !== 1) {
+        throw new Error("LEDGER_MAINTENANCE_LOCKED: Cosmetic purchase blocked by active maintenance or account deletion");
+      }
+
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      if (!isPremium) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "PREMIUM_REQUIRED",
+            message: "Premium membership required to purchase cosmetics",
+          },
+          403
+        );
+      }
+
       const item = await ctx.db.get(
         `SELECT * FROM ${p}profile_cosmetics WHERE id = :cid AND active = 1`,
         { ":cid": cosmeticId }
@@ -3200,7 +3584,7 @@ export function createCoreEndpointHandlers({
       }
 
       const cost = Number(item.token_cost || 0);
-      const refId = `cosmetic_buy:${uid}:${cosmeticId}`;
+      const refId = await resolveNextPurchaseRefId(ctx.db, uid, `cosmetic_buy:${uid}:${cosmeticId}`);
       const debitRes = await debitTokens(
         ctx.db,
         {
@@ -3210,16 +3594,31 @@ export function createCoreEndpointHandlers({
           refId,
           description: `Purchased cosmetic ${item.title}`,
           source: "cosmetics_store",
+          nowSec,
         },
-        { prefix: p }
+        { prefix: p, nowSec }
       );
 
-      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      if (!debitRes.ok) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "PAYMENT_FAILED",
+            message: debitRes.error === "INSUFFICIENT_BALANCE" ? "Insufficient AB balance" : "Payment failed",
+            required_tokens: cost,
+            balance: debitRes.balance,
+          },
+          402
+        );
+      }
+
       const ownershipId = `uco_${uid}_${cosmeticId}`;
       try {
         const ownIns = await ctx.db.run(
-          `INSERT INTO ${p}user_cosmetic_ownership (id, user_id, cosmetic_id, tokens_spent, is_active)
-           SELECT :oid, :uid, :cid, :cost, 1
+          `INSERT INTO ${p}user_cosmetic_ownership (id, user_id, cosmetic_id, tokens_spent, is_active, purchased_at, created_at, updated_at)
+           SELECT :oid, :uid, :cid, :cost,
+             CASE WHEN EXISTS (SELECT 1 FROM ${p}user_cosmetic_ownership WHERE user_id = :uid AND is_active = 1) THEN 0 ELSE 1 END,
+             :nowSec, :nowSec, :nowSec
            FROM (SELECT 1)
            WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
           { ":oid": ownershipId, ":uid": uid, ":cid": cosmeticId, ":cost": cost, ":nowSec": nowSec }
@@ -3228,15 +3627,44 @@ export function createCoreEndpointHandlers({
           throw new Error("COSMETIC_OWNERSHIP_FENCED: Ownership grant blocked by active maintenance or account deletion");
         }
       } catch (err) {
-        await refundTransaction(
-          ctx.db,
-          {
-            originalTxId: debitRes.transaction.id,
-            userId: uid,
-            reason: "Auto-refund on cosmetic ownership failure",
-          },
-          { prefix: p }
+        const postExisting = await ctx.db.get(
+          `SELECT id FROM ${p}user_cosmetic_ownership WHERE user_id = :uid AND cosmetic_id = :cid`,
+          { ":uid": uid, ":cid": cosmeticId }
         );
+        if (postExisting) {
+          const bal = await getBalance(ctx.db, uid, { prefix: p });
+          return ctx.json({
+            status: "success",
+            already_owned: true,
+            cosmetic_id: cosmeticId,
+            balance: bal.balance,
+          });
+        }
+        if (!debitRes.idempotent) {
+          await refundTransaction(
+            ctx.db,
+            {
+              originalTxId: debitRes.transaction.id,
+              userId: uid,
+              reason: "Auto-refund on cosmetic ownership failure",
+              nowSec,
+            },
+            { prefix: p, nowSec }
+          ).catch(async () => {
+            await persistFailedRefundRecord(ctx.db, {
+              userId: uid,
+              amount: cost,
+              refundRefId: `refund:tx:${debitRes.transaction.id}`,
+              originalRefId: refId,
+              source: "cosmetic",
+              description: "Auto-refund on cosmetic ownership failure",
+              metadata: { cosmetic_id: cosmeticId },
+            });
+          });
+        }
+        if (String(err?.message || "").includes("COSMETIC_OWNERSHIP_FENCED")) {
+          return ctx.json({ status: "error", code: "COSMETIC_OWNERSHIP_FENCED", message: "Ownership grant blocked by active maintenance or account deletion" }, 503);
+        }
         throw err;
       }
 
@@ -3246,7 +3674,548 @@ export function createCoreEndpointHandlers({
         cosmetic_id: cosmeticId,
         tokens_spent: cost,
         balance: debitRes.balance,
+        new_balance: debitRes.balance,
+        new_tier: computeWalletTier(debitRes.balance),
       });
+    },
+
+    async handlePurchaseCosmeticById(ctx, rawCosmeticId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/cosmetics/:id/purchase");
+      const uid = String(ctx.user.id);
+      const cosmeticId = String(rawCosmeticId || "").trim();
+      if (!cosmeticId) {
+        return ctx.json({ status: "error", code: "MISSING_COSMETIC_ID", message: "Cosmetic ID required" }, 422);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      if (!isPremium) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "PREMIUM_REQUIRED",
+            message: "Premium membership required to purchase cosmetics",
+          },
+          403
+        );
+      }
+
+      const item = await ctx.db.get(
+        `SELECT * FROM ${p}profile_cosmetics WHERE id = :cid AND active = 1`,
+        { ":cid": cosmeticId }
+      );
+      if (!item) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Cosmetic not found" }, 404);
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT * FROM ${p}user_cosmetic_ownership WHERE user_id = :uid AND cosmetic_id = :cid`,
+        { ":uid": uid, ":cid": cosmeticId }
+      );
+      if (existing) {
+        return ctx.json({ status: "error", code: "ALREADY_OWNED", message: "Cosmetic already owned" }, 409);
+      }
+
+      const cost = Number(item.token_cost || 0);
+      const refId = await resolveNextPurchaseRefId(ctx.db, uid, `cosmetic_buy:${uid}:${cosmeticId}`);
+      let debitRes;
+      try {
+        debitRes = await debitTokens(
+          ctx.db,
+          {
+            userId: uid,
+            amount: cost,
+            txType: "cosmetic_purchase",
+            refId,
+            description: `Purchase: ${item.title} (${item.rarity})`,
+            source: "cosmetics_store",
+            metadata: { cosmetic_id: cosmeticId, cosmetic_key: item.cosmetic_key, rarity: item.rarity },
+            nowSec,
+          },
+          { prefix: p, requireActiveUser: true, nowSec }
+        );
+      } catch (debitErr) {
+        if (String(debitErr?.message || "").includes("LEDGER_MAINTENANCE_LOCKED")) {
+          return ctx.json({ status: "error", code: "COSMETIC_PURCHASE_FENCED", message: "Purchase blocked by active maintenance or account deletion" }, 503);
+        }
+        throw debitErr;
+      }
+
+      if (!debitRes.ok) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "PAYMENT_FAILED",
+            message: debitRes.error === "INSUFFICIENT_BALANCE" ? "Insufficient AB balance" : "Payment failed",
+            required_tokens: cost,
+            balance: debitRes.balance,
+          },
+          402
+        );
+      }
+
+      const ownershipId = `uco_${uid}_${cosmeticId}`;
+      try {
+        const ownIns = await ctx.db.run(
+          `INSERT INTO ${p}user_cosmetic_ownership
+             (id, user_id, cosmetic_id, tokens_spent, is_active, purchased_at, created_at, updated_at)
+           SELECT :oid, :uid, :cid, :cost, 0, :nowSec, :nowSec, :nowSec
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":oid": ownershipId, ":uid": uid, ":cid": cosmeticId, ":cost": cost, ":nowSec": nowSec }
+        );
+        if (Number(ownIns?.rowsAffected ?? ownIns?.changes ?? 0) === 0) {
+          throw new Error("COSMETIC_OWNERSHIP_FENCED: Ownership grant blocked by active maintenance or account deletion");
+        }
+      } catch (err) {
+        const msg = String(err?.message || "");
+        const postExisting = await ctx.db.get(
+          `SELECT id FROM ${p}user_cosmetic_ownership WHERE user_id = :uid AND cosmetic_id = :cid`,
+          { ":uid": uid, ":cid": cosmeticId }
+        );
+        if (postExisting) {
+          return ctx.json({ status: "error", code: "ALREADY_OWNED", message: "Cosmetic already owned" }, 409);
+        }
+        if (!debitRes.idempotent) {
+          await refundTransaction(
+            ctx.db,
+            {
+              originalTxId: debitRes.transaction.id,
+              userId: uid,
+              reason: "Auto-refund on cosmetic ownership failure",
+              nowSec,
+            },
+            { prefix: p, nowSec }
+          ).catch(async () => {
+            await persistFailedRefundRecord(ctx.db, {
+              userId: uid,
+              amount: cost,
+              refundRefId: `refund:tx:${debitRes.transaction.id}`,
+              originalRefId: refId,
+              source: "cosmetic",
+              description: `Refund: cosmetic ${cosmeticId} ownership failed`,
+              metadata: { cosmetic_id: cosmeticId },
+            });
+          });
+        }
+        if (msg.includes("COSMETIC_OWNERSHIP_FENCED")) {
+          return ctx.json({ status: "error", code: "COSMETIC_OWNERSHIP_FENCED", message: "Ownership grant blocked by active maintenance or account deletion" }, 503);
+        }
+        throw err;
+      }
+
+      const ownershipRow = await ctx.db.get(
+        `SELECT * FROM ${p}user_cosmetic_ownership WHERE user_id = :uid AND cosmetic_id = :cid`,
+        { ":uid": uid, ":cid": cosmeticId }
+      );
+      return ctx.json(
+        {
+          status: "success",
+          cosmetic_id: cosmeticId,
+          tokens_spent: cost,
+          ownership: ownershipRow || { id: ownershipId, user_id: uid, cosmetic_id: cosmeticId, tokens_spent: cost, is_active: 0 },
+          balance: debitRes.balance,
+          new_balance: debitRes.balance,
+          new_tier: computeWalletTier(debitRes.balance),
+        },
+        201
+      );
+    },
+
+    async handleActivateCosmetic(ctx, rawCosmeticId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/cosmetics/:id/activate");
+      const uid = String(ctx.user.id);
+      const cosmeticId = String(rawCosmeticId || "").trim();
+      if (!cosmeticId) {
+        return ctx.json({ status: "error", code: "MISSING_COSMETIC_ID", message: "Cosmetic ID required" }, 422);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      if (!isPremium) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "PREMIUM_REQUIRED",
+            message: "Premium membership required to activate cosmetics",
+          },
+          403
+        );
+      }
+
+      const item = await ctx.db.get(
+        `SELECT id FROM ${p}profile_cosmetics WHERE id = :cid AND active = 1`,
+        { ":cid": cosmeticId }
+      );
+      if (!item) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Cosmetic not found" }, 404);
+      }
+
+      const owned = await ctx.db.get(
+        `SELECT id FROM ${p}user_cosmetic_ownership WHERE user_id = :uid AND cosmetic_id = :cid`,
+        { ":uid": uid, ":cid": cosmeticId }
+      );
+      if (!owned) {
+        return ctx.json({ status: "error", code: "NOT_OWNED", message: "Cosmetic not owned" }, 403);
+      }
+
+      await ctx.db.run(
+        `UPDATE ${p}user_cosmetic_ownership
+         SET is_active = 0, updated_at = :nowSec
+         WHERE user_id = :uid
+           AND is_active = 1
+           AND cosmetic_id != :cid
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":cid": cosmeticId, ":nowSec": nowSec }
+      );
+
+      const actRes = await ctx.db.run(
+        `UPDATE ${p}user_cosmetic_ownership
+         SET is_active = 1, activated_at = :nowSec, updated_at = :nowSec
+         WHERE user_id = :uid
+           AND cosmetic_id = :cid
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":cid": cosmeticId, ":nowSec": nowSec }
+      );
+      if (Number(actRes?.rowsAffected ?? actRes?.changes ?? 0) === 0) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "COSMETIC_ACTIVATE_FENCED",
+            message: "Cosmetic activation blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      return ctx.json({
+        status: "success",
+        active_cosmetic_id: cosmeticId,
+        cosmetic_id: cosmeticId,
+      });
+    },
+
+    async handleGetVpnPlans(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/rewards/vpn/plans");
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const uid = ctx.user?.id ? String(ctx.user.id) : null;
+
+      let isPremium = false;
+      let userPurchases = [];
+      if (uid) {
+        isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+        userPurchases = await ctx.db.all(
+          `SELECT id, plan_id, status, tracking_id, created_at, expires_at
+           FROM ${p}reward_purchases
+           WHERE user_id = :uid
+           ORDER BY created_at DESC, id DESC
+           LIMIT 50`,
+          { ":uid": uid }
+        );
+      }
+
+      const thirtyDaysSec = 30 * 86400;
+      const plans = VPN_PLANS.map((plan) => {
+        const recentPurchase = (userPurchases || []).find((rp) => {
+          if (rp.plan_id !== plan.id || rp.status !== "fulfilled") return false;
+          const createdSec = parseTimestampSec(rp.created_at);
+          return createdSec !== null && (nowSec - createdSec) < thirtyDaysSec;
+        });
+        const purchased = Boolean(recentPurchase);
+        const createdSec = purchased ? parseTimestampSec(recentPurchase.created_at) : 0;
+        const elapsedDays = purchased ? (nowSec - createdSec) / 86400 : 0;
+        const daysRemaining = purchased ? Math.max(0, Math.ceil(30 - elapsedDays)) : null;
+        const nextEligibleAt = purchased ? new Date((createdSec + thirtyDaysSec) * 1000).toISOString() : null;
+        const eligible = !purchased && (!plan.premiumOnly || isPremium);
+
+        return {
+          id: plan.id,
+          gb: plan.gb,
+          cost_ab: plan.costAb,
+          premium_only: plan.premiumOnly,
+          duration_days: plan.durationDays,
+          duration_fa: plan.durationFa,
+          duration_en: plan.durationEn,
+          eligible,
+          purchased,
+          ...(purchased
+            ? {
+                purchased_tracking_id: recentPurchase.tracking_id,
+                purchased_at: new Date(createdSec * 1000).toISOString(),
+                purchased_expires_at: recentPurchase.expires_at
+                  ? new Date((parseTimestampSec(recentPurchase.expires_at) || createdSec) * 1000).toISOString()
+                  : null,
+                days_remaining: daysRemaining,
+                next_eligible_at: nextEligibleAt,
+              }
+            : {}),
+        };
+      });
+
+      return ctx.json({
+        status: "success",
+        is_premium: isPremium,
+        authenticated: Boolean(uid),
+        plans,
+      });
+    },
+
+    async handlePurchaseVpnPlan(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/rewards/vpn/purchase");
+      const uid = String(ctx.user.id);
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const tehranToday = getTehranDateString(nowMs);
+
+      const planId = String(ctx.body?.plan_id || "").trim();
+      if (!planId) {
+        return ctx.json({ status: "error", code: "MISSING_PLAN_ID", message: "plan_id required" }, 422);
+      }
+      const plan = VPN_PLANS.find((item) => item.id === planId);
+      if (!plan) {
+        return ctx.json({ status: "error", code: "INVALID_PLAN", message: "Invalid plan" }, 422);
+      }
+
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      if (plan.premiumOnly && !isPremium) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "PREMIUM_REQUIRED",
+            message: "Premium membership required to purchase this plan",
+          },
+          403
+        );
+      }
+
+      const thirtyDaysSec = 30 * 86400;
+      const recentFulfilled = await ctx.db.get(
+        `SELECT id, tracking_id, created_at
+         FROM ${p}reward_purchases
+         WHERE user_id = :uid AND plan_id = :pid AND status = 'fulfilled'
+           AND created_at > :cutoff
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+        { ":uid": uid, ":pid": plan.id, ":cutoff": nowSec - thirtyDaysSec }
+      );
+      if (recentFulfilled) {
+        const createdSec = parseTimestampSec(recentFulfilled.created_at) || nowSec;
+        const daysRemaining = Math.max(0, Math.ceil(30 - (nowSec - createdSec) / 86400));
+        return ctx.json(
+          {
+            status: "error",
+            code: "PLAN_LIMIT_REACHED",
+            message: `You already purchased this plan. ${daysRemaining} days until next purchase.`,
+            days_remaining: daysRemaining,
+            next_eligible_at: new Date((createdSec + thirtyDaysSec) * 1000).toISOString(),
+            last_tracking_id: recentFulfilled.tracking_id || null,
+          },
+          429
+        );
+      }
+
+      const existingPending = await ctx.db.get(
+        `SELECT id FROM ${p}reward_purchases
+         WHERE user_id = :uid AND plan_id = :pid AND status = 'pending'
+         LIMIT 1`,
+        { ":uid": uid, ":pid": plan.id }
+      );
+      if (existingPending) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "DUPLICATE_PENDING",
+            message: "You already have a pending purchase for this plan. Please wait for fulfillment.",
+            purchase_id: existingPending.id,
+          },
+          409
+        );
+      }
+
+      const refId = await resolveNextPurchaseRefId(
+        ctx.db,
+        uid,
+        `vpn_purchase:${uid}:${plan.id}:${tehranToday}`,
+        { includeRewardPurchaseFailures: true }
+      );
+      let debitRes;
+      try {
+        debitRes = await debitTokens(
+          ctx.db,
+          {
+            userId: uid,
+            amount: plan.costAb,
+            txType: "vpn_purchase",
+            description: `VPN ${plan.gb}GB — ${plan.durationFa}`,
+            refId,
+            source: "vpn_market",
+            metadata: { plan_id: plan.id, vpn_gb: plan.gb, duration_days: plan.durationDays },
+            nowSec,
+          },
+          { prefix: p, requireActiveUser: true, nowSec }
+        );
+      } catch (debitErr) {
+        if (String(debitErr?.message || "").includes("LEDGER_MAINTENANCE_LOCKED")) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "VPN_PURCHASE_FENCED",
+              message: "VPN purchase blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        throw debitErr;
+      }
+
+      if (!debitRes.ok) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "PAYMENT_FAILED",
+            message: debitRes.error === "INSUFFICIENT_BALANCE" ? "Insufficient AB balance" : "Payment failed",
+            required_tokens: plan.costAb,
+            balance: debitRes.balance,
+          },
+          402
+        );
+      }
+
+      if (debitRes.idempotent) {
+        const pendingRow = await ctx.db.get(
+          `SELECT id FROM ${p}reward_purchases
+           WHERE user_id = :uid AND plan_id = :pid AND status = 'pending'
+           LIMIT 1`,
+          { ":uid": uid, ":pid": plan.id }
+        );
+        return ctx.json(
+          {
+            status: "error",
+            code: "DUPLICATE_PENDING",
+            message: "You already have a pending purchase for this plan. Please wait for fulfillment.",
+            purchase_id: pendingRow?.id || null,
+          },
+          409
+        );
+      }
+
+      const trackingId = formatVpnTrackingId(tehranToday);
+      let insertedId = null;
+      try {
+        const ins = await ctx.db.run(
+          `INSERT INTO ${p}reward_purchases
+             (user_id, reward_type, plan_id, plan_name, vpn_gb, cost_ab, duration_days, status, tracking_id, tx_ref_id, created_at, updated_at)
+           SELECT :uid, 'vpn', :pid, :pname, :gb, :cost, :days, 'pending', :tid, :refId, :nowSec, :nowSec
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          {
+            ":uid": uid,
+            ":pid": plan.id,
+            ":pname": plan.planName,
+            ":gb": plan.gb,
+            ":cost": plan.costAb,
+            ":days": plan.durationDays,
+            ":tid": trackingId,
+            ":refId": refId,
+            ":nowSec": nowSec,
+          }
+        );
+        if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
+          throw new Error("VPN_PURCHASE_FENCED: VPN purchase blocked by active maintenance or account deletion");
+        }
+        insertedId = ins?.lastInsertRowid ? Number(ins.lastInsertRowid) : null;
+      } catch (err) {
+        await refundTransaction(
+          ctx.db,
+          {
+            originalTxId: debitRes.transaction.id,
+            userId: uid,
+            reason: `Refund: VPN ${plan.gb}GB purchase failed`,
+            refId: `${refId}_refund`,
+            source: "vpn",
+            metadata: { reason: "purchase_record_failure", plan_id: plan.id },
+            nowSec,
+          },
+          { prefix: p, nowSec }
+        ).catch(async () => {
+          await persistFailedRefundRecord(ctx.db, {
+            userId: uid,
+            amount: plan.costAb,
+            refundRefId: `${refId}_refund`,
+            originalRefId: refId,
+            source: "vpn",
+            description: `Refund: VPN ${plan.gb}GB purchase failed`,
+            metadata: { reason: "purchase_record_failure", plan_id: plan.id },
+          });
+        });
+
+        const errMsg = String(err?.message || "");
+        if (errMsg.includes("UNIQUE constraint failed")) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "DUPLICATE_PENDING",
+              message: "You already have a pending purchase for this plan. Please wait for fulfillment.",
+            },
+            409
+          );
+        }
+        if (errMsg.includes("VPN_PURCHASE_FENCED")) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "VPN_PURCHASE_FENCED",
+              message: "VPN purchase blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        throw err;
+      }
+
+      const purchase = insertedId
+        ? await ctx.db.get(`SELECT * FROM ${p}reward_purchases WHERE id = :id`, { ":id": insertedId })
+        : await ctx.db.get(`SELECT * FROM ${p}reward_purchases WHERE tracking_id = :tid`, { ":tid": trackingId });
+
+      return ctx.json({
+        status: "success",
+        purchase: purchase || {
+          user_id: uid,
+          reward_type: "vpn",
+          plan_id: plan.id,
+          plan_name: plan.planName,
+          vpn_gb: plan.gb,
+          cost_ab: plan.costAb,
+          duration_days: plan.durationDays,
+          status: "pending",
+          tracking_id: trackingId,
+          tx_ref_id: refId,
+          created_at: nowSec,
+        },
+        balance: debitRes.balance,
+        new_balance: debitRes.balance,
+        new_tier: computeWalletTier(debitRes.balance),
+      });
+    },
+
+    async handleGetRewardPurchases(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/rewards/purchases");
+      const uid = String(ctx.user.id);
+      const limit = Math.max(1, Math.min(100, parseInt(ctx.query.get("limit") || "50", 10) || 50));
+      const rows = await ctx.db.all(
+        `SELECT id, reward_type, plan_id, plan_name, vpn_gb, cost_ab, duration_days,
+           status, tracking_id, vpn_link, created_at, fulfilled_at, expires_at
+         FROM ${p}reward_purchases
+         WHERE user_id = :uid
+         ORDER BY created_at DESC, id DESC
+         LIMIT :lim`,
+        { ":uid": uid, ":lim": limit }
+      );
+      return ctx.json({ status: "success", purchases: rows || [] });
     },
 
     // ── 12. Notifications (Read-After-Write Consistent on SQLite) ────────────
@@ -3282,6 +4251,7 @@ export function createCoreEndpointHandlers({
          SET read_status = 1, read_at = :nowSec
          WHERE (id = :idStr OR CAST(id AS TEXT) = :idStr)
            AND user_id = :uid
+           AND deleted_at IS NULL
            AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
         { ":idStr": String(notifId), ":uid": uid, ":nowSec": nowSec }
       );
@@ -3292,14 +4262,65 @@ export function createCoreEndpointHandlers({
       assertPublicDbProxyEnforced(ctx.db, "DELETE /api/notifications/:id");
       const uid = String(ctx.user.id);
       const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
-      await ctx.db.run(
-        `DELETE FROM ${p}notifications
+      const delRes = await ctx.db.run(
+        `UPDATE ${p}notifications
+         SET deleted_at = :nowSec
          WHERE (id = :idStr OR CAST(id AS TEXT) = :idStr)
            AND user_id = :uid
+           AND deleted_at IS NULL
            AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
         { ":idStr": String(notifId), ":uid": uid, ":nowSec": nowSec }
       );
+      if (Number(delRes?.rowsAffected ?? delRes?.changes ?? 0) === 0) {
+        const fenceRow = await ctx.db.get(
+          `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+          { ":uid": uid, ":nowSec": nowSec }
+        );
+        if (Number(fenceRow?.allowed || 0) !== 1) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "NOTIFICATIONS_DELETE_FENCED",
+              message: "Notification deletion blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Notification not found" }, 404);
+      }
       return ctx.json({ status: "success", id: /^\d+$/.test(String(notifId)) ? Number(notifId) : String(notifId), deleted: true });
+    },
+
+    async handleDeleteAllNotifications(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "DELETE /api/notifications");
+      const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const delRes = await ctx.db.run(
+        `UPDATE ${p}notifications
+         SET deleted_at = :nowSec
+         WHERE user_id = :uid
+           AND deleted_at IS NULL
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      const deletedCount = Number(delRes?.rowsAffected ?? delRes?.changes ?? 0);
+      if (deletedCount === 0) {
+        const fenceRow = await ctx.db.get(
+          `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+          { ":uid": uid, ":nowSec": nowSec }
+        );
+        if (Number(fenceRow?.allowed || 0) !== 1) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "NOTIFICATIONS_DELETE_FENCED",
+              message: "Notification deletion blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+      }
+      return ctx.json({ status: "success", deleted_count: deletedCount });
     },
 
     // ── 13. VIP Membership ───────────────────────────────────────────────────
@@ -3635,6 +4656,7 @@ export function createCoreEndpointHandlers({
          SET read_status = 1, read_at = :nowSec
          WHERE user_id = :uid
            AND read_status = 0
+           AND deleted_at IS NULL
            AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
         { ":uid": uid, ":nowSec": nowSec }
       );
@@ -3787,21 +4809,544 @@ export function createCoreEndpointHandlers({
     async handleWheelStatus(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/wheel/status");
       const uid = String(ctx.user.id);
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const todayStr = getTehranDateString(nowMs);
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+
+      const emergency = await ctx.db
+        .get(
+          `SELECT disable_wheel, disable_reward_engine
+           FROM ${p}reward_emergency_controls WHERE id = 1`
+        )
+        .catch(() => null);
+      const cfg = await ctx.db
+        .get(`SELECT * FROM ${p}wheel_config WHERE id = 1`)
+        .catch(() => null);
+      const rewardRows = await ctx.db.all(
+        `SELECT id, reward_type, reward_amount, reward_label, weight, metadata
+         FROM ${p}wheel_rewards
+         WHERE is_active = 1
+         ORDER BY id ASC`
+      );
+
+      const wheelDisabled =
+        Number(emergency?.disable_wheel || 0) === 1 ||
+        Number(emergency?.disable_reward_engine || 0) === 1 ||
+        (cfg ? Number(cfg.is_enabled) === 0 : false);
+      const maintenanceMode = Boolean(cfg && Number(cfg.maintenance_mode) === 1);
+      const dailySpinEnabled = cfg ? Number(cfg.daily_spin_enabled) !== 0 : true;
+      const maxSpins = isPremium
+        ? Math.max(5, Number(cfg?.max_spins_per_user || 3))
+        : Math.max(1, Number(cfg?.max_spins_per_user || 3));
+
+      const dailyRowsToday = await ctx.db.all(
+        `SELECT id, status, expires_at
+         FROM ${p}wheel_spins
+         WHERE user_id = :uid AND spin_type = 'daily' AND spin_date = :today
+         ORDER BY id ASC`,
+        { ":uid": uid, ":today": todayStr }
+      );
+      const usedDailyToday = (dailyRowsToday || []).filter((r) => r.status === "used").length;
+      const availableDailyRows = (dailyRowsToday || []).filter((r) => {
+        if (r.status !== "available") return false;
+        const expSec = parseTimestampSec(r.expires_at);
+        return expSec === null || expSec > nowSec;
+      });
+
+      let dailyRemaining = 0;
+      if (!wheelDisabled && !maintenanceMode && dailySpinEnabled) {
+        dailyRemaining = Math.max(
+          availableDailyRows.length,
+          Math.max(0, maxSpins - usedDailyToday)
+        );
+      }
+
+      const bonusRows = await ctx.db.all(
+        `SELECT id, spin_type, source, expires_at, created_at
+         FROM ${p}wheel_spins
+         WHERE user_id = :uid
+           AND spin_type != 'daily'
+           AND status = 'available'
+           AND (expires_at IS NULL OR expires_at > :nowSec)
+         ORDER BY id ASC`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      const isTypeEnabled = (st) => {
+        if (!cfg) return true;
+        if (st === "daily") return Number(cfg.daily_spin_enabled) !== 0;
+        if (st === "premium") return Number(cfg.premium_spin_enabled) !== 0;
+        if (st === "campaign") return Number(cfg.campaign_spin_enabled) !== 0;
+        if (st === "referral") return Number(cfg.referral_spin_enabled) !== 0;
+        if (st === "mission") return Number(cfg.mission_spin_enabled) !== 0;
+        return true;
+      };
+      const eligibleBonusSpins = wheelDisabled || maintenanceMode
+        ? []
+        : (bonusRows || []).filter((b) => isTypeEnabled(b.spin_type));
+
+      const totalAvailable = wheelDisabled || maintenanceMode
+        ? 0
+        : dailyRemaining + eligibleBonusSpins.length;
+
       const bal = await getBalance(ctx.db, uid, { prefix: p });
+      const segments = (rewardRows || []).map((r) => ({
+        id: r.id,
+        type: r.reward_type,
+        reward_type: r.reward_type,
+        amount: Number(r.reward_amount || 0),
+        reward_amount: Number(r.reward_amount || 0),
+        label: r.reward_label || "",
+        reward_label: r.reward_label || "",
+        weight: Number(r.weight || 1),
+        metadata: safeParseJsonObject(r.metadata, {}),
+      }));
+
       return ctx.json({
         status: "success",
-        can_spin: true,
-        free_spins_remaining: 1,
+        daily_spin: {
+          available: dailyRemaining > 0,
+          spin_id: availableDailyRows[0]?.id ?? null,
+          remaining: dailyRemaining,
+        },
+        premium_spins: eligibleBonusSpins.length,
+        bonus_spins: eligibleBonusSpins.map((s) => ({
+          id: s.id,
+          spin_type: s.spin_type,
+          source: s.source,
+          expires_at: s.expires_at ?? null,
+        })),
+        total_available: totalAvailable,
+        total_allowed: maxSpins,
+        spins_used: usedDailyToday,
+        next_reset_at: getNextTehranMidnightISO(nowMs),
+        config: {
+          is_enabled: !wheelDisabled,
+          segment_count: Number(cfg?.segment_count || 8),
+          maintenance_mode: maintenanceMode,
+        },
+        can_spin: totalAvailable > 0,
+        free_spins_remaining: dailyRemaining,
         balance: bal.balance,
-        segments: [],
+        segments,
+      });
+    },
+
+    async handleWheelSpin(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/wheel/spin");
+      const uid = String(ctx.user.id);
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const todayStr = getTehranDateString(nowMs);
+
+      const emergency = await ctx.db
+        .get(
+          `SELECT disable_wheel, disable_reward_engine
+           FROM ${p}reward_emergency_controls WHERE id = 1`
+        )
+        .catch(() => null);
+      if (
+        Number(emergency?.disable_wheel || 0) === 1 ||
+        Number(emergency?.disable_reward_engine || 0) === 1
+      ) {
+        return ctx.json(
+          { status: "error", code: "WHEEL_DISABLED", message: "Wheel is temporarily disabled" },
+          403
+        );
+      }
+
+      const cfg = await ctx.db
+        .get(`SELECT * FROM ${p}wheel_config WHERE id = 1`)
+        .catch(() => null);
+      if (cfg) {
+        if (Number(cfg.is_enabled) === 0) {
+          return ctx.json(
+            { status: "error", code: "WHEEL_DISABLED", message: "Wheel is disabled" },
+            403
+          );
+        }
+        if (Number(cfg.maintenance_mode) === 1) {
+          return ctx.json(
+            { status: "error", code: "WHEEL_MAINTENANCE", message: "Wheel under maintenance" },
+            503
+          );
+        }
+      }
+
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      const maxSpins = isPremium
+        ? Math.max(5, Number(cfg?.max_spins_per_user || 3))
+        : Math.max(1, Number(cfg?.max_spins_per_user || 3));
+
+      const isTypeEnabled = (st) => {
+        if (!cfg) return true;
+        if (st === "daily") return Number(cfg.daily_spin_enabled) !== 0;
+        if (st === "premium") return Number(cfg.premium_spin_enabled) !== 0;
+        if (st === "campaign") return Number(cfg.campaign_spin_enabled) !== 0;
+        if (st === "referral") return Number(cfg.referral_spin_enabled) !== 0;
+        if (st === "mission") return Number(cfg.mission_spin_enabled) !== 0;
+        return true;
+      };
+
+      const fenceCheckRow = await ctx.db.get(
+        `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      if (Number(fenceCheckRow?.allowed || 0) !== 1) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "WHEEL_SPIN_FENCED",
+            message: "Wheel spin blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      let consumedSpinId = null;
+      let consumedSpinType = null;
+      let consumedViaInsert = false;
+      const requestedSpinId = ctx.body?.spin_id;
+
+      if (requestedSpinId !== undefined && requestedSpinId !== null && requestedSpinId !== "") {
+        const sid = Number(requestedSpinId);
+        if (!Number.isInteger(sid) || sid <= 0) {
+          return ctx.json(
+            { status: "error", code: "INVALID_SPIN_ID", message: "spin_id must be a positive integer" },
+            422
+          );
+        }
+        const spinRow = await ctx.db.get(
+          `SELECT id, spin_type, status, expires_at
+           FROM ${p}wheel_spins
+           WHERE id = :sid AND user_id = :uid`,
+          { ":sid": sid, ":uid": uid }
+        );
+        if (!spinRow || spinRow.status !== "available") {
+          return ctx.json(
+            { status: "error", code: "SPIN_NOT_AVAILABLE", message: "Spin is not available" },
+            409
+          );
+        }
+        const expSec = parseTimestampSec(spinRow.expires_at);
+        if (expSec !== null && expSec <= nowSec) {
+          return ctx.json(
+            { status: "error", code: "SPIN_NOT_AVAILABLE", message: "Spin has expired" },
+            409
+          );
+        }
+        if (!isTypeEnabled(spinRow.spin_type)) {
+          return ctx.json(
+            { status: "error", code: "WHEEL_DISABLED", message: `${spinRow.spin_type} spins are currently disabled` },
+            403
+          );
+        }
+        const upd = await ctx.db.run(
+          `UPDATE ${p}wheel_spins
+           SET status = 'used', used_at = :nowSec
+           WHERE id = :sid
+             AND user_id = :uid
+             AND status = 'available'
+             AND (expires_at IS NULL OR expires_at > :nowSec)
+             AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":sid": sid, ":uid": uid, ":nowSec": nowSec }
+        );
+        if (Number(upd?.rowsAffected ?? upd?.changes ?? 0) !== 1) {
+          return ctx.json(
+            { status: "error", code: "SPIN_NOT_AVAILABLE", message: "Spin is no longer available" },
+            409
+          );
+        }
+        consumedSpinId = sid;
+        consumedSpinType = spinRow.spin_type;
+      } else {
+        // 1. Try existing available daily spin for today (if daily enabled)
+        if (isTypeEnabled("daily")) {
+          const availDaily = await ctx.db.get(
+            `SELECT id FROM ${p}wheel_spins
+             WHERE user_id = :uid
+               AND spin_type = 'daily'
+               AND spin_date = :today
+               AND status = 'available'
+               AND (expires_at IS NULL OR expires_at > :nowSec)
+             ORDER BY id ASC LIMIT 1`,
+            { ":uid": uid, ":today": todayStr, ":nowSec": nowSec }
+          );
+          if (availDaily) {
+            const upd = await ctx.db.run(
+              `UPDATE ${p}wheel_spins
+               SET status = 'used', used_at = :nowSec
+               WHERE id = :sid
+                 AND user_id = :uid
+                 AND status = 'available'
+                 AND (expires_at IS NULL OR expires_at > :nowSec)
+                 AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+              { ":sid": availDaily.id, ":uid": uid, ":nowSec": nowSec }
+            );
+            if (Number(upd?.rowsAffected ?? upd?.changes ?? 0) === 1) {
+              consumedSpinId = Number(availDaily.id);
+              consumedSpinType = "daily";
+            }
+          }
+
+          // 2. Otherwise atomically allocate + consume one daily spin up to maxSpins
+          if (consumedSpinId === null) {
+            const ins = await ctx.db.run(
+              `INSERT INTO ${p}wheel_spins
+                 (user_id, spin_type, source, status, spin_date, created_at, used_at)
+               SELECT :uid, 'daily', 'daily_free', 'used', :today, :nowSec, :nowSec
+               FROM (SELECT 1)
+               WHERE (
+                 SELECT COUNT(*) FROM ${p}wheel_spins
+                 WHERE user_id = :uid AND spin_type = 'daily' AND spin_date = :today
+                   AND (status = 'used' OR (status = 'available' AND (expires_at IS NULL OR expires_at > :nowSec)))
+               ) < :maxSpins
+                 AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+              { ":uid": uid, ":today": todayStr, ":nowSec": nowSec, ":maxSpins": maxSpins }
+            );
+            if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 1) {
+              if (ins?.lastInsertRowid) {
+                consumedSpinId = Number(ins.lastInsertRowid);
+              } else {
+                const lastRow = await ctx.db.get(
+                  `SELECT id FROM ${p}wheel_spins WHERE user_id = :uid AND spin_date = :today ORDER BY id DESC LIMIT 1`,
+                  { ":uid": uid, ":today": todayStr }
+                );
+                consumedSpinId = Number(lastRow?.id || 0);
+              }
+              consumedSpinType = "daily";
+              consumedViaInsert = true;
+            }
+          }
+        }
+
+        // 3. Fallback to any available unexpired bonus spin whose type is enabled
+        if (consumedSpinId === null) {
+          const bonusCandidates = await ctx.db.all(
+            `SELECT id, spin_type FROM ${p}wheel_spins
+             WHERE user_id = :uid
+               AND spin_type != 'daily'
+               AND status = 'available'
+               AND (expires_at IS NULL OR expires_at > :nowSec)
+             ORDER BY id ASC`,
+            { ":uid": uid, ":nowSec": nowSec }
+          );
+          for (const cand of bonusCandidates || []) {
+            if (!isTypeEnabled(cand.spin_type)) continue;
+            const upd = await ctx.db.run(
+              `UPDATE ${p}wheel_spins
+               SET status = 'used', used_at = :nowSec
+               WHERE id = :sid
+                 AND user_id = :uid
+                 AND status = 'available'
+                 AND (expires_at IS NULL OR expires_at > :nowSec)
+                 AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+              { ":sid": cand.id, ":uid": uid, ":nowSec": nowSec }
+            );
+            if (Number(upd?.rowsAffected ?? upd?.changes ?? 0) === 1) {
+              consumedSpinId = Number(cand.id);
+              consumedSpinType = cand.spin_type;
+              break;
+            }
+          }
+        }
+
+        if (consumedSpinId === null) {
+          return ctx.json(
+            { status: "error", code: "NO_SPINS", message: "No spins available" },
+            409
+          );
+        }
+      }
+
+      const pool = await ctx.db.all(
+        `SELECT id, reward_type, reward_amount, reward_label, weight, metadata
+         FROM ${p}wheel_rewards
+         WHERE is_active = 1
+         ORDER BY id ASC`
+      );
+
+      let chosen = null;
+      if (pool && pool.length > 0) {
+        const weights = pool.map((item) => Math.max(0, Number(item.weight || 0)));
+        const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+        if (totalWeight > 0) {
+          let r = randomFloatUnit() * totalWeight;
+          for (let i = 0; i < pool.length; i++) {
+            r -= weights[i];
+            if (r <= 0) {
+              chosen = pool[i];
+              break;
+            }
+          }
+          if (!chosen) chosen = pool[pool.length - 1];
+        } else {
+          chosen = pool[Math.floor(randomFloatUnit() * pool.length)];
+        }
+      }
+
+      const rewardType = chosen ? String(chosen.reward_type || "no_reward") : "no_reward";
+      const rewardAmount = chosen ? Math.max(0, Math.floor(Number(chosen.reward_amount || 0))) : 0;
+      const rewardLabel = chosen ? String(chosen.reward_label || "") : "جایزه‌ای تنظیم نشده است";
+      const rewardMeta = chosen ? safeParseJsonObject(chosen.metadata, {}) : {};
+
+      const grantedBonusSpinIds = [];
+      async function rollbackConsumedSpin() {
+        if (consumedSpinId === null) return;
+        await ctx.db.run(
+          `DELETE FROM ${p}wheel_history WHERE user_id = :uid AND spin_id = :sid`,
+          { ":uid": uid, ":sid": consumedSpinId }
+        ).catch(() => {});
+        for (const bonusId of grantedBonusSpinIds) {
+          await ctx.db.run(
+            `DELETE FROM ${p}wheel_spins WHERE id = :bid AND user_id = :uid`,
+            { ":bid": bonusId, ":uid": uid }
+          ).catch(() => {});
+        }
+        if (consumedViaInsert) {
+          await ctx.db.run(
+            `DELETE FROM ${p}wheel_spins WHERE id = :sid AND user_id = :uid`,
+            { ":sid": consumedSpinId, ":uid": uid }
+          ).catch(() => {});
+        } else {
+          await ctx.db.run(
+            `UPDATE ${p}wheel_spins SET status = 'available', used_at = NULL WHERE id = :sid AND user_id = :uid`,
+            { ":sid": consumedSpinId, ":uid": uid }
+          ).catch(() => {});
+        }
+      }
+
+      let creditRes = null;
+      try {
+        const histIns = await ctx.db.run(
+          `INSERT INTO ${p}wheel_history
+             (user_id, spin_id, reward_type, reward_amount, reward_label, spin_type, metadata, created_at)
+           SELECT :uid, :sid, :rtype, :ramt, :rlbl, :stype, :meta, :nowSec
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          {
+            ":uid": uid,
+            ":sid": consumedSpinId,
+            ":rtype": rewardType,
+            ":ramt": rewardAmount,
+            ":rlbl": rewardLabel,
+            ":stype": consumedSpinType || "daily",
+            ":meta": JSON.stringify({ ...rewardMeta, reward_id: chosen?.id ?? null }),
+            ":nowSec": nowSec,
+          }
+        );
+        if (Number(histIns?.rowsAffected ?? histIns?.changes ?? 0) === 0) {
+          throw new Error("WHEEL_SPIN_FENCED: Wheel history insert blocked by active maintenance or account deletion");
+        }
+
+        if (rewardType === "spin" && rewardAmount > 0) {
+          const expSec = nowSec + 7 * 86400;
+          const count = Math.min(10, rewardAmount);
+          for (let i = 0; i < count; i++) {
+            const bIns = await ctx.db.run(
+              `INSERT INTO ${p}wheel_spins
+                 (user_id, spin_type, source, status, spin_date, expires_at, created_at)
+               SELECT :uid, 'premium', 'wheel_bonus', 'available', :today, :expSec, :nowSec
+               FROM (SELECT 1)
+               WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+              { ":uid": uid, ":today": todayStr, ":expSec": expSec, ":nowSec": nowSec }
+            );
+            if (Number(bIns?.rowsAffected ?? bIns?.changes ?? 0) === 0) {
+              throw new Error("WHEEL_SPIN_FENCED: Bonus spin grant blocked by active maintenance or account deletion");
+            }
+            if (bIns?.lastInsertRowid) {
+              grantedBonusSpinIds.push(Number(bIns.lastInsertRowid));
+            }
+          }
+        } else if (rewardAmount > 0) {
+          creditRes = await creditTokens(
+            ctx.db,
+            {
+              userId: uid,
+              amount: rewardAmount,
+              txType: "wheel_reward",
+              description: rewardLabel || `Wheel reward (${rewardType})`,
+              refId: `wheel:${uid}:${todayStr}:${consumedSpinId}`,
+              source: "wheel",
+              metadata: {
+                spin_id: consumedSpinId,
+                spin_type: consumedSpinType,
+                reward_id: chosen?.id ?? null,
+                reward_type: rewardType,
+              },
+              nowSec,
+            },
+            { prefix: p, requireActiveUser: true, nowSec }
+          );
+        }
+      } catch (grantErr) {
+        await rollbackConsumedSpin();
+        const errMsg = String(grantErr?.message || "");
+        if (errMsg.includes("LEDGER_MAINTENANCE_LOCKED") || errMsg.includes("WHEEL_SPIN_FENCED")) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "WHEEL_SPIN_FENCED",
+              message: "Wheel spin blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        throw grantErr;
+      }
+
+      const bal = creditRes ? { balance: creditRes.balance } : await getBalance(ctx.db, uid, { prefix: p });
+      return ctx.json({
+        status: "success",
+        spin_id: consumedSpinId,
+        spin_type: consumedSpinType,
+        reward: {
+          id: chosen?.id ?? null,
+          type: rewardType,
+          reward_type: rewardType,
+          amount: rewardAmount,
+          reward_amount: rewardAmount,
+          label: rewardLabel,
+          reward_label: rewardLabel,
+        },
+        balance: bal.balance,
+        new_balance: bal.balance,
+        new_tier: computeWalletTier(bal.balance),
+        tx_id: creditRes?.transaction?.id ?? null,
       });
     },
 
     async handleWheelHistory(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/wheel/history");
+      const uid = String(ctx.user.id);
+      const offset = Math.max(0, parseInt(ctx.query.get("offset") || "0", 10) || 0);
+      const limit = Math.max(1, Math.min(50, parseInt(ctx.query.get("limit") || "20", 10) || 20));
+      const countRow = await ctx.db.get(
+        `SELECT COUNT(*) AS cnt FROM ${p}wheel_history WHERE user_id = :uid`,
+        { ":uid": uid }
+      );
+      const total = Number(countRow?.cnt || 0);
+      const rows = await ctx.db.all(
+        `SELECT id, spin_id, reward_type, reward_amount, reward_label, spin_type, metadata, created_at
+         FROM ${p}wheel_history
+         WHERE user_id = :uid
+         ORDER BY created_at DESC, id DESC
+         LIMIT :lim OFFSET :off`,
+        { ":uid": uid, ":lim": limit, ":off": offset }
+      );
+      const history = (rows || []).map((r) => ({
+        ...r,
+        reward_amount: Number(r.reward_amount || 0),
+        metadata: safeParseJsonObject(r.metadata, {}),
+      }));
       return ctx.json({
         status: "success",
-        history: [],
+        total,
+        offset,
+        limit,
+        hasMore: offset + history.length < total,
+        history,
       });
     },
 
@@ -3850,7 +5395,125 @@ export function createCoreEndpointHandlers({
 
     async handleAdvertisementsPopups(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/advertisements/popups");
-      return ctx.json({ status: "success", popups: [] });
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const uid = ctx.user?.id ? String(ctx.user.id) : null;
+
+      if (uid) {
+        const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+        if (isPremium) {
+          const prefRow = await ctx.db
+            .get(
+              `SELECT ch_promotions FROM ${p}notification_settings WHERE user_id = :uid`,
+              { ":uid": uid }
+            )
+            .catch(() => null);
+          const pref = String(prefRow?.ch_promotions || "none");
+          if (pref === "none") {
+            return ctx.json({ status: "success", popup: null, popups: [] });
+          }
+        }
+      }
+
+      const activePopups = await ctx.db.all(
+        `SELECT p.id, p.campaign_id, p.title, p.body_text, p.button_label, p.button_url,
+           p.image_url, p.display_order, p.cooldown_seconds
+         FROM ${p}ad_popups p
+         JOIN ${p}ad_campaigns c ON c.id = p.campaign_id
+         WHERE p.is_active = 1 AND c.status = 'active'
+         ORDER BY p.display_order ASC, p.created_at ASC`
+      );
+
+      if (!activePopups || activePopups.length === 0) {
+        return ctx.json({ status: "success", popup: null, popups: [] });
+      }
+
+      const eligible = [];
+      for (const pop of activePopups) {
+        const cooldownSec = Math.max(0, Number(pop.cooldown_seconds ?? 86400));
+        if (uid) {
+          const shownRow = await ctx.db
+            .get(
+              `SELECT sections FROM ${p}app_content WHERE id = :cid`,
+              { ":cid": `adp_shown:${uid}:${pop.id}` }
+            )
+            .catch(() => null);
+          if (shownRow?.sections) {
+            const parsed = safeParseJsonObject(shownRow.sections, {});
+            const shownAt = Number(parsed.shown_at || 0);
+            if (shownAt > 0 && nowSec - shownAt < cooldownSec) {
+              continue;
+            }
+          }
+        }
+        eligible.push({
+          id: pop.id,
+          campaign_id: pop.campaign_id,
+          title: pop.title,
+          body_text: pop.body_text,
+          button_label: pop.button_label || "",
+          button_url: pop.button_url || "",
+          image_url: pop.image_url || "",
+          cooldown_seconds: cooldownSec,
+        });
+      }
+
+      return ctx.json({
+        status: "success",
+        popup: eligible[0] || null,
+        popups: eligible,
+      });
+    },
+
+    async handleMarkPopupShown(ctx, rawPopupId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/advertisements/popups/:id/shown");
+      const uid = String(ctx.user.id);
+      const popupId = String(rawPopupId || "").trim();
+      if (!/^[A-Za-z0-9_-]{3,64}$/.test(popupId)) {
+        return ctx.json({ status: "error", code: "INVALID_POPUP_ID", message: "Invalid popup id" }, 400);
+      }
+
+      const popup = await ctx.db.get(
+        `SELECT p.id, p.cooldown_seconds
+         FROM ${p}ad_popups p
+         JOIN ${p}ad_campaigns c ON c.id = p.campaign_id
+         WHERE p.id = :pid AND p.is_active = 1 AND c.status = 'active'`,
+        { ":pid": popupId }
+      );
+      if (!popup) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Popup not found or inactive" }, 404);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+
+      const cooldownSec = Math.max(0, Number(popup.cooldown_seconds ?? 86400));
+      const contentId = `adp_shown:${uid}:${popupId}`;
+      const payloadStr = JSON.stringify({ shown_at: nowSec, cooldown_seconds: cooldownSec });
+
+      const upd = await ctx.db.run(
+        `INSERT INTO ${p}app_content (id, title, sections, updated_at)
+         SELECT :cid, 'AD_POPUP_SHOWN', :sec, :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+         ON CONFLICT(id) DO UPDATE SET
+           sections = excluded.sections,
+           updated_at = excluded.updated_at
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":cid": contentId, ":sec": payloadStr, ":uid": uid, ":nowSec": nowSec }
+      );
+      if (Number(upd?.rowsAffected ?? upd?.changes ?? 0) === 0) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "POPUP_SHOWN_FENCED",
+            message: "Popup impression blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      return ctx.json({ status: "success" });
     },
 
     async handleAdvertisementsRequiredChannels(ctx) {
@@ -3866,6 +5529,415 @@ export function createCoreEndpointHandlers({
     async handleNotifDiagReport(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/notif-diag-report");
       return ctx.json({ status: "success" });
+    },
+
+    // ── Calendar Reminders ─────────────────────────────────────────────────
+    async handleListCalendarReminders(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/calendar/reminders");
+      const uid = String(ctx.user.id);
+      const rows = await ctx.db.all(
+        `SELECT id, user_id, event_key, event_title, event_country, event_timestamp, lead_minutes, fired_at, created_at
+         FROM ${p}calendar_reminders
+         WHERE user_id = :uid
+         ORDER BY event_timestamp ASC, id ASC`,
+        { ":uid": uid }
+      );
+      const reminders = (rows || []).map((r) => {
+        const tsSec = parseTimestampSec(r.event_timestamp);
+        return {
+          ...r,
+          event_timestamp: tsSec !== null ? new Date(tsSec * 1000).toISOString() : r.event_timestamp,
+        };
+      });
+      return ctx.json({ status: "success", reminders });
+    },
+
+    async handleUpsertCalendarReminder(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/calendar/reminders");
+      const uid = String(ctx.user.id);
+      const body = ctx.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "Input should be a valid object" }, 422);
+      }
+      const eventKey = String(body.event_key || "").trim().slice(0, 255);
+      if (!eventKey) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "event_key is required" }, 422);
+      }
+      const leadMinutes = Number(body.lead_minutes);
+      if (![15, 60, 1440].includes(leadMinutes)) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "lead_minutes must be 15, 60, or 1440" }, 422);
+      }
+      if (!body.event_timestamp || (typeof body.event_timestamp !== "string" && typeof body.event_timestamp !== "number")) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "event_timestamp is required" }, 422);
+      }
+      const eventTsSec = parseTimestampSec(body.event_timestamp);
+      if (eventTsSec === null) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "event_timestamp must be a valid date/timestamp" }, 422);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+
+      const eventTitle = String(body.event_title || "").slice(0, 256);
+      const eventCountry = String(body.event_country || "").slice(0, 16);
+
+      const res = await ctx.db.run(
+        `INSERT INTO ${p}calendar_reminders
+           (user_id, event_key, event_title, event_country, event_timestamp, lead_minutes, fired_at, created_at)
+         SELECT :uid, :ek, :etitle, :ecountry, :ets, :lead, NULL, :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+         ON CONFLICT(user_id, event_key) DO UPDATE SET
+           event_title = excluded.event_title,
+           event_country = excluded.event_country,
+           event_timestamp = excluded.event_timestamp,
+           lead_minutes = excluded.lead_minutes,
+           fired_at = NULL
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        {
+          ":uid": uid,
+          ":ek": eventKey,
+          ":etitle": eventTitle,
+          ":ecountry": eventCountry,
+          ":ets": eventTsSec,
+          ":lead": leadMinutes,
+          ":nowSec": nowSec,
+        }
+      );
+      if (Number(res?.rowsAffected ?? res?.changes ?? 0) === 0) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "REMINDER_UPSERT_FENCED",
+            message: "Calendar reminder blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      const row = await ctx.db.get(
+        `SELECT id, user_id, event_key, event_title, event_country, event_timestamp, lead_minutes, fired_at, created_at
+         FROM ${p}calendar_reminders WHERE user_id = :uid AND event_key = :ek`,
+        { ":uid": uid, ":ek": eventKey }
+      );
+      const reminder = row
+        ? { ...row, event_timestamp: new Date((parseTimestampSec(row.event_timestamp) || eventTsSec) * 1000).toISOString() }
+        : null;
+      return ctx.json({ status: "success", reminder });
+    },
+
+    async handleDeleteCalendarReminder(ctx, rawKey) {
+      assertPublicDbProxyEnforced(ctx.db, "DELETE /api/calendar/reminders/:key");
+      const uid = String(ctx.user.id);
+      const rawCandidate = rawKey !== undefined && rawKey !== null && rawKey !== ""
+        ? String(rawKey)
+        : String(ctx.query?.get("event_key") || ctx.body?.event_key || "");
+      let decodedRaw;
+      try {
+        decodedRaw = decodeURIComponent(rawCandidate);
+      } catch {
+        return ctx.json({ status: "error", code: "INVALID_EVENT_KEY", message: "Invalid event key encoding" }, 400);
+      }
+      const trimmedCandidate = rawCandidate.trim();
+      const decodedTrimmed = decodedRaw.trim();
+      if (
+        trimmedCandidate === "." ||
+        trimmedCandidate === ".." ||
+        trimmedCandidate.includes("..") ||
+        /[\x00-\x1f\\]/.test(decodedRaw) ||
+        decodedTrimmed === "." ||
+        decodedTrimmed === ".." ||
+        decodedTrimmed.includes("..")
+      ) {
+        return ctx.json({ status: "error", code: "INVALID_EVENT_KEY", message: "Invalid event key" }, 400);
+      }
+      const decodedKey = decodedTrimmed.slice(0, 255);
+      if (!decodedKey) {
+        return ctx.json({ status: "error", code: "MISSING_EVENT_KEY", message: "event_key is required" }, 400);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const del = await ctx.db.run(
+        `DELETE FROM ${p}calendar_reminders
+         WHERE user_id = :uid
+           AND event_key = :ek
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":ek": decodedKey, ":nowSec": nowSec }
+      );
+      if (Number(del?.rowsAffected ?? del?.changes ?? 0) === 0) {
+        const stillExists = await ctx.db.get(
+          `SELECT id FROM ${p}calendar_reminders WHERE user_id = :uid AND event_key = :ek`,
+          { ":uid": uid, ":ek": decodedKey }
+        );
+        if (stillExists) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "REMINDER_DELETE_FENCED",
+              message: "Calendar reminder removal blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Reminder not found" }, 404);
+      }
+      return ctx.json({ status: "success" });
+    },
+
+    // ── Notification Settings & Platform Settings ──────────────────────────
+    async handleGetNotificationSettings(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/notifications/settings");
+      const uid = String(ctx.user.id);
+      const row = await ctx.db.get(
+        `SELECT ${LEGACY_NOTIFICATION_COLUMNS.join(", ")}
+         FROM ${p}notification_settings WHERE user_id = :uid`,
+        { ":uid": uid }
+      );
+      const settings = {};
+      for (const col of LEGACY_NOTIFICATION_COLUMNS) {
+        settings[col] = row ? Boolean(row[col]) : LEGACY_NOTIFICATION_DEFAULTS[col];
+      }
+      const preferences = { ...settings };
+      return ctx.json({ status: "success", preferences, settings });
+    },
+
+    async handleUpdateNotificationSettings(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "PUT /api/notifications/settings");
+      const uid = String(ctx.user.id);
+      const body = ctx.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "Input should be a valid object" }, 422);
+      }
+      let prefsInput = body;
+      if (Object.prototype.hasOwnProperty.call(body, "preferences")) {
+        if (!body.preferences || typeof body.preferences !== "object" || Array.isArray(body.preferences)) {
+          return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "preferences must be a valid object" }, 422);
+        }
+        prefsInput = body.preferences;
+      }
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+
+      const existing = await ctx.db.get(
+        `SELECT ${LEGACY_NOTIFICATION_COLUMNS.join(", ")}
+         FROM ${p}notification_settings WHERE user_id = :uid`,
+        { ":uid": uid }
+      );
+      const merged = {};
+      for (const col of LEGACY_NOTIFICATION_COLUMNS) {
+        if (Object.prototype.hasOwnProperty.call(prefsInput, col)) {
+          if (typeof prefsInput[col] !== "boolean") {
+            return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: `${col} must be a boolean` }, 422);
+          }
+          merged[col] = prefsInput[col];
+        } else {
+          merged[col] = existing ? Boolean(existing[col]) : LEGACY_NOTIFICATION_DEFAULTS[col];
+        }
+      }
+
+      const params = { ":uid": uid, ":nowSec": nowSec };
+      for (const col of LEGACY_NOTIFICATION_COLUMNS) {
+        params[`:${col}`] = merged[col] ? 1 : 0;
+      }
+      const colList = LEGACY_NOTIFICATION_COLUMNS.join(", ");
+      const valList = LEGACY_NOTIFICATION_COLUMNS.map((c) => `:${c}`).join(", ");
+      const setList = LEGACY_NOTIFICATION_COLUMNS.map((c) => `${c} = excluded.${c}`).join(", ");
+
+      const res = await ctx.db.run(
+        `INSERT INTO ${p}notification_settings (user_id, ${colList}, updated_at)
+         SELECT :uid, ${valList}, :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+         ON CONFLICT(user_id) DO UPDATE SET
+           ${setList},
+           updated_at = excluded.updated_at
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        params
+      );
+      if (Number(res?.rowsAffected ?? res?.changes ?? 0) === 0) {
+        return ctx.json(
+          { status: "error", code: "SETTINGS_UPDATE_FENCED", message: "Settings update blocked by active maintenance or account deletion" },
+          503
+        );
+      }
+      const preferences = { ...merged };
+      return ctx.json({ status: "success", preferences, settings: merged });
+    },
+
+    async handleGetNotificationPlatformSettings(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/notifications/platform/settings");
+      const uid = String(ctx.user.id);
+      const row = await ctx.db.get(
+        `SELECT ${PLATFORM_CHANNEL_COLUMNS.join(", ")}
+         FROM ${p}notification_settings WHERE user_id = :uid`,
+        { ":uid": uid }
+      );
+      const settings = {};
+      for (const col of PLATFORM_CHANNEL_COLUMNS) {
+        settings[col] = row?.[col] ? String(row[col]) : PLATFORM_CHANNEL_DEFAULTS[col];
+      }
+      return ctx.json({ status: "success", settings });
+    },
+
+    async handleUpdateNotificationPlatformSettings(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "PUT /api/notifications/platform/settings");
+      const uid = String(ctx.user.id);
+      const body = ctx.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "Input should be a valid object" }, 422);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      for (const col of PLATFORM_CHANNEL_COLUMNS) {
+        if (Object.prototype.hasOwnProperty.call(body, col)) {
+          const val = String(body[col] || "");
+          if (!VALID_NOTIFICATION_CHANNELS.includes(val)) {
+            return ctx.json(
+              { status: "error", code: "INVALID_CHANNEL", message: `${col} must be one of: none, mini_app, telegram, both` },
+              422
+            );
+          }
+        }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(body, "ch_promotions") && body.ch_promotions !== "none") {
+        const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+        if (!isPremium) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "PREMIUM_REQUIRED",
+              message: "Advertisement settings are only available for Premium members.",
+            },
+            403
+          );
+        }
+      }
+
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+      const existing = await ctx.db.get(
+        `SELECT ${PLATFORM_CHANNEL_COLUMNS.join(", ")}
+         FROM ${p}notification_settings WHERE user_id = :uid`,
+        { ":uid": uid }
+      );
+      const merged = {};
+      const params = { ":uid": uid, ":nowSec": nowSec };
+      for (const col of PLATFORM_CHANNEL_COLUMNS) {
+        const val = Object.prototype.hasOwnProperty.call(body, col)
+          ? String(body[col])
+          : (existing?.[col] ? String(existing[col]) : PLATFORM_CHANNEL_DEFAULTS[col]);
+        merged[col] = val;
+        params[`:${col}`] = val;
+      }
+
+      const colList = PLATFORM_CHANNEL_COLUMNS.join(", ");
+      const valList = PLATFORM_CHANNEL_COLUMNS.map((c) => `:${c}`).join(", ");
+      const setList = PLATFORM_CHANNEL_COLUMNS.map((c) => `${c} = excluded.${c}`).join(", ");
+
+      const res = await ctx.db.run(
+        `INSERT INTO ${p}notification_settings (user_id, ${colList}, updated_at)
+         SELECT :uid, ${valList}, :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+         ON CONFLICT(user_id) DO UPDATE SET
+           ${setList},
+           updated_at = excluded.updated_at
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        params
+      );
+      if (Number(res?.rowsAffected ?? res?.changes ?? 0) === 0) {
+        return ctx.json(
+          { status: "error", code: "SETTINGS_UPDATE_FENCED", message: "Platform settings update blocked by active maintenance or account deletion" },
+          503
+        );
+      }
+      return ctx.json({ status: "success", settings: merged });
+    },
+
+    // ── Direct User Bot Notify (POST /api/notify) ──────────────────────────
+    async handleNotifyUser(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/notify");
+      const uid = String(ctx.user.id);
+      const body = ctx.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "Input should be a valid object" }, 422);
+      }
+      const message = typeof body.message === "string" ? body.message.trim() : "";
+      if (!message) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "String should have at least 1 character" }, 422);
+      }
+      if (message.length > 4096) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "String should have at most 4096 characters" }, 422);
+      }
+
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const todayStr = getTehranDateString(nowMs);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+
+      const fenceRow = await ctx.db.get(
+        `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      if (Number(fenceRow?.allowed || 0) !== 1) {
+        return ctx.json(
+          { status: "error", code: "NOTIFY_FENCED", message: "Notification blocked by active maintenance or account deletion" },
+          503
+        );
+      }
+
+      const rlKey = `rl:notify:${uid}:${todayStr}`;
+      const existingRl = await ctx.db
+        .get(`SELECT sections FROM ${p}app_content WHERE id = :id`, { ":id": rlKey })
+        .catch(() => null);
+      const currentCount = Number(safeParseJsonObject(existingRl?.sections, {}).count || 0);
+      if (currentCount >= 5) {
+        return ctx.json(
+          { status: "error", code: "RATE_LIMITED", message: "Daily notification limit reached (5 per day)." },
+          429
+        );
+      }
+
+      const nextCount = currentCount + 1;
+      const rlRes = await ctx.db.run(
+        `INSERT INTO ${p}app_content (id, title, sections, updated_at)
+         SELECT :id, 'NOTIFY_DAILY_RL', :sec, :nowSec
+         FROM (SELECT 1)
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+           AND COALESCE(CAST(json_extract((SELECT sections FROM ${p}app_content WHERE id = :id), '$.count') AS INTEGER), 0) < 5
+         ON CONFLICT(id) DO UPDATE SET
+           sections = json_set(
+             CASE WHEN json_valid(${p}app_content.sections) THEN ${p}app_content.sections ELSE '{}' END,
+             '$.count',
+             COALESCE(CAST(json_extract(${p}app_content.sections, '$.count') AS INTEGER), 0) + 1
+           ),
+           updated_at = excluded.updated_at
+         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+           AND COALESCE(CAST(json_extract(${p}app_content.sections, '$.count') AS INTEGER), 0) < 5`,
+        { ":id": rlKey, ":sec": JSON.stringify({ count: nextCount }), ":uid": uid, ":nowSec": nowSec }
+      );
+      if (Number(rlRes?.rowsAffected ?? rlRes?.changes ?? 0) === 0) {
+        return ctx.json(
+          { status: "error", code: "RATE_LIMITED", message: "Daily notification limit reached (5 per day)." },
+          429
+        );
+      }
+
+      const botConfigured = await privilegedGateway.isBotConfigured();
+      if (!botConfigured || !apiClient || typeof apiClient.sendMessage !== "function") {
+        return ctx.json({ status: "skipped", sent: false, reason: "bot_not_configured" });
+      }
+
+      try {
+        await apiClient.sendMessage({
+          chat_id: Number(uid) || uid,
+          text: message,
+          disable_web_page_preview: true,
+        });
+        return ctx.json({ status: "success", sent: true });
+      } catch {
+        return ctx.json({ status: "skipped", sent: false });
+      }
     },
 
     async handleAdminIsAdmin(ctx) {
