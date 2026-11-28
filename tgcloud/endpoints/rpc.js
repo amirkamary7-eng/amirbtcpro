@@ -47,9 +47,9 @@ export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/api\/news(?:\/(?:translate|Reactions))?$/,
   /^\/api\/analyses(?:\/[A-Za-z0-9_-]+(?:\/view)?)?$/,
   /^\/api\/charts\/resolve$/,
-  /^\/api\/calendar\/(?:events|reminders(?:\/[A-Za-z0-9_-]+)?)$/,
+  /^\/api\/calendar\/(?:events|reminders(?:\/(?:[A-Za-z0-9_.~!*'():@,;+=-]|%[0-9A-Fa-f]{2})+)?)$/,
   /^\/api\/sessions\/(?:heartbeat|online)$/,
-  /^\/api\/advertisements\/(?:popups(?:\/[A-Za-z0-9_-]+)?|required-channels|image\/[A-Za-z0-9_.-]+)$/,
+  /^\/api\/advertisements\/(?:popups(?:\/[A-Za-z0-9_-]+(?:\/shown)?)?|required-channels|image\/[A-Za-z0-9_.-]+)$/,
   /^\/api\/content\/[A-Za-z0-9_-]+$/,
   /^\/api\/users\/(?:bootstrap|me(?:\/settings)?|lang|beta-seen|check-join)$/,
   /^\/api\/check-join$/,
@@ -62,9 +62,11 @@ export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/api\/alerts(?:\/[A-Za-z0-9_-]+)?$/,
   /^\/api\/tickets(?:\/all|\/[A-Za-z0-9_-]+(?:\/(?:messages|reply))?)?$/,
   /^\/api\/campaigns(?:\/[A-Za-z0-9_-]+\/register)?$/,
-  /^\/api\/cosmetics(?:\/(?:catalog|me|purchase|equip|avatar\/upload))?$/,
+  /^\/api\/cosmetics(?:\/(?:catalog|me|mine|purchase|equip|avatar\/upload|[A-Za-z0-9_-]+\/(?:purchase|activate)))?$/,
+  /^\/api\/rewards\/(?:vpn\/(?:plans|purchase)|purchases)$/,
   /^\/api\/notifications(?:\/(?:unread-count|read-all|settings|platform\/settings|\d+(?:\/read)?))?$/,
   /^\/api\/notif-diag-report$/,
+  /^\/api\/notify$/,
   /^\/api\/membership\/(?:status|requirement|rules(?:\/accept)?|accept-rules|request|UID|welcome-shown|admin-Requests|admin-Users)$/,
   /^\/api\/assistant\/(?:limits|chat|Info|analyze|pro)$/,
   /^\/api\/admin\/(?:is-admin|stats|dashboard|system-health|users(?:\/(?:premium|Points))?|withdrawals(?:\/[A-Za-z0-9_-]+\/(?:approve|reject|mark-paid))?|tickets(?:\/[A-Za-z0-9_-]+(?:\/(?:reply|close))?)?|broadcast|broadcasts|campaigns(?:\/[A-Za-z0-9_-]+(?:\/registrations(?:\/export)?)?)?|membership\/[A-Za-z0-9_\/-]+|notifications\/[A-Za-z0-9_\/-]+|reward-center\/[A-Za-z0-9_\/-]+|rewards(?:\/[A-Za-z0-9_\/-]+)?|reward-purchases(?:\/[A-Za-z0-9_\/-]+)?|alert-economy\/dashboard|analyses|content\/[A-Za-z0-9_-]+|logs|maintenance(?:\/notif-texts)?|referrals|transactions|wallet\/[A-Za-z0-9_\/-]+|wheel\/[A-Za-z0-9_\/-]+|cosmetics\/[A-Za-z0-9_\/-]+|Settings)$/,
@@ -174,11 +176,17 @@ export function validateRpcInputEnvelope(input) {
     };
   }
 
-  // Reject control characters, backslashes, or encoded/unencoded path traversal
+  const qIdx = rawPathInput.indexOf("?");
+  const rawPathname = qIdx >= 0 ? rawPathInput.slice(0, qIdx) : rawPathInput;
+  const inlineQuery = qIdx >= 0 ? rawPathInput.slice(qIdx + 1) : "";
+
+  // Reject control characters, backslashes, or encoded/unencoded/double-encoded/single-dot path traversal
   if (
     /[\x00-\x1f\\]/.test(rawPathInput) ||
     rawPathInput.includes("..") ||
-    /%(?:2e|2f|5c|00)/i.test(rawPathInput)
+    /%(?:2e|2f|5c|00)/i.test(rawPathInput) ||
+    /%25(?:2e|2f|5c|00)/i.test(rawPathInput) ||
+    /(?:^|\/)\.(?:\/|$)/.test(rawPathname)
   ) {
     return {
       ok: false,
@@ -187,10 +195,6 @@ export function validateRpcInputEnvelope(input) {
       message: "Path traversal sequences and control characters are forbidden",
     };
   }
-
-  const qIdx = rawPathInput.indexOf("?");
-  const rawPathname = qIdx >= 0 ? rawPathInput.slice(0, qIdx) : rawPathInput;
-  const inlineQuery = qIdx >= 0 ? rawPathInput.slice(qIdx + 1) : "";
 
   if (!rawPathname.startsWith("/") || rawPathname.includes("//")) {
     return {

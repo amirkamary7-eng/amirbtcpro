@@ -752,7 +752,7 @@ export function createTelegramServerlessApp({
       if (method === "DELETE" && pathname === "/api/calendar/reminders") {
         return await handlers.handleDeleteCalendarReminder(authedCtx, "");
       }
-      if (method === "DELETE" && pathname.startsWith("/api/calendar/reminders/")) {
+      if (method === "DELETE" && /^\/api\/calendar\/reminders\/[^/]+$/.test(pathname)) {
         const rawKey = pathname.slice("/api/calendar/reminders/".length);
         return await handlers.handleDeleteCalendarReminder(authedCtx, rawKey);
       }
@@ -788,6 +788,9 @@ export function createTelegramServerlessApp({
       if (method === "POST" && /^\/api\/notifications\/\d+\/read$/.test(pathname)) {
         const notifId = pathname.split("/")[3];
         return await handlers.handleMarkNotificationRead(authedCtx, notifId);
+      }
+      if (method === "DELETE" && pathname === "/api/notifications") {
+        return await handlers.handleDeleteAllNotifications(authedCtx);
       }
       if (method === "DELETE" && /^\/api\/notifications\/\d+$/.test(pathname)) {
         const notifId = pathname.split("/").pop();

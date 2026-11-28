@@ -853,4 +853,490 @@ describe("Phase 5L — User Endpoint Parity Suite", () => {
       assert.equal(/\b(?:BEGIN(?:\s+(?:IMMEDIATE|EXCLUSIVE|DEFERRED|TRANSACTION))?|COMMIT|ROLLBACK)\b/.test(src), false, `Transaction statement found in ${rel}`);
     }
   });
+
+  it("10. Complete Mini App RPC allowlist parity for cosmetics, VPN rewards, popup shown, notify, delete-all notifications & encoded calendar keys", async () => {
+    const t = await setupContext({ configureBot: true });
+    const premUser = { id: 2020, username: "rpc_all_prem", first_name: "Reza" };
+    await t.makePremium("2020");
+    await t.walletLedger.creditTokens(t.rawDb, {
+      userId: "2020",
+      amount: 600,
+      txType: "admin_bonus",
+      refId: "seed_rpc_2020",
+    });
+
+    await t.rawDb.run(
+      "INSERT OR IGNORE INTO ad_campaigns (id, type, title, status) VALUES ('camp_rpc_1', 'popup', 'RPC Promo', 'active')"
+    );
+    await t.rawDb.run(
+      "INSERT OR IGNORE INTO ad_popups (id, campaign_id, title, body_text, button_label, button_url, display_order, is_active, cooldown_seconds) VALUES ('popup_rpc_1', 'camp_rpc_1', 'Hi', 'Body', 'Go', 'https://example.com', 1, 1, 3600)"
+    );
+    await t.rawDb.run(
+      "INSERT INTO notifications (id, user_id, type, title, message, read_status) VALUES ('501', '2020', 'system', 'N1', 'Hello 1', 0), ('502', '2020', 'system', 'N2', 'Hello 2', 0)"
+    );
+
+    // Cosmetics RPC parity: :id/purchase, :id/activate, /mine
+    const cBuy = await t.callRpc("POST", "/api/cosmetics/cos_starter_aura/purchase", premUser, {});
+    assert.equal(cBuy.status, 201);
+    const cAct = await t.callRpc("POST", "/api/cosmetics/cos_starter_aura/activate", premUser, {});
+    assert.equal(cAct.status, 200);
+    assert.equal(cAct.data.active_cosmetic_id, "cos_starter_aura");
+    const cMine = await t.callRpc("GET", "/api/cosmetics/mine", premUser);
+    assert.equal(cMine.status, 200);
+    assert.equal(cMine.data.items.length, 1);
+
+    // VPN rewards RPC parity: /plans (unauth & authed), /purchase, /purchases
+    const vpnPlansPub = await t.callRpc("GET", "/api/rewards/vpn/plans", null);
+    assert.equal(vpnPlansPub.status, 200);
+    assert.equal(vpnPlansPub.data.plans.length, 6);
+    const vpnBuy = await t.callRpc("POST", "/api/rewards/vpn/purchase", premUser, { plan_id: "vpn_1gb" });
+    assert.equal(vpnBuy.status, 200);
+    assert.equal(vpnBuy.data.purchase.status, "pending");
+    const vpnList = await t.callRpc("GET", "/api/rewards/purchases", premUser);
+    assert.equal(vpnList.status, 200);
+    assert.equal(vpnList.data.purchases.length, 1);
+
+    // Advertisement popup /shown via RPC
+    const popShown = await t.callRpc("POST", "/api/advertisements/popups/popup_rpc_1/shown", premUser, {});
+    assert.equal(popShown.status, 200);
+
+    // Direct notify via RPC
+    const notifyRpc = await t.callRpc("POST", "/api/notify", premUser, { message: "RPC Telegram test" });
+    assert.equal(notifyRpc.status, 200);
+    assert.equal(notifyRpc.data.sent, true);
+    assert.equal(t.sentMessages.length, 1);
+
+    // Complex calendar reminder key via RPC (space, pipe, colon, dot)
+    const complexKey = "US Non-Farm Payrolls|2026-11-27T13:30:00.000Z|USD";
+    const calUpsert = await t.callRpc("POST", "/api/calendar/reminders", premUser, {
+      event_key: complexKey,
+      event_title: "NFP",
+      event_country: "US",
+      event_timestamp: "2026-11-27T13:30:00.000Z",
+      lead_minutes: 15,
+    });
+    assert.equal(calUpsert.status, 200);
+    const calDel = await t.callRpc("DELETE", "/api/calendar/reminders/" + encodeURIComponent(complexKey), premUser);
+    assert.equal(calDel.status, 200);
+    assert.equal(calDel.data.status, "success");
+
+    // DELETE /api/notifications via RPC (delete all + soft-delete verification)
+    const delAllRpc = await t.callRpc("DELETE", "/api/notifications", premUser);
+    assert.equal(delAllRpc.status, 200);
+    assert.equal(delAllRpc.data.status, "success");
+    assert.equal(delAllRpc.data.deleted_count, 2);
+
+    const parity = await t.walletLedger.verifyUserLedgerParity(t.rawDb, "2020");
+    assert.equal(parity.parityOk, true);
+  });
+
+  it("11. Encoded calendar reminder keys & RPC/Router path-traversal rejection", async () => {
+    const t = await setupContext();
+    const user = { id: 2021, username: "cal_sec" };
+    const init = await t.signUser(user);
+
+    const traversalPaths = [
+      "/api/calendar/reminders/..",
+      "/api/calendar/reminders/.",
+      "/api/calendar/reminders/%2e%2e",
+      "/api/calendar/reminders/foo%2fbar",
+      "/api/calendar/reminders/foo%5cbar",
+      "/api/calendar/reminders/foo%00bar",
+      "/api/calendar/reminders/%252e%252e",
+      "/api/calendar/reminders/seg1/seg2",
+    ];
+    for (const badPath of traversalPaths) {
+      const rpcRes = await t.callRpc("DELETE", badPath, user);
+      assert.ok(
+        rpcRes.status === 400 || rpcRes.status === 404,
+        `Expected 400/404 for RPC path ${badPath}, got ${rpcRes.status}`
+      );
+    }
+
+    // Direct router also rejects multi-segment, standalone dot/dot-dot, and malformed percent encoding
+    const malformedDirect = await t.app.handleRequest({
+      method: "DELETE",
+      url: "/api/calendar/reminders/%ZZ",
+      headers: { "X-Telegram-Init-Data": init },
+    });
+    assert.equal(malformedDirect.status, 400);
+    assert.equal((await malformedDirect.json()).code, "INVALID_EVENT_KEY");
+
+    const multiSegDirect = await t.app.handleRequest({
+      method: "DELETE",
+      url: "/api/calendar/reminders/a/b",
+      headers: { "X-Telegram-Init-Data": init },
+    });
+    assert.equal(multiSegDirect.status, 404);
+
+    const dotDirect = await t.app.handleRequest({
+      method: "DELETE",
+      url: "/api/calendar/reminders/.",
+      headers: { "X-Telegram-Init-Data": init },
+    });
+    assert.equal(dotDirect.status, 400);
+  });
+
+  it("12. Frontend contracts: wheel premium_spins integer, notification preferences envelope, and soft-delete /api/notifications", async () => {
+    const t = await setupContext();
+    const userA = { id: 2022, username: "contract_a" };
+    const userB = { id: 2023, username: "contract_b" };
+    const initA = await t.signUser(userA);
+    const initB = await t.signUser(userB);
+
+    // 1) Wheel status returns integer premium_spins (0 initially, 1 after bonus spin granted)
+    const ws0 = await t.callRpc("GET", "/api/wheel/status", userA);
+    assert.equal(ws0.status, 200);
+    assert.equal(Number.isInteger(ws0.data.premium_spins), true);
+    assert.equal(ws0.data.premium_spins, 0);
+
+    await t.rawDb.run(
+      "INSERT INTO wheel_spins (user_id, spin_type, source, status) VALUES ('2022', 'premium', 'admin_grant', 'available')"
+    );
+    const ws1 = await t.callRpc("GET", "/api/wheel/status", userA);
+    assert.equal(ws1.status, 200);
+    assert.equal(Number.isInteger(ws1.data.premium_spins), true);
+    assert.equal(ws1.data.premium_spins, 1);
+    assert.equal(Array.isArray(ws1.data.bonus_spins), true);
+    assert.equal(ws1.data.bonus_spins.length, 1);
+
+    // 2) Notification settings supports { preferences } request & response contract
+    const nsGet0 = await t.callRpc("GET", "/api/notifications/settings", userA);
+    assert.equal(nsGet0.status, 200);
+    assert.equal(nsGet0.data.preferences.analysis, true);
+    assert.equal(nsGet0.data.preferences.price_alert, false);
+    assert.deepEqual(nsGet0.data.preferences, nsGet0.data.settings);
+
+    const nsBadPrefs = await t.callRpc("PUT", "/api/notifications/settings", userA, { preferences: "not-an-object" });
+    assert.equal(nsBadPrefs.status, 422);
+    const nsBadField = await t.callRpc("PUT", "/api/notifications/settings", userA, { preferences: { price_alert: "yes" } });
+    assert.equal(nsBadField.status, 422);
+
+    const nsPut = await t.callRpc("PUT", "/api/notifications/settings", userA, {
+      preferences: { price_alert: true, calendar: true },
+    });
+    assert.equal(nsPut.status, 200);
+    assert.equal(nsPut.data.preferences.price_alert, true);
+    assert.equal(nsPut.data.preferences.calendar, true);
+    assert.equal(nsPut.data.settings.price_alert, true);
+
+    const nsGet1 = await t.callRpc("GET", "/api/notifications/settings", userA);
+    assert.equal(nsGet1.data.preferences.price_alert, true);
+    assert.equal(nsGet1.data.preferences.calendar, true);
+
+    // 3) DELETE /api/notifications & DELETE /api/notifications/:id soft-delete, cross-user isolation, and R33 fence
+    await t.rawDb.run(
+      "INSERT INTO notifications (id, user_id, type, title, message, read_status) VALUES ('601', '2022', 'system', 'A1', 'Msg1', 0), ('602', '2022', 'system', 'A2', 'Msg2', 0), ('603', '2023', 'system', 'B1', 'MsgB', 0)"
+    );
+
+    // User A cannot delete User B's notification
+    const crossDel = await t.app.handleRequest({
+      method: "DELETE",
+      url: "/api/notifications/603",
+      headers: { "X-Telegram-Init-Data": initA },
+    });
+    assert.equal(crossDel.status, 404);
+
+    // Single soft-delete on User A
+    const singleDel = await t.app.handleRequest({
+      method: "DELETE",
+      url: "/api/notifications/601",
+      headers: { "X-Telegram-Init-Data": initA },
+    });
+    assert.equal(singleDel.status, 200);
+    const row601 = await t.rawDb.get("SELECT deleted_at FROM notifications WHERE id = '601'");
+    assert.ok(row601 && row601.deleted_at !== null, "Single delete must soft-delete row");
+
+    // Delete all remaining for User A -> deleted_count === 1 (only 602 left), User B untouched
+    const delAll1 = await t.app.handleRequest({
+      method: "DELETE",
+      url: "/api/notifications",
+      headers: { "X-Telegram-Init-Data": initA },
+    });
+    assert.equal(delAll1.status, 200);
+    assert.equal((await delAll1.json()).deleted_count, 1);
+
+    const delAll2 = await t.app.handleRequest({
+      method: "DELETE",
+      url: "/api/notifications",
+      headers: { "X-Telegram-Init-Data": initA },
+    });
+    assert.equal(delAll2.status, 200);
+    assert.equal((await delAll2.json()).deleted_count, 0);
+
+    const listA = await (await t.app.handleRequest({ method: "GET", url: "/api/notifications", headers: { "X-Telegram-Init-Data": initA } })).json();
+    assert.equal(listA.notifications.length, 0);
+    assert.equal(listA.unread_count, 0);
+
+    const listB = await (await t.app.handleRequest({ method: "GET", url: "/api/notifications", headers: { "X-Telegram-Init-Data": initB } })).json();
+    assert.equal(listB.notifications.length, 1);
+
+    // R33 maintenance lock blocks DELETE /api/notifications -> 503 NOTIFICATIONS_DELETE_FENCED
+    await t.rawDb.run(
+      "INSERT OR REPLACE INTO app_content (id, title, sections, updated_at) VALUES ('ledger_maintenance_lock', 'LOCKED', '{}', unixepoch())"
+    );
+    const delFenced = await t.app.handleRequest({
+      method: "DELETE",
+      url: "/api/notifications",
+      headers: { "X-Telegram-Init-Data": initB },
+    });
+    assert.equal(delFenced.status, 503);
+    assert.equal((await delFenced.json()).code, "NOTIFICATIONS_DELETE_FENCED");
+    await t.rawDb.run("DELETE FROM app_content WHERE id = 'ledger_maintenance_lock'");
+  });
+
+  it("13. Cosmetics concurrency race prevention, legacy /purchase premium gate, and retry-after-refund", async () => {
+    const t = await setupContext();
+    const freeUser = { id: 2024, username: "cosm_gate_free" };
+    const premUser = { id: 2025, username: "cosm_race_prem" };
+    await t.makePremium("2025");
+    await t.walletLedger.creditTokens(t.rawDb, {
+      userId: "2025",
+      amount: 200,
+      txType: "admin_bonus",
+      refId: "seed_cosm_2025",
+    });
+
+    // Legacy POST /api/cosmetics/purchase must reject active Free user with 403 PREMIUM_REQUIRED
+    const freeLegacyBuy = await t.callRpc("POST", "/api/cosmetics/purchase", freeUser, { cosmetic_id: "cos_starter_aura" });
+    assert.equal(freeLegacyBuy.status, 403);
+    assert.equal(freeLegacyBuy.data.code, "PREMIUM_REQUIRED");
+
+    // Concurrent race simulation on :id/purchase: inject a pause/conflict so twin A sees ownership fail AFTER twin B owns it
+    // Specifically: wrap rawDb so when user 2025 runs the second cosmetic_buy attempt's ownership insert fails AFTER twin succeeds
+    let interceptOwnershipInsert = false;
+    let firstSawDebit = false;
+    const baseRun = t.rawDb.run.bind(t.rawDb);
+    t.rawDb.run = async (sql, params = {}) => {
+      if (interceptOwnershipInsert && sql.includes("INSERT INTO user_cosmetic_ownership") && params[":uid"] === "2025" && !firstSawDebit) {
+        firstSawDebit = true;
+        // Twin B sneaks in and wins ownership with the same item before Twin A finishes INSERT!
+        await baseRun(
+          "INSERT INTO user_cosmetic_ownership (id, user_id, cosmetic_id, tokens_spent, is_active, purchased_at, created_at, updated_at) VALUES (:oid, :uid, :cid, :cost, 0, unixepoch(), unixepoch(), unixepoch())",
+          { ":oid": params[":oid"], ":uid": params[":uid"], ":cid": params[":cid"], ":cost": params[":cost"] }
+        );
+      }
+      return await baseRun(sql, params);
+    };
+
+    interceptOwnershipInsert = true;
+    const raceRes = await t.callRpc("POST", "/api/cosmetics/cos_starter_aura/purchase", premUser, {});
+    interceptOwnershipInsert = false;
+    assert.equal(raceRes.status, 409);
+    assert.equal(raceRes.data.code, "ALREADY_OWNED");
+
+    // CRITICAL: Balance MUST have been debited 50 AB (200 -> 150) — ZERO free cosmetic refund!
+    const balAfterRace = await t.walletLedger.getBalance(t.rawDb, "2025");
+    assert.equal(balAfterRace.balance, 150, "Concurrent loser MUST NOT refund when postExisting ownership exists");
+
+    // Retry-after-refund for cosmetics: add a second cosmetic, simulate fenced ownership failure -> auto-refunded -> retry succeeds
+    await t.rawDb.run(
+      "INSERT OR IGNORE INTO profile_cosmetics (id, cosmetic_key, title, rarity, type, token_cost, active) VALUES ('cos_retry_test', 'retry_aura', 'Retry Aura', 'rare', 'aura', 40, 1)"
+    );
+    let forceOwnershipZeroRows = true;
+    t.rawDb.run = async (sql, params = {}) => {
+      if (forceOwnershipZeroRows && sql.includes("INSERT INTO user_cosmetic_ownership") && params[":cid"] === "cos_retry_test") {
+        forceOwnershipZeroRows = false;
+        return { rowsAffected: 0, lastInsertRowid: 0 };
+      }
+      return await baseRun(sql, params);
+    };
+    const failedBuy = await t.callRpc("POST", "/api/cosmetics/cos_retry_test/purchase", premUser, {});
+    t.rawDb.run = baseRun;
+    assert.equal(failedBuy.status, 503);
+    assert.equal(failedBuy.data.code, "COSMETIC_OWNERSHIP_FENCED");
+
+    // Balance restored to 150 after refund
+    assert.equal((await t.walletLedger.getBalance(t.rawDb, "2025")).balance, 150);
+
+    // Retry same cosmetic via legacy /api/cosmetics/purchase (Premium user): uses :r1 ref_id, charges 40, succeeds!
+    const retryBuy = await t.callRpc("POST", "/api/cosmetics/purchase", premUser, { cosmetic_id: "cos_retry_test" });
+    assert.equal(retryBuy.status, 200);
+    assert.equal(retryBuy.data.already_owned, false);
+    assert.equal(retryBuy.data.new_balance, 110);
+
+    const parity = await t.walletLedger.verifyUserLedgerParity(t.rawDb, "2025");
+    assert.equal(parity.parityOk, true);
+  });
+
+  it("14. VPN retry-after-refund and retry-after-admin-cancel on same Tehran day without DUPLICATE_PENDING trap", async () => {
+    const t = await setupContext();
+    const user = { id: 2026, username: "vpn_retry" };
+    await t.walletLedger.creditTokens(t.rawDb, {
+      userId: "2026",
+      amount: 500,
+      txType: "admin_bonus",
+      refId: "seed_vpn_2026",
+    });
+
+    // Failure A: reward_purchases INSERT returns 0 rows (fenced) -> refunded -> retry on SAME day succeeds!
+    const baseRun = t.rawDb.run.bind(t.rawDb);
+    let failNextVpnInsert = true;
+    t.rawDb.run = async (sql, params = {}) => {
+      if (failNextVpnInsert && sql.includes("INSERT INTO reward_purchases") && params[":uid"] === "2026") {
+        failNextVpnInsert = false;
+        return { rowsAffected: 0, lastInsertRowid: 0 };
+      }
+      return await baseRun(sql, params);
+    };
+    const fencedVpn = await t.callRpc("POST", "/api/rewards/vpn/purchase", user, { plan_id: "vpn_1gb" });
+    t.rawDb.run = baseRun;
+    assert.equal(fencedVpn.status, 503);
+    assert.equal(fencedVpn.data.code, "VPN_PURCHASE_FENCED");
+    assert.equal((await t.walletLedger.getBalance(t.rawDb, "2026")).balance, 500);
+
+    // Retry succeeds on same Tehran day (uses :r1)
+    const retryVpn1 = await t.callRpc("POST", "/api/rewards/vpn/purchase", user, { plan_id: "vpn_1gb" });
+    assert.equal(retryVpn1.status, 200);
+    assert.equal(retryVpn1.data.new_balance, 300);
+
+    // While pending, duplicate attempt still returns 409 DUPLICATE_PENDING
+    const dupWhilePending = await t.callRpc("POST", "/api/rewards/vpn/purchase", user, { plan_id: "vpn_1gb" });
+    assert.equal(dupWhilePending.status, 409);
+    assert.equal(dupWhilePending.data.code, "DUPLICATE_PENDING");
+
+    // Admin cancels & refunds that purchase -> retry on SAME day succeeds (uses :r2)
+    await t.rawDb.run("UPDATE reward_purchases SET status = 'cancelled' WHERE id = :id", { ":id": retryVpn1.data.purchase.id });
+    await t.walletLedger.refundTransaction(t.rawDb, {
+      originalRefId: retryVpn1.data.purchase.tx_ref_id,
+      refId: `${retryVpn1.data.purchase.tx_ref_id}_refund`,
+      reason: "Admin cancelled",
+    });
+    assert.equal((await t.walletLedger.getBalance(t.rawDb, "2026")).balance, 500);
+
+    const retryAfterCancel = await t.callRpc("POST", "/api/rewards/vpn/purchase", user, { plan_id: "vpn_1gb" });
+    assert.equal(retryAfterCancel.status, 200);
+    assert.equal(retryAfterCancel.data.new_balance, 300);
+
+    const parity = await t.walletLedger.verifyUserLedgerParity(t.rawDb, "2026");
+    assert.equal(parity.parityOk, true);
+  });
+
+  it("15. Wheel mid-spin maintenance lock recovery and expired daily spin quota consistency", async () => {
+    const t = await setupContext();
+    const user = { id: 2027, username: "wheel_recover" };
+    await t.rawDb.run("DELETE FROM wheel_rewards");
+    await t.rawDb.run(
+      "INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active) VALUES ('ab', 30, '۳۰ توکن AB', 100, 1)"
+    );
+
+    // Seed 1 expired 'available' daily row for today + 1 valid pre-existing available daily row
+    const coreMod = await import("../tgcloud/lib/core-endpoints.js");
+    const todayStr = coreMod.getTehranDateString(t.getNowMs());
+    const nowSec = Math.floor(t.getNowMs() / 1000);
+    await t.rawDb.run(
+      "INSERT INTO wheel_spins (user_id, spin_type, source, status, spin_date, expires_at, created_at) VALUES ('2027', 'daily', 'seed', 'available', :dt, :exp, :now)",
+      { ":dt": todayStr, ":exp": nowSec - 60, ":now": nowSec - 120 }
+    );
+    const validPre = await t.rawDb.run(
+      "INSERT INTO wheel_spins (user_id, spin_type, source, status, spin_date, expires_at, created_at) VALUES ('2027', 'daily', 'seed', 'available', :dt, :exp, :now)",
+      { ":dt": todayStr, ":exp": nowSec + 3600, ":now": nowSec - 60 }
+    );
+
+    // Quota check: status reports 3 daily remaining (expired row ignored)
+    const status0 = await t.callRpc("GET", "/api/wheel/status", user);
+    assert.equal(status0.status, 200);
+    assert.equal(status0.data.daily_spin.remaining, 3);
+
+    // Simulate maintenance lock activating mid-spin right after wheel_history insert (before creditTokens completes)
+    const baseRun = t.rawDb.run.bind(t.rawDb);
+    let injectMidSpinLock = true;
+    t.rawDb.run = async (sql, params = {}) => {
+      const res = await baseRun(sql, params);
+      if (injectMidSpinLock && sql.includes("INSERT INTO wheel_history") && params[":uid"] === "2027") {
+        injectMidSpinLock = false;
+        await baseRun(
+          "INSERT OR REPLACE INTO app_content (id, title, sections, updated_at) VALUES ('ledger_maintenance_lock', 'LOCKED', '{}', :now)",
+          { ":now": nowSec }
+        );
+      }
+      return res;
+    };
+    const failedSpin = await t.callRpc("POST", "/api/wheel/spin", user, {});
+    t.rawDb.run = baseRun;
+    assert.equal(failedSpin.status, 503);
+    assert.equal(failedSpin.data.code, "WHEEL_SPIN_FENCED");
+
+    // Pre-existing valid spin MUST be restored to 'available' and zero phantom wheel_history/balance left behind!
+    const preAfter = await t.rawDb.get("SELECT status, used_at FROM wheel_spins WHERE id = :id", { ":id": validPre.lastInsertRowid });
+    assert.equal(preAfter.status, "available");
+    assert.equal(preAfter.used_at, null);
+    const histAfterFail = await t.rawDb.get("SELECT COUNT(*) AS cnt FROM wheel_history WHERE user_id = '2027'");
+    assert.equal(Number(histAfterFail.cnt), 0);
+    assert.equal((await t.walletLedger.getBalance(t.rawDb, "2027")).balance, 0);
+
+    // Clear maintenance lock -> user completes all 3 spins (1 pre-existing + 2 lazy-allocated; expired daily row doesn't block 3rd!)
+    await t.rawDb.run("DELETE FROM app_content WHERE id = 'ledger_maintenance_lock'");
+    for (let i = 0; i < 3; i++) {
+      const okSpin = await t.callRpc("POST", "/api/wheel/spin", user, {});
+      assert.equal(okSpin.status, 200, `Spin #${i + 1} should succeed`);
+    }
+    const noSpins = await t.callRpc("POST", "/api/wheel/spin", user, {});
+    assert.equal(noSpins.status, 409);
+    assert.equal(noSpins.data.code, "NO_SPINS");
+
+    const parity = await t.walletLedger.verifyUserLedgerParity(t.rawDb, "2027");
+    assert.equal(parity.parityOk, true);
+    assert.equal(parity.balanceTable.balance, 90);
+    assert.equal(parity.ledgerAggregate.ledgerSum, 90);
+
+    // Also verify consumedViaInsert=true rollback (lazy-allocated daily spin deleted cleanly on mid-spin lock)
+    const userLazy = { id: 2029, username: "wheel_lazy_recover" };
+    let injectLazyLock = true;
+    t.rawDb.run = async (sql, params = {}) => {
+      const res = await baseRun(sql, params);
+      if (injectLazyLock && sql.includes("INSERT INTO wheel_history") && params[":uid"] === "2029") {
+        injectLazyLock = false;
+        await baseRun(
+          "INSERT OR REPLACE INTO app_content (id, title, sections, updated_at) VALUES ('ledger_maintenance_lock', 'LOCKED', '{}', :now)",
+          { ":now": nowSec }
+        );
+      }
+      return res;
+    };
+    const lazyFail = await t.callRpc("POST", "/api/wheel/spin", userLazy, {});
+    t.rawDb.run = baseRun;
+    assert.equal(lazyFail.status, 503);
+    assert.equal(lazyFail.data.code, "WHEEL_SPIN_FENCED");
+    const lazyRowsAfterFail = await t.rawDb.get("SELECT COUNT(*) AS cnt FROM wheel_spins WHERE user_id = '2029'");
+    assert.equal(Number(lazyRowsAfterFail.cnt), 0, "Lazy-inserted daily spin must be deleted on rollback");
+    await t.rawDb.run("DELETE FROM app_content WHERE id = 'ledger_maintenance_lock'");
+    for (let i = 0; i < 3; i++) {
+      const sp = await t.callRpc("POST", "/api/wheel/spin", userLazy, {});
+      assert.equal(sp.status, 200);
+    }
+  });
+
+  it("16. Daily claim propagates injected ctx nowSec clock to wallet-ledger maintenance lease fences", async () => {
+    // Use injected clock far in the future (2035) so Date.now() < expires_at while ctx nowSec >= expires_at
+    const futureMs = Date.UTC(2035, 4, 10, 10, 0, 0);
+    const futureSec = Math.floor(futureMs / 1000);
+    const t = await setupContext({ nowMs: futureMs });
+    const user = { id: 2028, username: "clock_claim" };
+
+    // Bootstrap user first
+    await t.callRpc("GET", "/api/users/me", user);
+
+    // Expired maintenance lease according to injected futureSec (expires_at === futureSec <= futureSec, even though > real Date.now()!)
+    await t.rawDb.run(
+      "INSERT OR REPLACE INTO app_content (id, title, sections, updated_at) VALUES ('ledger_maintenance_lock', 'LOCKED', :sec, :now)",
+      { ":sec": JSON.stringify({ expires_at: futureSec }), ":now": futureSec - 120 }
+    );
+    const claimExpiredLease = await t.callRpc("POST", "/api/wallet/claim", user, {});
+    assert.equal(claimExpiredLease.status, 200);
+    assert.equal(claimExpiredLease.data.claimed, true);
+    assert.equal(claimExpiredLease.data.new_balance, 10);
+
+    // Advance 1 day with active non-expired lease (expires_at = nextDaySec + 60) -> claim blocked
+    const nextDayMs = futureMs + 86400 * 1000;
+    const nextDaySec = Math.floor(nextDayMs / 1000);
+    t.setNowMs(nextDayMs);
+    await t.rawDb.run(
+      "INSERT OR REPLACE INTO app_content (id, title, sections, updated_at) VALUES ('ledger_maintenance_lock', 'LOCKED', :sec, :now)",
+      { ":sec": JSON.stringify({ expires_at: nextDaySec + 60 }), ":now": nextDaySec }
+    );
+    const claimBlocked = await t.callRpc("POST", "/api/wallet/claim", user, {});
+    assert.equal(claimBlocked.status, 500);
+    assert.equal((await t.walletLedger.getBalance(t.rawDb, "2028")).balance, 10);
+  });
 });
