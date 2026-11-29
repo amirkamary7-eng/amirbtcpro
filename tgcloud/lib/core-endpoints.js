@@ -377,6 +377,332 @@ const LEGACY_NOTIFICATION_DEFAULTS = Object.freeze({
   marketing: false,
 });
 
+const MEMBERSHIP_ALLOWED_TRANSITIONS = Object.freeze({
+  INACTIVE: Object.freeze(["PENDING", "APPROVED"]),
+  PENDING: Object.freeze(["APPROVED", "REJECTED"]),
+  APPROVED: Object.freeze(["SUSPENDED", "EXPIRED", "INACTIVE"]),
+  REJECTED: Object.freeze(["PENDING", "APPROVED"]),
+  SUSPENDED: Object.freeze(["APPROVED", "INACTIVE"]),
+  EXPIRED: Object.freeze(["PENDING", "APPROVED", "INACTIVE"]),
+});
+
+function isMembershipTransitionAllowed(fromStatus, toStatus) {
+  const from = String(fromStatus || "INACTIVE").toUpperCase();
+  const normalizedFrom = from === "NONE" ? "INACTIVE" : from;
+  const to = String(toStatus || "").toUpperCase();
+  const allowed = MEMBERSHIP_ALLOWED_TRANSITIONS[normalizedFrom];
+  return Array.isArray(allowed) && allowed.includes(to);
+}
+
+/**
+ * SEC-08: Strict allowlist for exchange registration URLs.
+ * Only https:// URLs with a valid hostname (no userinfo, no control chars, no javascript:/data:/http:).
+ */
+function sanitizeMembershipRegisterUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s || s.length > 512) return "";
+  if (/[\x00-\x1f\x7f\s]/.test(s)) return "";
+  const m = /^https:\/\/([^\/?#]+)([\/?#].*)?$/i.exec(s);
+  if (!m) return "";
+  const authority = m[1];
+  if (authority.includes("@") || authority.includes("\\")) return "";
+  const host = authority.replace(/:\d+$/, "");
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/.test(host)) {
+    return "";
+  }
+  return s;
+}
+
+function sanitizeSafeImageUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  if (s.length > 1024 || /[\x00-\x1f\x7f\s]/.test(s)) return null;
+  if (/^\/api\/advertisements\/image\/[A-Za-z0-9_-]{8,40}$/.test(s)) return s;
+  if (/^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[^\s]*)?$/i.test(s)) {
+    if (s.includes("@") && /^https?:\/\/[^\/]*@/.test(s)) return null;
+    return s;
+  }
+  return null;
+}
+
+function sanitizeTelegramJoinUrl(rawUrl, cleanUsername) {
+  const s = String(rawUrl || "").trim();
+  if (/^https:\/\/t\.me\/[A-Za-z0-9_+/?=-]{3,128}$/i.test(s) && !/[\x00-\x1f\s]/.test(s)) {
+    return s;
+  }
+  return cleanUsername ? `https://t.me/${cleanUsername}` : "";
+}
+
+function extractHttpOrigin(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s || /[\x00-\x1f\x7f\s]/.test(s)) return "";
+  const m = /^(https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)(?:\/|$)/i.exec(s);
+  if (!m) return "";
+  const origin = m[1];
+  if (origin.includes("@")) return "";
+  return origin;
+}
+
+/**
+ * HD-8 Fail-Closed ACAO for public ad_images endpoint.
+ * Echoes localhost/127.0.0.1 dev origins or returns configured webAppUrl origin.
+ * Never falls back to "*".
+ */
+function computeAdImageAcao(headers, configuredWebAppUrl) {
+  const origin = String(headers?.origin || "").trim();
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    return origin;
+  }
+  return extractHttpOrigin(configuredWebAppUrl);
+}
+
+const AD_IMAGE_ID_REGEX = /^[A-Za-z0-9_-]{8,40}$/;
+const MAX_AD_IMAGE_BYTES = 500 * 1024; // 500 KB
+const ALLOWED_AD_IMAGE_MIMES = Object.freeze(
+  new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"])
+);
+
+function verifyImageMagicBytes(mime, bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 12) return false;
+  if (mime === "image/png") {
+    return (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (mime === "image/jpeg") {
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mime === "image/gif") {
+    return (
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61
+    );
+  }
+  if (mime === "image/webp") {
+    return (
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    );
+  }
+  if (mime === "image/avif") {
+    const isFtyp =
+      bytes[4] === 0x66 &&
+      bytes[5] === 0x74 &&
+      bytes[6] === 0x79 &&
+      bytes[7] === 0x70;
+    if (!isFtyp) return false;
+    const brandLen = Math.min(bytes.length, 32);
+    let ascii = "";
+    for (let i = 8; i < brandLen; i++) {
+      ascii += String.fromCharCode(bytes[i]);
+    }
+    return ascii.includes("avif") || ascii.includes("avis") || ascii.includes("mif1");
+  }
+  return false;
+}
+
+function decodeAndValidateAdImage(rawMime, rawBase64) {
+  const mime = String(rawMime || "").trim().toLowerCase().split(";")[0];
+  if (!ALLOWED_AD_IMAGE_MIMES.has(mime)) {
+    return { ok: false, code: "UNSUPPORTED_MEDIA_TYPE" };
+  }
+  const cleanB64 = String(rawBase64 || "").replace(/\s+/g, "");
+  if (!cleanB64 || cleanB64.length > Math.ceil((MAX_AD_IMAGE_BYTES * 4) / 3) + 16) {
+    return { ok: false, code: "INVALID_IMAGE_SIZE" };
+  }
+  if (!/^[A-Za-z0-9+/]+=*$/.test(cleanB64)) {
+    return { ok: false, code: "INVALID_BASE64" };
+  }
+  let binStr;
+  try {
+    binStr = atob(cleanB64);
+  } catch {
+    return { ok: false, code: "INVALID_BASE64" };
+  }
+  if (!binStr || binStr.length === 0 || binStr.length > MAX_AD_IMAGE_BYTES) {
+    return { ok: false, code: "INVALID_IMAGE_SIZE" };
+  }
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  if (!verifyImageMagicBytes(mime, bytes)) {
+    return { ok: false, code: "MAGIC_BYTES_MISMATCH" };
+  }
+  return { ok: true, contentType: mime, bytes, base64: cleanB64 };
+}
+
+function computeCampaignEffectiveStatus(camp, nowSec) {
+  const rawStatus = String(camp?.status || "").toUpperCase();
+  if (rawStatus === "STOPPED") return "STOPPED";
+  const startsSec = parseTimestampSec(camp?.starts_at);
+  if (startsSec !== null && nowSec < startsSec) return "UPCOMING";
+  const endsSec = parseTimestampSec(camp?.ends_at);
+  if (endsSec !== null && nowSec >= endsSec) return "ENDED";
+  return "ACTIVE";
+}
+
+function serializeAnalysisRow(row) {
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    title: row.title || "",
+    coin: row.coin || "",
+    timeframe: row.timeframe || "1d",
+    text: row.text || "",
+    content: row.text || "",
+    image: row.image || "",
+    support_level: row.support_level || "",
+    current_price: row.current_price || "",
+    resistance_level: row.resistance_level || "",
+    views_count: Number(row.views_count || 0),
+    featured: Number(row.featured || 0) === 1,
+    category: row.category || "crypto",
+    author: row.author || "",
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function safeParseJsonArray(raw, fallback = []) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const ALLOWED_PUBLIC_CONTENT_KEYS = Object.freeze(new Set(["about", "terms", "privacy"]));
+const MAINTENANCE_STATE_CONTENT_ID = "system_maintenance_state";
+const MAINTENANCE_NOTIF_CONTENT_ID = "maintenance_notif";
+const AD_IMAGE_CONTENT_PREFIX = "adimg:";
+
+const DEFAULT_MAINTENANCE_STATE = Object.freeze({
+  enabled: false,
+  title: "",
+  description: "",
+  progress: 0,
+  period_id: null,
+  updated_at: null,
+  updated_by: null,
+});
+
+const MAINTENANCE_NOTIF_MAX_LEN = 4000;
+const DEFAULT_MAINTENANCE_NOTIF_TEXTS = Object.freeze({
+  start_message: "🛠 سیستم در حال به‌روزرسانی و نگهداری است. به‌زودی با امکانات جدید برمی‌گردیم.",
+  end_message: "✅ به‌روزرسانی سیستم با موفقیت پایان یافت و سرویس دوباره در دسترس است.",
+});
+
+const DEFAULT_APP_CONTENT_FA = Object.freeze({
+  about: Object.freeze({
+    title: "درباره AMIR BTC",
+    version: "1.0.0",
+    sections: Object.freeze([
+      Object.freeze({
+        heading: "پلتفرم تحلیلی AMIR BTC",
+        body: "AMIR BTC یک پلتفرم هوشمند تحلیل بازارهای مالی، اخبار فوری، تقویم اقتصادی و ابزارهای معاملاتی در بستر مینی‌اپ تلگرام است.",
+      }),
+      Object.freeze({
+        heading: "امکانات کلیدی",
+        body: "تحلیل‌های تخصصی بازار، هشدار قیمت آنی، رصد بازارهای کریپتو و فارکس، دستیار هوشمند و سیستم پاداش کاربران.",
+      }),
+    ]),
+  }),
+  terms: Object.freeze({
+    title: "قوانین و شرایط استفاده",
+    version: "1.0.0",
+    sections: Object.freeze([
+      Object.freeze({
+        heading: "ماهیت آموزشی و تحلیلی",
+        body: "کلیه مطالب، تحلیل‌ها و ابزارهای ارائه‌شده در AMIR BTC صرفاً جنبه آموزشی و اطلاع‌رسانی دارند و توصیه مالی محسوب نمی‌شوند.",
+      }),
+      Object.freeze({
+        heading: "استفاده منصفانه",
+        body: "هرگونه سوءاستفاده از سیستم ارجاع، ماموریت‌ها یا ساخت حساب‌های جعلی منجر به محدودسازی حساب خواهد شد.",
+      }),
+    ]),
+  }),
+  privacy: Object.freeze({
+    title: "حریم خصوصی",
+    version: "1.0.0",
+    sections: Object.freeze([
+      Object.freeze({
+        heading: "اطلاعات ذخیره‌شده",
+        body: "تنها شناسه تلگرام، نام کاربری و تنظیمات درون‌برنامه‌ای شما جهت ارائه خدمات شخصی‌سازی‌شده ذخیره می‌شود.",
+      }),
+      Object.freeze({
+        heading: "حفاظت از داده‌ها",
+        body: "اطلاعات کاربران با استانداردهای امنیتی محافظت شده و در اختیار اشخاص ثالث قرار نمی‌گیرد.",
+      }),
+    ]),
+  }),
+});
+
+const DEFAULT_APP_CONTENT_EN = Object.freeze({
+  about: Object.freeze({
+    title: "About AMIR BTC",
+    version: "1.0.0",
+    sections: Object.freeze([
+      Object.freeze({
+        heading: "AMIR BTC Analytics Platform",
+        body: "AMIR BTC is a smart Telegram Mini App providing market analysis, live financial news, an economic calendar, and trading utilities.",
+      }),
+      Object.freeze({
+        heading: "Core Features",
+        body: "Expert market analyses, instant price alerts, crypto & forex tracking, AI market assistant, and user rewards.",
+      }),
+    ]),
+  }),
+  terms: Object.freeze({
+    title: "Terms & Conditions",
+    version: "1.0.0",
+    sections: Object.freeze([
+      Object.freeze({
+        heading: "Informational Purpose Only",
+        body: "All analyses, signals, and market data provided on AMIR BTC are for educational and informational purposes only and do not constitute financial advice.",
+      }),
+      Object.freeze({
+        heading: "Fair Usage Policy",
+        body: "Abuse of referral rewards, missions, or fake accounts may lead to reward reversal or account suspension.",
+      }),
+    ]),
+  }),
+  privacy: Object.freeze({
+    title: "Privacy Policy",
+    version: "1.0.0",
+    sections: Object.freeze([
+      Object.freeze({
+        heading: "Data We Store",
+        body: "We store only your Telegram user ID, display metadata, and in-app preferences required to deliver personalized features.",
+      }),
+      Object.freeze({
+        heading: "Data Protection",
+        body: "Your account data is protected by strict access boundaries and is never sold to third parties.",
+      }),
+    ]),
+  }),
+});
+
 export function createCoreEndpointHandlers({
   privilegedGateway,
   cloudflareBridge,
@@ -399,6 +725,8 @@ export function createCoreEndpointHandlers({
   const targetChannel = stagingConfig.requiredChannel;
   const cleanBotUsername = stagingConfig.botUsername;
   const targetWebAppUrl = stagingConfig.webAppUrl;
+  // Always use the staging-filtered webAppUrl (even when createCoreEndpointHandlers is called directly)
+  const effectiveAdImageWebAppUrl = String(targetWebAppUrl || "").trim();
   const targetAppId = stagingConfig.telegramAppId;
 
   function resolveCurrentMs(ctx) {
@@ -2210,25 +2538,122 @@ export function createCoreEndpointHandlers({
     async handleReferralStats(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/referrals/stats");
       const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       const stats = await ctx.db.get(
         `SELECT
            COUNT(*) AS total,
-           SUM(CASE WHEN channel_verified = 1 THEN 1 ELSE 0 END) AS active,
-           SUM(CASE WHEN rewarded = 1 THEN 1 ELSE 0 END) AS rewarded
+           SUM(CASE WHEN channel_verified = 1 AND COALESCE(status, 'active') = 'active' THEN 1 ELSE 0 END) AS active,
+           SUM(CASE WHEN rewarded = 1 AND COALESCE(status, 'active') = 'active' THEN 1 ELSE 0 END) AS rewarded,
+           SUM(CASE WHEN rewarded = 0 AND COALESCE(status, 'active') = 'active' THEN 1 ELSE 0 END) AS pending,
+           SUM(CASE WHEN status = 'flagged' THEN 1 ELSE 0 END) AS flagged,
+           SUM(CASE WHEN status = 'reversed' THEN 1 ELSE 0 END) AS reversed,
+           MAX(created_at) AS last_referral_at
          FROM ${p}referrals
          WHERE inviter_id = :uid`,
         { ":uid": uid }
       );
+      const earnedRow = await ctx.db.get(
+        `SELECT MAX(0, COALESCE(SUM(amount), 0)) AS total_earned
+         FROM ${p}token_transactions
+         WHERE user_id = :uid
+           AND status = 'completed'
+           AND (tx_type = 'referral' OR tx_type = 'referral_reward' OR tx_type = 'referral_tier' OR tx_type LIKE 'referral_%')`,
+        { ":uid": uid }
+      );
       const bal = await getBalance(ctx.db, uid, { prefix: p });
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      const rewardPerInvite = isPremium ? 6 : 3;
+      const totalCount = Number(stats?.total || 0);
       const activeCount = Number(stats?.active || 0);
+      const rewardedCount = Number(stats?.rewarded || 0);
+      const pendingCount = Number(stats?.pending || 0);
+      const flaggedCount = Number(stats?.flagged || 0);
+      const reversedCount = Number(stats?.reversed || 0);
+      const totalEarned = Number(earnedRow?.total_earned || 0);
+
+      let lastReferralAt = null;
+      if (stats?.last_referral_at !== null && stats?.last_referral_at !== undefined && stats?.last_referral_at !== "") {
+        const tsSec = parseTimestampSec(stats.last_referral_at);
+        lastReferralAt = tsSec !== null ? new Date(tsSec * 1000).toISOString() : String(stats.last_referral_at);
+      }
 
       return ctx.json({
         status: "success",
-        total: Number(stats?.total || 0),
+        total: totalCount,
         active: activeCount,
-        rewarded: Number(stats?.rewarded || 0),
+        rewarded: rewardedCount,
+        pending: pendingCount,
+        flagged: flaggedCount,
+        reversed: reversedCount,
+        reward_per_invite: rewardPerInvite,
+        total_earned: totalEarned,
+        last_referral_at: lastReferralAt,
         tokens: bal.balance,
         level: computeReferralLevel(activeCount),
+      });
+    },
+
+    async handleReferralHistory(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/referrals/history");
+      const uid = String(ctx.user.id);
+      const rawLimit = Number(ctx.query?.get("limit") || 20);
+      const rawOffset = Number(ctx.query?.get("offset") || 0);
+      const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.floor(rawLimit))) : 20;
+      const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+
+      const countRow = await ctx.db.get(
+        `SELECT COUNT(*) AS cnt FROM ${p}referrals WHERE inviter_id = :uid`,
+        { ":uid": uid }
+      );
+      const total = Number(countRow?.cnt || 0);
+
+      const rows = await ctx.db.all(
+        `SELECT
+           r.id,
+           r.inviter_id,
+           r.invitee_id,
+           r.channel_verified,
+           r.rewarded,
+           r.status,
+           r.source,
+           r.campaign_id,
+           r.metadata,
+           r.created_at,
+           r.updated_at,
+           u.username AS invitee_username,
+           u.first_name AS invitee_first_name
+         FROM ${p}referrals r
+         LEFT JOIN ${p}users u ON u.telegram_id = r.invitee_id
+         WHERE r.inviter_id = :uid
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT :lim OFFSET :off`,
+        { ":uid": uid, ":lim": limit, ":off": offset }
+      );
+
+      const referrals = (rows || []).map((r) => ({
+        id: r.id,
+        inviter_id: String(r.inviter_id),
+        invitee_id: String(r.invitee_id),
+        invitee_username: r.invitee_username || null,
+        invitee_first_name: r.invitee_first_name || null,
+        channel_verified: Number(r.channel_verified || 0) === 1,
+        rewarded: Number(r.rewarded || 0) === 1,
+        status: r.status || "active",
+        source: r.source || "direct",
+        campaign_id: r.campaign_id || null,
+        metadata: safeParseJsonObject(r.metadata, {}),
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      }));
+
+      return ctx.json({
+        status: "success",
+        referrals,
+        items: referrals,
+        total,
+        limit,
+        offset,
+        hasMore: offset + referrals.length < total,
       });
     },
 
@@ -3137,17 +3562,94 @@ export function createCoreEndpointHandlers({
     // ── 9. Analyses ──────────────────────────────────────────────────────────
     async handleListAnalyses(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/analyses");
-      const rows = await ctx.db.all(
-        `SELECT * FROM ${p}analyses ORDER BY created_at DESC, id DESC LIMIT 50`
+      const nowMs = resolveCurrentMs(ctx);
+      const todayStr = getTehranDateString(nowMs);
+      const todayStartSec = getTehranDateStartEpochSec(todayStr);
+
+      const rawPage = Number(ctx.query?.get("page") || 1);
+      const rawLimit = Number(ctx.query?.get("limit") || 20);
+      const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+      const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.floor(rawLimit))) : 20;
+      const offset = (page - 1) * limit;
+
+      const statsRow = await ctx.db.get(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN COALESCE(featured, 0) = 1 THEN 1 ELSE 0 END) AS featured_count,
+           SUM(CASE WHEN COALESCE(featured, 0) = 0 THEN 1 ELSE 0 END) AS active_count,
+           SUM(CASE WHEN created_at >= :todayStart THEN 1 ELSE 0 END) AS today_count,
+           COALESCE(MAX(updated_at), 0) AS max_updated,
+           COALESCE(MAX(created_at), 0) AS max_created
+         FROM ${p}analyses`,
+        { ":todayStart": todayStartSec }
       );
-      const latestVersion = rows && rows.length > 0 ? `${rows[0].id}:${rows[0].updated_at || rows[0].created_at}` : "0";
-      if (ctx.query.get("version") && ctx.query.get("version") === latestVersion) {
-        return ctx.json({ status: "success", unchanged: true, version: latestVersion, analyses: [] });
+      const latestRow = await ctx.db.get(
+        `SELECT id, updated_at, created_at FROM ${p}analyses ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1`
+      );
+
+      const totalCount = Number(statsRow?.total || 0);
+      const featuredCount = Number(statsRow?.featured_count || 0);
+      const activeCount = Number(statsRow?.active_count || 0);
+      const todayCount = Number(statsRow?.today_count || 0);
+
+      const stats = {
+        total: totalCount,
+        featured: featuredCount,
+        active: activeCount,
+        today: todayCount,
+      };
+
+      const featuredRows = await ctx.db.all(
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses
+         WHERE COALESCE(featured, 0) = 1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 5`
+      );
+      const featured = (featuredRows || []).map(serializeAnalysisRow);
+
+      const latestVersion = latestRow
+        ? `${totalCount}:${featuredCount}:${latestRow.id}:${statsRow?.max_updated || latestRow.updated_at || latestRow.created_at || 0}`
+        : "0";
+
+      const requestedVersion = ctx.query?.get("version");
+      if (requestedVersion && String(requestedVersion) === latestVersion) {
+        return ctx.json({
+          status: "success",
+          unchanged: true,
+          version: latestVersion,
+          featured,
+          stats,
+          analyses: null,
+          pagination: null,
+        });
       }
+
+      const rows = await ctx.db.all(
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses
+         WHERE COALESCE(featured, 0) = 0
+         ORDER BY created_at DESC, id DESC
+         LIMIT :lim OFFSET :off`,
+        { ":lim": limit, ":off": offset }
+      );
+      const serialized = (rows || []).map(serializeAnalysisRow);
+
       return ctx.json({
         status: "success",
+        unchanged: false,
         version: latestVersion,
-        analyses: rows || [],
+        featured,
+        stats,
+        analyses: serialized,
+        pagination: {
+          page,
+          limit,
+          total: activeCount,
+          hasMore: offset + serialized.length < activeCount,
+        },
       });
     },
 
@@ -3155,31 +3657,48 @@ export function createCoreEndpointHandlers({
       assertPublicDbProxyEnforced(ctx.db, "POST /api/analyses");
       const body = ctx.body || {};
       const coin = String(body.coin || "").trim().toUpperCase();
-      const text = String(body.text || "").trim();
+      const text = String(body.text ?? body.content ?? "").trim();
       if (!coin || !text) {
         return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "coin and text are required" }, 400);
       }
-      const id = body.id ? String(body.id) : `an_${Date.now()}`;
+      const safeImg = sanitizeSafeImageUrl(body.image);
+      if (safeImg === null) {
+        return ctx.json({ status: "error", code: "INVALID_IMAGE_URL", message: "Invalid image URL scheme" }, 400);
+      }
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const id = body.id ? String(body.id).trim() : `an_${Date.now()}`;
       const authorId = String(ctx.user.id);
-      await ensureUserRecord(ctx.db, ctx.user);
+      const isFeatured = body.featured === true || Number(body.featured) === 1 ? 1 : 0;
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
 
       await ctx.db.run(
-        `INSERT INTO ${p}analyses (id, coin, timeframe, image, text, title, category, author, author_id)
-         VALUES (:id, :coin, :tf, :img, :txt, :title, :cat, :author, :aid)`,
+        `INSERT INTO ${p}analyses (id, coin, timeframe, image, text, title, support_level, current_price, resistance_level, featured, category, author, author_id, created_at, updated_at)
+         VALUES (:id, :coin, :tf, :img, :txt, :title, :sup, :cur, :res, :feat, :cat, :author, :aid, :nowSec, :nowSec)`,
         {
           ":id": id,
           ":coin": coin,
-          ":tf": body.timeframe || "4H",
-          ":img": body.image || null,
+          ":tf": String(body.timeframe || "4H").trim(),
+          ":img": safeImg,
           ":txt": text,
-          ":title": body.title || `${coin} Analysis`,
-          ":cat": body.category || "crypto",
-          ":author": body.author || ctx.user.username || "Admin",
+          ":title": String(body.title || `${coin} Analysis`).trim(),
+          ":sup": String(body.support_level || "").trim(),
+          ":cur": String(body.current_price || "").trim(),
+          ":res": String(body.resistance_level || "").trim(),
+          ":feat": isFeatured,
+          ":cat": String(body.category || "crypto").trim(),
+          ":author": String(body.author || ctx.user.username || "Admin").trim(),
           ":aid": authorId,
+          ":nowSec": nowSec,
         }
       );
-      const created = await ctx.db.get(`SELECT * FROM ${p}analyses WHERE id = :id`, { ":id": id });
-      return ctx.json({ status: "success", analysis: created, version: `${created.id}:${created.created_at}` });
+      const created = await ctx.db.get(
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses WHERE id = :id`,
+        { ":id": id }
+      );
+      const serialized = serializeAnalysisRow(created);
+      return ctx.json({ status: "success", analysis: serialized, version: `${created.id}:${created.created_at}` });
     },
 
     async handleGetAnalysisDetail(ctx, analysisId) {
@@ -3189,7 +3708,9 @@ export function createCoreEndpointHandlers({
         return ctx.json({ status: "error", code: "MISSING_ANALYSIS_ID", message: "Analysis ID is required" }, 400);
       }
       const row = await ctx.db.get(
-        `SELECT * FROM ${p}analyses WHERE id = :id`,
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses WHERE id = :id`,
         { ":id": cleanId }
       );
       if (!row) {
@@ -3211,8 +3732,13 @@ export function createCoreEndpointHandlers({
           nowSec,
         });
       }
-      const updated = await ctx.db.get(`SELECT * FROM ${p}analyses WHERE id = :id`, { ":id": cleanId });
-      return ctx.json({ status: "success", analysis: updated || row });
+      const updated = await ctx.db.get(
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses WHERE id = :id`,
+        { ":id": cleanId }
+      );
+      return ctx.json({ status: "success", analysis: serializeAnalysisRow(updated || row) });
     },
 
     async handleRecordAnalysisView(ctx, analysisId) {
@@ -3256,39 +3782,130 @@ export function createCoreEndpointHandlers({
     async handleListActiveCampaigns(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/campaigns");
       const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       const rows = await ctx.db.all(
         `SELECT c.*,
            (SELECT COUNT(*) FROM ${p}promo_campaign_registrations r WHERE r.campaign_id = c.id) AS registration_count,
-           EXISTS(SELECT 1 FROM ${p}promo_campaign_registrations r WHERE r.campaign_id = c.id AND r.telegram_id = :uid) AS is_registered
+           (SELECT r.registered_at FROM ${p}promo_campaign_registrations r WHERE r.campaign_id = c.id AND r.telegram_id = :uid LIMIT 1) AS user_registered_at
          FROM ${p}promo_campaigns c
          WHERE c.status IN ('PUBLISHED', 'STOPPED')
          ORDER BY c.starts_at DESC, c.created_at DESC`,
         { ":uid": uid }
       );
-      return ctx.json({
-        status: "success",
-        items: (rows || []).map((r) => ({
-          ...r,
+      const priority = { ACTIVE: 0, UPCOMING: 1, ENDED: 2, STOPPED: 3 };
+      const mapped = (rows || []).map((r) => {
+        const effectiveStatus = computeCampaignEffectiveStatus(r, nowSec);
+        const isRegistered = r.user_registered_at !== null && r.user_registered_at !== undefined;
+        return {
+          id: r.id,
+          title_fa: r.title_fa,
+          title_en: r.title_en,
+          summary_fa: r.summary_fa || "",
+          summary_en: r.summary_en || "",
+          body_fa: r.body_fa || "",
+          body_en: r.body_en || "",
+          image_url: r.image_url || null,
+          registration_url: r.registration_url || null,
+          starts_at: r.starts_at,
+          ends_at: r.ends_at ?? null,
+          status: r.status,
+          effective_status: effectiveStatus,
           registration_count: Number(r.registration_count || 0),
-          is_registered: Number(r.is_registered || 0) === 1,
-        })),
+          registered: isRegistered,
+          is_registered: isRegistered,
+          registered_at: isRegistered ? r.user_registered_at : null,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+        };
+      });
+      mapped.sort((a, b) => {
+        const pa = priority[a.effective_status] ?? 9;
+        const pb = priority[b.effective_status] ?? 9;
+        if (pa !== pb) return pa - pb;
+        return (parseTimestampSec(b.starts_at) || 0) - (parseTimestampSec(a.starts_at) || 0);
+      });
+      return ctx.json({
+        status: "ok",
+        ok: true,
+        campaigns: mapped,
+        items: mapped,
+      });
+    },
+
+    async handleGetCampaignDetail(ctx, campaignId) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/campaigns/:id");
+      const uid = String(ctx.user.id);
+      const cleanId = String(campaignId || "").trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(cleanId)) {
+        return ctx.json({ status: "error", code: "INVALID_CAMPAIGN_ID", message: "Invalid campaign ID" }, 400);
+      }
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const r = await ctx.db.get(
+        `SELECT c.*,
+           (SELECT COUNT(*) FROM ${p}promo_campaign_registrations reg WHERE reg.campaign_id = c.id) AS registration_count,
+           (SELECT reg.registered_at FROM ${p}promo_campaign_registrations reg WHERE reg.campaign_id = c.id AND reg.telegram_id = :uid LIMIT 1) AS user_registered_at
+         FROM ${p}promo_campaigns c
+         WHERE c.id = :cid AND c.status IN ('PUBLISHED', 'STOPPED')`,
+        { ":cid": cleanId, ":uid": uid }
+      );
+      if (!r) {
+        return ctx.json({ status: "error", code: "CAMPAIGN_NOT_FOUND", message: "Campaign not found" }, 404);
+      }
+      const effectiveStatus = computeCampaignEffectiveStatus(r, nowSec);
+      const isRegistered = r.user_registered_at !== null && r.user_registered_at !== undefined;
+      return ctx.json({
+        status: "ok",
+        ok: true,
+        campaign: {
+          id: r.id,
+          title_fa: r.title_fa,
+          title_en: r.title_en,
+          summary_fa: r.summary_fa || "",
+          summary_en: r.summary_en || "",
+          body_fa: r.body_fa || "",
+          body_en: r.body_en || "",
+          image_url: r.image_url || null,
+          registration_url: r.registration_url || null,
+          starts_at: r.starts_at,
+          ends_at: r.ends_at ?? null,
+          status: r.status,
+          effective_status: effectiveStatus,
+          registration_count: Number(r.registration_count || 0),
+          registered: isRegistered,
+          is_registered: isRegistered,
+          registered_at: isRegistered ? r.user_registered_at : null,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+        },
       });
     },
 
     async handleRegisterCampaign(ctx, campaignId) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/campaigns/:id/register");
       const uid = String(ctx.user.id);
-      await ensureUserRecord(ctx.db, ctx.user);
+      const cleanId = String(campaignId || "").trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(cleanId)) {
+        return ctx.json({ status: "error", code: "INVALID_CAMPAIGN_ID", message: "Invalid campaign ID" }, 400);
+      }
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
 
       const camp = await ctx.db.get(
         `SELECT * FROM ${p}promo_campaigns WHERE id = :cid`,
-        { ":cid": String(campaignId) }
+        { ":cid": cleanId }
       );
       if (!camp || camp.status === "DELETED" || camp.status === "DRAFT") {
         return ctx.json({ status: "error", code: "CAMPAIGN_NOT_FOUND", message: "Campaign not found" }, 404);
       }
-      if (camp.status === "STOPPED") {
+      const effectiveStatus = computeCampaignEffectiveStatus(camp, nowSec);
+      if (effectiveStatus === "STOPPED") {
         return ctx.json({ status: "error", code: "CAMPAIGN_STOPPED", message: "Campaign registration is closed" }, 409);
+      }
+      if (effectiveStatus === "UPCOMING") {
+        return ctx.json({ status: "error", code: "CAMPAIGN_NOT_STARTED", message: "Campaign has not started yet" }, 409);
+      }
+      if (effectiveStatus === "ENDED") {
+        return ctx.json({ status: "error", code: "CAMPAIGN_ENDED", message: "Campaign has ended" }, 409);
       }
 
       const existing = await ctx.db.get(
@@ -3298,17 +3915,19 @@ export function createCoreEndpointHandlers({
       );
       if (existing) {
         return ctx.json({
-          status: "success",
+          status: "ok",
+          ok: true,
+          campaign_id: camp.id,
+          registered: true,
           already_registered: true,
           registration_id: existing.id,
           registered_at: existing.registered_at,
         });
       }
 
-      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       const ins = await ctx.db.run(
-        `INSERT INTO ${p}promo_campaign_registrations (campaign_id, telegram_id)
-         SELECT :cid, :uid
+        `INSERT INTO ${p}promo_campaign_registrations (campaign_id, telegram_id, registered_at)
+         SELECT :cid, :uid, :nowSec
          FROM (SELECT 1)
          WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
          ON CONFLICT(campaign_id, telegram_id) DO NOTHING`,
@@ -3322,7 +3941,10 @@ export function createCoreEndpointHandlers({
         );
         if (afterReg) {
           return ctx.json({
-            status: "success",
+            status: "ok",
+            ok: true,
+            campaign_id: camp.id,
+            registered: true,
             already_registered: true,
             registration_id: afterReg.id,
             registered_at: afterReg.registered_at,
@@ -3335,9 +3957,13 @@ export function createCoreEndpointHandlers({
       }
 
       return ctx.json({
-        status: "success",
+        status: "ok",
+        ok: true,
+        campaign_id: camp.id,
+        registered: true,
         already_registered: false,
         registration_id: ins.lastInsertRowid,
+        registered_at: nowSec,
       });
     },
 
@@ -3349,14 +3975,20 @@ export function createCoreEndpointHandlers({
       if (!titleFa || !titleEn) {
         return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "title_fa and title_en are required" }, 400);
       }
-      const id = body.id ? String(body.id) : `camp_${Date.now()}`;
-      const status = body.status === "PUBLISHED" ? "PUBLISHED" : "DRAFT";
-      const startsAt = Number(body.starts_at) || Math.floor(Date.now() / 1000);
-      const endsAt = body.ends_at ? Number(body.ends_at) : null;
+      const id = body.id ? String(body.id).trim() : `camp_${Date.now()}`;
+      const rawStatus = String(body.status || "DRAFT").toUpperCase();
+      const status = rawStatus === "PUBLISHED" || rawStatus === "STOPPED" ? rawStatus : "DRAFT";
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const startsAt = parseTimestampSec(body.starts_at) ?? nowSec;
+      const endsAt = body.ends_at !== undefined && body.ends_at !== null && body.ends_at !== "" ? parseTimestampSec(body.ends_at) : null;
+      const safeImg = sanitizeSafeImageUrl(body.image_url);
+      if (safeImg === null) {
+        return ctx.json({ status: "error", code: "INVALID_IMAGE_URL", message: "Invalid image URL" }, 400);
+      }
 
       await ctx.db.run(
-        `INSERT INTO ${p}promo_campaigns (id, title_fa, title_en, summary_fa, summary_en, body_fa, body_en, image_url, starts_at, ends_at, status)
-         VALUES (:id, :tfa, :ten, :sfa, :sen, :bfa, :ben, :img, :st, :et, :status)`,
+        `INSERT INTO ${p}promo_campaigns (id, title_fa, title_en, summary_fa, summary_en, body_fa, body_en, image_url, registration_url, starts_at, ends_at, status, created_at, updated_at)
+         VALUES (:id, :tfa, :ten, :sfa, :sen, :bfa, :ben, :img, :rurl, :st, :et, :status, :nowSec, :nowSec)`,
         {
           ":id": id,
           ":tfa": titleFa,
@@ -3365,17 +3997,23 @@ export function createCoreEndpointHandlers({
           ":sen": body.summary_en || "",
           ":bfa": body.body_fa || "",
           ":ben": body.body_en || "",
-          ":img": body.image_url || null,
+          ":img": safeImg || null,
+          ":rurl": body.registration_url ? sanitizeMembershipRegisterUrl(body.registration_url) || null : null,
           ":st": startsAt,
           ":et": endsAt,
           ":status": status,
+          ":nowSec": nowSec,
         }
       );
 
       const created = await ctx.db.get(`SELECT * FROM ${p}promo_campaigns WHERE id = :id`, { ":id": id });
       return ctx.json({
         status: "success",
-        campaign: { ...created, registration_count: 0 },
+        campaign: {
+          ...created,
+          effective_status: computeCampaignEffectiveStatus(created, nowSec),
+          registration_count: 0,
+        },
       });
     },
 
@@ -4327,26 +4965,218 @@ export function createCoreEndpointHandlers({
     async handleGetMembershipStatus(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/membership/status");
       const uid = String(ctx.user.id);
-      const requirement = await ctx.db.get(
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+
+      const requirementRaw = await ctx.db.get(
         `SELECT * FROM ${p}membership_requirements WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
       );
-      const rules = await ctx.db.get(
+      const requirement = requirementRaw
+        ? {
+            ...requirementRaw,
+            active: true,
+            exchange_register_url: sanitizeMembershipRegisterUrl(requirementRaw.exchange_register_url),
+            requires_first_trade: Number(requirementRaw.requires_first_trade || 0) === 1,
+            required_volume: Number(requirementRaw.required_volume || 0),
+            grace_period_days: Number(requirementRaw.grace_period_days || 14),
+            metadata: safeParseJsonObject(requirementRaw.metadata, {}),
+          }
+        : null;
+
+      const rulesRaw = await ctx.db.get(
         `SELECT * FROM ${p}membership_rules WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
       );
-      const acceptance = await ctx.db.get(
-        `SELECT * FROM ${p}membership_rule_acceptances WHERE telegram_id = :uid ORDER BY accepted_at DESC LIMIT 1`,
-        { ":uid": uid }
-      );
+      const acceptance = rulesRaw
+        ? await ctx.db.get(
+            `SELECT * FROM ${p}membership_rule_acceptances WHERE telegram_id = :uid AND rules_version = :ver LIMIT 1`,
+            { ":uid": uid, ":ver": Number(rulesRaw.version) }
+          )
+        : null;
       const memberRow = await ctx.db.get(
         `SELECT * FROM ${p}membership_users WHERE telegram_id = :uid`,
         { ":uid": uid }
       );
+      const latestRequest = await ctx.db.get(
+        `SELECT id, telegram_id, exchange_name, exchange_uid, status, note, admin_note,
+                submitted_at, reviewed_at, rules_version, verification_status, created_at, updated_at
+         FROM ${p}membership_requests
+         WHERE telegram_id = :uid
+         ORDER BY submitted_at DESC, created_at DESC
+         LIMIT 1`,
+        { ":uid": uid }
+      );
+
+      const activeCosmeticRow = await ctx.db
+        .get(
+          `SELECT o.cosmetic_id, c.cosmetic_key, c.title, c.rarity, c.metadata
+           FROM ${p}user_cosmetic_ownership o
+           JOIN ${p}profile_cosmetics c ON c.id = o.cosmetic_id
+           WHERE o.user_id = :uid AND o.is_active = 1
+           LIMIT 1`,
+          { ":uid": uid }
+        )
+        .catch(() => null);
+      const activeCosmetic = activeCosmeticRow
+        ? {
+            cosmetic_id: activeCosmeticRow.cosmetic_id,
+            cosmetic_key: activeCosmeticRow.cosmetic_key,
+            title: activeCosmeticRow.title,
+            rarity: activeCosmeticRow.rarity,
+            metadata: safeParseJsonObject(activeCosmeticRow.metadata, {}),
+          }
+        : null;
+
+      let effectiveLevel = memberRow ? String(memberRow.membership_level || "FREE").toUpperCase() : "FREE";
+      let effectiveStatus = memberRow ? String(memberRow.membership_status || "INACTIVE").toUpperCase() : "INACTIVE";
+      const expireAtSec = parseTimestampSec(memberRow?.expire_at);
+      if (effectiveStatus === "APPROVED" && expireAtSec !== null && expireAtSec <= nowSec) {
+        effectiveStatus = "EXPIRED";
+        effectiveLevel = "FREE";
+      }
+      const isLifetime = effectiveStatus === "APPROVED" && expireAtSec === null;
+      const welcomeShown = Boolean(memberRow && Number(memberRow.welcome_shown || 0) === 1);
+      const rulesAccepted = Boolean(acceptance && rulesRaw && Number(acceptance.rules_version) === Number(rulesRaw.version));
+
+      const statusData = {
+        level: effectiveLevel,
+        status: effectiveStatus,
+        source: memberRow?.membership_source || "MANUAL",
+        lifetime: isLifetime,
+        approvedAt: memberRow?.approved_at ?? null,
+        expireAt: memberRow?.expire_at ?? null,
+        welcomeShown,
+        welcome_shown: welcomeShown,
+        rules_accepted: rulesAccepted,
+        latest_request: latestRequest || null,
+        active_cosmetic: activeCosmetic,
+      };
+
       return ctx.json({
+        ok: true,
         status: "success",
-        requirement: requirement || null,
-        rules: rules || null,
-        rules_accepted: Boolean(acceptance && rules && Number(acceptance.rules_version) === Number(rules.version)),
-        membership: memberRow || { membership_level: "FREE", membership_status: "NONE" },
+        data: statusData,
+        requirement,
+        rules: rulesRaw || null,
+        rules_accepted: rulesAccepted,
+        latest_request: latestRequest || null,
+        membership: memberRow
+          ? {
+              ...memberRow,
+              membership_level: effectiveLevel,
+              membership_status: effectiveStatus,
+              welcome_shown: welcomeShown,
+            }
+          : {
+              membership_level: "FREE",
+              membership_status: "INACTIVE",
+              welcome_shown: false,
+            },
+      });
+    },
+
+    async handleGetMembershipRequirement(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/membership/requirement");
+      const req = await ctx.db.get(
+        `SELECT * FROM ${p}membership_requirements WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
+      );
+      if (!req) {
+        return ctx.json({
+          ok: true,
+          status: "success",
+          data: { active: false },
+          requirement: null,
+        });
+      }
+      const safeRegisterUrl = sanitizeMembershipRegisterUrl(req.exchange_register_url);
+      const formatted = {
+        active: true,
+        id: req.id,
+        version: Number(req.version),
+        label: req.label,
+        exchange_name: req.exchange_name,
+        exchange_register_url: safeRegisterUrl,
+        uid_label: req.uid_label,
+        referral_code: req.referral_code || null,
+        requires_first_trade: Number(req.requires_first_trade || 0) === 1,
+        required_volume: Number(req.required_volume || 0),
+        reward_level: req.reward_level || "PREMIUM",
+        grace_period_days: Number(req.grace_period_days || 14),
+        metadata: safeParseJsonObject(req.metadata, {}),
+      };
+      return ctx.json({
+        ok: true,
+        status: "success",
+        data: formatted,
+        requirement: formatted,
+      });
+    },
+
+    async handleGetMembershipRules(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/membership/rules");
+      const lang = ctx.query?.get("lang") === "en" ? "en" : "fa";
+      const rules = await ctx.db.get(
+        `SELECT * FROM ${p}membership_rules WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
+      );
+      if (!rules) {
+        return ctx.json({
+          ok: true,
+          status: "success",
+          data: { active: false },
+          rules: null,
+        });
+      }
+      const isEn = lang === "en";
+      const formatted = {
+        active: true,
+        id: rules.id,
+        version: Number(rules.version),
+        lang,
+        title: isEn && rules.title_en ? rules.title_en : rules.title,
+        body_markdown: isEn && rules.body_markdown_en ? rules.body_markdown_en : rules.body_markdown,
+        summary: isEn && rules.summary_en ? rules.summary_en : (rules.summary || ""),
+        effective_at: rules.effective_at ?? null,
+        created_at: rules.created_at ?? null,
+      };
+      return ctx.json({
+        ok: true,
+        status: "success",
+        data: formatted,
+        rules: formatted,
+      });
+    },
+
+    async handleCheckMembershipRulesAccepted(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/membership/rules/accepted");
+      const uid = String(ctx.user.id);
+      const activeRules = await ctx.db.get(
+        `SELECT version FROM ${p}membership_rules WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
+      );
+      if (!activeRules) {
+        return ctx.json({
+          ok: true,
+          status: "success",
+          data: {
+            has_accepted: true,
+            rules_version: null,
+            active: false,
+            accepted_at: null,
+          },
+        });
+      }
+      const ver = Number(activeRules.version);
+      const acceptance = await ctx.db.get(
+        `SELECT id, rules_version, accepted_at FROM ${p}membership_rule_acceptances
+         WHERE telegram_id = :uid AND rules_version = :ver LIMIT 1`,
+        { ":uid": uid, ":ver": ver }
+      );
+      return ctx.json({
+        ok: true,
+        status: "success",
+        data: {
+          has_accepted: Boolean(acceptance),
+          rules_version: ver,
+          active: true,
+          accepted_at: acceptance?.accepted_at ?? null,
+        },
       });
     },
 
@@ -4355,35 +5185,110 @@ export function createCoreEndpointHandlers({
       const uid = String(ctx.user.id);
       const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       await ensureUserRecord(ctx.db, ctx.user, { nowSec });
-      const rules = await ctx.db.get(
+
+      const fenceCheck = await ctx.db.get(
+        `SELECT 1 AS ok FROM (SELECT 1) WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      if (!fenceCheck) {
+        return ctx.json(
+          {
+            ok: false,
+            status: "error",
+            code: "MEMBERSHIP_RULES_FENCED",
+            message: "Membership rules acceptance blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      const activeRules = await ctx.db.get(
         `SELECT version FROM ${p}membership_rules WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
       );
-      const version = Number(rules?.version || 1);
+      const requestedRaw = ctx.body?.rules_version;
+      let version = activeRules ? Number(activeRules.version) : 1;
+      if (requestedRaw !== undefined && requestedRaw !== null && requestedRaw !== "") {
+        const normalizedVerStr = String(requestedRaw).trim().replace(/^v/i, "");
+        const reqVer = /^\d+$/.test(normalizedVerStr) ? Number(normalizedVerStr) : NaN;
+        if (!Number.isInteger(reqVer) || reqVer <= 0) {
+          return ctx.json(
+            { ok: false, status: "error", code: "INVALID_RULES_VERSION", message: "rules_version must be a positive integer" },
+            400
+          );
+        }
+        if (activeRules && reqVer !== Number(activeRules.version)) {
+          return ctx.json(
+            {
+              ok: false,
+              status: "error",
+              code: "RULES_NOT_ACTIVE",
+              error: "Cannot accept a non-active rules version",
+              message: "Specified rules_version is not the active rules version",
+              active_version: Number(activeRules.version),
+              requested_version: reqVer,
+            },
+            409
+          );
+        }
+        version = reqVer;
+      }
+
       const id = `mra_${uid}_v${version}`;
       const ins = await ctx.db.run(
-        `INSERT OR IGNORE INTO ${p}membership_rule_acceptances (id, telegram_id, rules_version, accepted_at)
-         SELECT :id, :uid, :ver, :nowSec
+        `INSERT OR IGNORE INTO ${p}membership_rule_acceptances (id, telegram_id, rules_version, accepted_at, created_at)
+         SELECT :id, :uid, :ver, :nowSec, :nowSec
          FROM (SELECT 1)
          WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
         { ":id": id, ":uid": uid, ":ver": version, ":nowSec": nowSec }
       );
-      if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
-        const existingAcceptance = await ctx.db.get(
-          `SELECT id FROM ${p}membership_rule_acceptances WHERE id = :id AND telegram_id = :uid`,
-          { ":id": id, ":uid": uid }
+      const existingAcceptance = await ctx.db.get(
+        `SELECT id, rules_version, accepted_at FROM ${p}membership_rule_acceptances
+         WHERE telegram_id = :uid AND rules_version = :ver LIMIT 1`,
+        { ":uid": uid, ":ver": version }
+      );
+      if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0 && !existingAcceptance) {
+        return ctx.json(
+          {
+            ok: false,
+            status: "error",
+            code: "MEMBERSHIP_RULES_FENCED",
+            message: "Membership rules acceptance blocked by active maintenance or account deletion",
+          },
+          503
         );
-        if (!existingAcceptance) {
-          return ctx.json(
-            {
-              status: "error",
-              code: "MEMBERSHIP_RULES_FENCED",
-              message: "Membership rules acceptance blocked by active maintenance or account deletion",
-            },
-            503
-          );
-        }
       }
-      return ctx.json({ status: "success", accepted: true, rules_version: version });
+      const acceptedAt = existingAcceptance?.accepted_at ?? nowSec;
+      return ctx.json({
+        ok: true,
+        status: "success",
+        accepted: true,
+        rules_version: version,
+        data: {
+          accepted: true,
+          rules_version: version,
+          accepted_at: acceptedAt,
+        },
+      });
+    },
+
+    async handleGetMyMembershipRequests(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/membership/request");
+      const uid = String(ctx.user.id);
+      const rows = await ctx.db.all(
+        `SELECT id, telegram_id, exchange_name, exchange_uid, status, note, admin_note,
+                submitted_at, reviewed_at, rules_version, verification_status, created_at, updated_at
+         FROM ${p}membership_requests
+         WHERE telegram_id = :uid
+         ORDER BY submitted_at DESC, created_at DESC
+         LIMIT 20`,
+        { ":uid": uid }
+      );
+      return ctx.json({
+        ok: true,
+        status: "success",
+        data: rows || [],
+        requests: rows || [],
+      });
     },
 
     // ── 14. Cloudflare Hybrid Endpoints (News, AI Assistant, Charts, Calendar) ─
@@ -4539,14 +5444,227 @@ export function createCoreEndpointHandlers({
 
     async handleSystemStatus(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/system/status");
+      const row = await ctx.db.get(
+        `SELECT sections, updated_at, updated_by FROM ${p}app_content WHERE id = :id`,
+        { ":id": MAINTENANCE_STATE_CONTENT_ID }
+      );
+      const parsed = row?.sections ? safeParseJsonObject(row.sections, {}) : {};
+      const maintenance = {
+        enabled: Boolean(parsed.enabled === true),
+        title: typeof parsed.title === "string" ? parsed.title : DEFAULT_MAINTENANCE_STATE.title,
+        description: typeof parsed.description === "string" ? parsed.description : DEFAULT_MAINTENANCE_STATE.description,
+        progress: Number.isFinite(Number(parsed.progress))
+          ? Math.max(0, Math.min(100, Math.floor(Number(parsed.progress))))
+          : 0,
+        period_id: typeof parsed.period_id === "string" && parsed.period_id ? parsed.period_id : null,
+        updated_at: parsed.updated_at || (row?.updated_at ? new Date(Number(row.updated_at) * 1000).toISOString() : null),
+        updated_by: parsed.updated_by || row?.updated_by || null,
+      };
       return ctx.json({
         status: "ok",
-        maintenance: {
-          enabled: false,
-          title: "",
-          description: "",
-          progress: 0,
-        },
+        maintenance,
+      });
+    },
+
+    async handleAdminGetMaintenance(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/admin/maintenance");
+      const row = await ctx.db.get(
+        `SELECT sections, updated_at, updated_by FROM ${p}app_content WHERE id = :id`,
+        { ":id": MAINTENANCE_STATE_CONTENT_ID }
+      );
+      const parsed = row?.sections ? safeParseJsonObject(row.sections, {}) : {};
+      const maintenance = {
+        enabled: Boolean(parsed.enabled === true),
+        title: typeof parsed.title === "string" ? parsed.title : DEFAULT_MAINTENANCE_STATE.title,
+        description: typeof parsed.description === "string" ? parsed.description : DEFAULT_MAINTENANCE_STATE.description,
+        progress: Number.isFinite(Number(parsed.progress))
+          ? Math.max(0, Math.min(100, Math.floor(Number(parsed.progress))))
+          : 0,
+        period_id: typeof parsed.period_id === "string" && parsed.period_id ? parsed.period_id : null,
+        updated_at: parsed.updated_at || (row?.updated_at ? new Date(Number(row.updated_at) * 1000).toISOString() : null),
+        updated_by: parsed.updated_by || row?.updated_by || null,
+      };
+      return ctx.json({
+        status: "success",
+        maintenance,
+      });
+    },
+
+    async handleAdminUpdateMaintenance(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "PUT /api/admin/maintenance");
+      const body = ctx.body || {};
+      if (typeof body.enabled !== "boolean") {
+        return ctx.json(
+          { status: "error", code: "INVALID_MAINTENANCE_PAYLOAD", message: "enabled (boolean) is required" },
+          400
+        );
+      }
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const nowIso = new Date(nowMs).toISOString();
+      const adminId = String(ctx.user.id);
+
+      const prevRow = await ctx.db.get(
+        `SELECT sections FROM ${p}app_content WHERE id = :id`,
+        { ":id": MAINTENANCE_STATE_CONTENT_ID }
+      );
+      const prev = prevRow?.sections ? safeParseJsonObject(prevRow.sections, {}) : {};
+      const wasEnabled = Boolean(prev.enabled === true);
+
+      const enabled = body.enabled === true;
+      const title = String(body.title ?? prev.title ?? "").trim().slice(0, 60);
+      const description = String(body.description ?? prev.description ?? "").trim().slice(0, 200);
+      const rawProg = body.progress !== undefined ? Number(body.progress) : Number(prev.progress ?? 0);
+      const progress = Number.isFinite(rawProg) ? Math.max(0, Math.min(100, Math.round(rawProg))) : 0;
+
+      let periodId = null;
+      if (enabled) {
+        periodId = !wasEnabled ? `maint_${nowMs}` : (typeof prev.period_id === "string" && prev.period_id ? prev.period_id : `maint_${nowMs}`);
+      }
+
+      const maintenance = {
+        enabled,
+        title,
+        description,
+        progress,
+        period_id: periodId,
+        updated_at: nowIso,
+        updated_by: adminId,
+      };
+
+      await ctx.db.run(
+        `INSERT INTO ${p}app_content (id, title, sections, version, updated_at, updated_by)
+         VALUES (:id, 'system_maintenance', :sections, '1', :nowSec, :adminId)
+         ON CONFLICT(id) DO UPDATE SET
+           sections = excluded.sections,
+           updated_at = excluded.updated_at,
+           updated_by = excluded.updated_by`,
+        {
+          ":id": MAINTENANCE_STATE_CONTENT_ID,
+          ":sections": JSON.stringify(maintenance),
+          ":nowSec": nowSec,
+          ":adminId": adminId,
+        }
+      );
+
+      return ctx.json({
+        status: "success",
+        maintenance,
+      });
+    },
+
+    async handleAdminGetMaintenanceNotifTexts(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/admin/maintenance/notif-texts");
+      const row = await ctx.db.get(
+        `SELECT sections, updated_at, updated_by FROM ${p}app_content WHERE id = :id`,
+        { ":id": MAINTENANCE_NOTIF_CONTENT_ID }
+      );
+      let customStart = "";
+      let customEnd = "";
+      if (row?.sections) {
+        const asArr = safeParseJsonArray(row.sections, null);
+        if (Array.isArray(asArr)) {
+          for (const entry of asArr) {
+            if (entry?.heading === "start_message" && typeof entry.body === "string") {
+              customStart = entry.body.trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN);
+            } else if (entry?.heading === "end_message" && typeof entry.body === "string") {
+              customEnd = entry.body.trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN);
+            }
+          }
+        } else {
+          const parsed = safeParseJsonObject(row.sections, {});
+          if (typeof parsed.start_message === "string") {
+            customStart = parsed.start_message.trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN);
+          }
+          if (typeof parsed.end_message === "string") {
+            customEnd = parsed.end_message.trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN);
+          }
+        }
+      }
+      return ctx.json({
+        status: "success",
+        start_message: customStart || DEFAULT_MAINTENANCE_NOTIF_TEXTS.start_message,
+        end_message: customEnd || DEFAULT_MAINTENANCE_NOTIF_TEXTS.end_message,
+        start_is_default: !customStart,
+        end_is_default: !customEnd,
+        is_custom_start: Boolean(customStart),
+        is_custom_end: Boolean(customEnd),
+        max_length: MAINTENANCE_NOTIF_MAX_LEN,
+        defaults: DEFAULT_MAINTENANCE_NOTIF_TEXTS,
+        updated_at: row?.updated_at ? new Date(Number(row.updated_at) * 1000).toISOString() : null,
+      });
+    },
+
+    async handleAdminUpdateMaintenanceNotifTexts(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "PUT /api/admin/maintenance/notif-texts");
+      const body = ctx.body || {};
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const adminId = String(ctx.user.id);
+
+      const prevRow = await ctx.db.get(
+        `SELECT sections FROM ${p}app_content WHERE id = :id`,
+        { ":id": MAINTENANCE_NOTIF_CONTENT_ID }
+      );
+      let prevStart = "";
+      let prevEnd = "";
+      if (prevRow?.sections) {
+        const asArr = safeParseJsonArray(prevRow.sections, null);
+        if (Array.isArray(asArr)) {
+          for (const entry of asArr) {
+            if (entry?.heading === "start_message" && typeof entry.body === "string") {
+              prevStart = entry.body.trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN);
+            } else if (entry?.heading === "end_message" && typeof entry.body === "string") {
+              prevEnd = entry.body.trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN);
+            }
+          }
+        } else {
+          const prev = safeParseJsonObject(prevRow.sections, {});
+          if (typeof prev.start_message === "string") {
+            prevStart = prev.start_message.trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN);
+          }
+          if (typeof prev.end_message === "string") {
+            prevEnd = prev.end_message.trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN);
+          }
+        }
+      }
+
+      const startMessage =
+        body.start_message !== undefined
+          ? String(body.start_message ?? "").trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN)
+          : prevStart;
+      const endMessage =
+        body.end_message !== undefined
+          ? String(body.end_message ?? "").trim().slice(0, MAINTENANCE_NOTIF_MAX_LEN)
+          : prevEnd;
+
+      const stored = {
+        start_message: startMessage,
+        end_message: endMessage,
+      };
+      await ctx.db.run(
+        `INSERT INTO ${p}app_content (id, title, sections, version, updated_at, updated_by)
+         VALUES (:id, 'maintenance_notif', :sections, '1', :nowSec, :adminId)
+         ON CONFLICT(id) DO UPDATE SET
+           sections = excluded.sections,
+           updated_at = excluded.updated_at,
+           updated_by = excluded.updated_by`,
+        {
+          ":id": MAINTENANCE_NOTIF_CONTENT_ID,
+          ":sections": JSON.stringify(stored),
+          ":nowSec": nowSec,
+          ":adminId": adminId,
+        }
+      );
+
+      return ctx.json({
+        status: "success",
+        start_message: startMessage || DEFAULT_MAINTENANCE_NOTIF_TEXTS.start_message,
+        end_message: endMessage || DEFAULT_MAINTENANCE_NOTIF_TEXTS.end_message,
+        start_is_default: !startMessage,
+        end_is_default: !endMessage,
+        is_custom_start: Boolean(startMessage),
+        is_custom_end: Boolean(endMessage),
+        max_length: MAINTENANCE_NOTIF_MAX_LEN,
       });
     },
 
@@ -5352,9 +6470,44 @@ export function createCoreEndpointHandlers({
 
     async handleReferralLeaderboard(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/referrals/leaderboard");
+      const rawLimit = Number(ctx.query?.get("limit") || 50);
+      const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 50;
+
+      const rows = await ctx.db.all(
+        `SELECT
+           r.inviter_id AS user_id,
+           u.username,
+           u.first_name,
+           COUNT(*) AS total_invites,
+           SUM(CASE WHEN r.channel_verified = 1 THEN 1 ELSE 0 END) AS active_invites,
+           SUM(CASE WHEN r.rewarded = 1 THEN 1 ELSE 0 END) AS rewarded_invites
+         FROM ${p}referrals r
+         LEFT JOIN ${p}users u ON u.telegram_id = r.inviter_id
+         WHERE COALESCE(r.status, 'active') = 'active'
+         GROUP BY r.inviter_id, u.username, u.first_name
+         ORDER BY total_invites DESC, active_invites DESC, r.inviter_id ASC
+         LIMIT :lim`,
+        { ":lim": limit }
+      );
+
+      const leaderboard = (rows || []).map((r, idx) => {
+        const activeInvites = Number(r.active_invites || 0);
+        return {
+          rank: idx + 1,
+          user_id: String(r.user_id),
+          username: r.username || null,
+          first_name: r.first_name || null,
+          total_invites: Number(r.total_invites || 0),
+          active_invites: activeInvites,
+          rewarded_invites: Number(r.rewarded_invites || 0),
+          level: computeReferralLevel(activeInvites),
+        };
+      });
+
       return ctx.json({
         status: "success",
-        leaderboard: [],
+        leaderboard,
+        total: leaderboard.length,
       });
     },
 
@@ -5363,34 +6516,340 @@ export function createCoreEndpointHandlers({
       const uid = String(ctx.user.id);
       const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       await ensureUserRecord(ctx.db, ctx.user, { nowSec });
-      const exchangeUid = String(ctx.body?.exchange_uid || ctx.body?.uid || "").trim();
-      if (!exchangeUid) {
-        return ctx.json({ status: "error", code: "MISSING_UID", message: "exchange_uid is required" }, 400);
-      }
-      const reqId = `mreq_${uid}_${Date.now()}`;
-      const ins = await ctx.db.run(
-        `INSERT INTO ${p}membership_requests (id, telegram_id, exchange_uid, status, created_at, updated_at)
-         SELECT :id, :uid, :exuid, 'PENDING', :nowSec, :nowSec
-         FROM (SELECT 1)
-         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
-        { ":id": reqId, ":uid": uid, ":exuid": exchangeUid, ":nowSec": nowSec }
+
+      const earlyFenceCheck = await ctx.db.get(
+        `SELECT 1 AS ok FROM (SELECT 1) WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":nowSec": nowSec }
       );
-      if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
+      if (!earlyFenceCheck) {
         return ctx.json(
-          { status: "error", code: "MEMBERSHIP_REQUEST_FENCED", message: "Membership request blocked by active maintenance or account deletion" },
+          {
+            ok: false,
+            status: "error",
+            code: "MEMBERSHIP_REQUEST_FENCED",
+            message: "Membership request blocked by active maintenance or account deletion",
+          },
           503
         );
       }
-      return ctx.json({
-        status: "success",
-        request_id: reqId,
-        membership_status: "PENDING",
-      });
+
+      // 1. Validate exchange UID format
+      const exchangeUid = String(ctx.body?.uid ?? ctx.body?.exchange_uid ?? "").trim();
+      if (!exchangeUid) {
+        return ctx.json({ ok: false, status: "error", code: "MISSING_UID", message: "exchange_uid is required" }, 400);
+      }
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(exchangeUid)) {
+        return ctx.json(
+          { ok: false, status: "error", code: "INVALID_UID", message: "UID must be 4-64 alphanumeric, underscore, or hyphen characters" },
+          400
+        );
+      }
+
+      // 2. Check active requirement & exchange name
+      const activeRequirement = await ctx.db.get(
+        `SELECT * FROM ${p}membership_requirements WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
+      );
+      const suppliedExchange = String(ctx.body?.exchange ?? ctx.body?.exchange_name ?? "").trim();
+      const exchangeName = suppliedExchange || (activeRequirement?.exchange_name ? String(activeRequirement.exchange_name).trim() : "");
+      if (!exchangeName) {
+        return ctx.json({ ok: false, status: "error", code: "MISSING_EXCHANGE", message: "exchange name is required" }, 400);
+      }
+      if (
+        activeRequirement &&
+        activeRequirement.exchange_name &&
+        suppliedExchange &&
+        suppliedExchange.toLowerCase() !== String(activeRequirement.exchange_name).trim().toLowerCase()
+      ) {
+        return ctx.json(
+          {
+            ok: false,
+            status: "error",
+            code: "EXCHANGE_NOT_MATCHING_REQUIREMENT",
+            message: `Exchange must match active requirement (${activeRequirement.exchange_name})`,
+          },
+          403
+        );
+      }
+
+      // 3. Check active rules acceptance
+      const activeRules = await ctx.db.get(
+        `SELECT version FROM ${p}membership_rules WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1`
+      );
+      let acceptedRulesVersion = null;
+      if (activeRules) {
+        acceptedRulesVersion = Number(activeRules.version);
+        const acceptance = await ctx.db.get(
+          `SELECT id FROM ${p}membership_rule_acceptances
+           WHERE telegram_id = :uid AND rules_version = :ver LIMIT 1`,
+          { ":uid": uid, ":ver": acceptedRulesVersion }
+        );
+        if (!acceptance) {
+          return ctx.json(
+            {
+              ok: false,
+              status: "error",
+              code: "RULES_NOT_ACCEPTED",
+              error: "Premium rules must be accepted before submitting a request",
+              message: "Active membership rules must be accepted before submitting a request",
+              active_version: acceptedRulesVersion,
+              required_rules_version: acceptedRulesVersion,
+            },
+            403
+          );
+        }
+      }
+
+      // 4. Validate membership state-machine transition (`fromStatus -> PENDING`)
+      const memberRow = await ctx.db.get(
+        `SELECT id, membership_level, membership_status, expire_at FROM ${p}membership_users WHERE telegram_id = :uid`,
+        { ":uid": uid }
+      );
+      let currentStatus = memberRow ? String(memberRow.membership_status || "INACTIVE").toUpperCase() : "INACTIVE";
+      const expireAtSec = parseTimestampSec(memberRow?.expire_at);
+      if (currentStatus === "APPROVED" && expireAtSec !== null && expireAtSec <= nowSec) {
+        currentStatus = "EXPIRED";
+      }
+
+      const existingPending = await ctx.db.get(
+        `SELECT id FROM ${p}membership_requests WHERE telegram_id = :uid AND status = 'PENDING' LIMIT 1`,
+        { ":uid": uid }
+      );
+      if (existingPending || currentStatus === "PENDING") {
+        return ctx.json(
+          { ok: false, status: "error", code: "DUPLICATE_REQUEST", message: "You already have a pending membership request" },
+          409
+        );
+      }
+      if (!isMembershipTransitionAllowed(currentStatus, "PENDING")) {
+        const reason =
+          currentStatus === "APPROVED"
+            ? "ALREADY_APPROVED"
+            : currentStatus === "SUSPENDED"
+              ? "ACCOUNT_SUSPENDED"
+              : "INVALID_STATE";
+        return ctx.json(
+          {
+            ok: false,
+            status: "error",
+            code: "INVALID_TRANSITION",
+            reason,
+            error: `Cannot submit request from status ${currentStatus}`,
+            message: `Cannot submit membership request from status '${currentStatus}'`,
+            details: { from: currentStatus, to: "PENDING", reason },
+          },
+          409
+        );
+      }
+
+      // 5. Reject duplicate UID across PENDING/APPROVED requests for this exchange
+      const duplicateUid = await ctx.db.get(
+        `SELECT id FROM ${p}membership_requests
+         WHERE LOWER(exchange_name) = LOWER(:exname)
+           AND LOWER(exchange_uid) = LOWER(:exuid)
+           AND status IN ('PENDING', 'APPROVED')
+         LIMIT 1`,
+        { ":exname": exchangeName, ":exuid": exchangeUid }
+      );
+      if (duplicateUid) {
+        return ctx.json(
+          { ok: false, status: "error", code: "DUPLICATE_UID", message: "This exchange UID is already registered" },
+          409
+        );
+      }
+
+      // 6. Persist request atomically with R33 writer fence + concurrent duplicate guards
+      const note = String(ctx.body?.note || "").trim().slice(0, 500) || null;
+      const reqId = `mreq_${uid}_${nowSec}_${Math.random().toString(36).slice(2, 10)}`;
+      const fenceSql = buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec");
+
+      const ins = await ctx.db.run(
+        `INSERT INTO ${p}membership_requests
+           (id, telegram_id, exchange_name, exchange_uid, status, note, submitted_at, rules_version, created_at, updated_at)
+         SELECT :id, :uid, :exname, :exuid, 'PENDING', :note, :nowSec, :rver, :nowSec, :nowSec
+         FROM (SELECT 1)
+         WHERE ${fenceSql}
+           AND NOT EXISTS (
+             SELECT 1 FROM ${p}membership_requests
+             WHERE telegram_id = :uid AND status = 'PENDING'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM ${p}membership_requests
+             WHERE LOWER(exchange_name) = LOWER(:exname)
+               AND LOWER(exchange_uid) = LOWER(:exuid)
+               AND status IN ('PENDING', 'APPROVED')
+           )`,
+        {
+          ":id": reqId,
+          ":uid": uid,
+          ":exname": exchangeName,
+          ":exuid": exchangeUid,
+          ":note": note,
+          ":nowSec": nowSec,
+          ":rver": acceptedRulesVersion,
+        }
+      );
+      if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
+        const racePending = await ctx.db.get(
+          `SELECT id FROM ${p}membership_requests WHERE telegram_id = :uid AND status = 'PENDING' LIMIT 1`,
+          { ":uid": uid }
+        );
+        if (racePending) {
+          return ctx.json(
+            { ok: false, status: "error", code: "DUPLICATE_REQUEST", message: "You already have a pending membership request" },
+            409
+          );
+        }
+        const raceUid = await ctx.db.get(
+          `SELECT id FROM ${p}membership_requests
+           WHERE LOWER(exchange_name) = LOWER(:exname)
+             AND LOWER(exchange_uid) = LOWER(:exuid)
+             AND status IN ('PENDING', 'APPROVED')
+           LIMIT 1`,
+          { ":exname": exchangeName, ":exuid": exchangeUid }
+        );
+        if (raceUid) {
+          return ctx.json(
+            { ok: false, status: "error", code: "DUPLICATE_UID", message: "This exchange UID is already registered" },
+            409
+          );
+        }
+        return ctx.json(
+          {
+            ok: false,
+            status: "error",
+            code: "MEMBERSHIP_REQUEST_FENCED",
+            message: "Membership request blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      const muId = memberRow?.id || `mu_${uid}`;
+      const muUpsert = await ctx.db.run(
+        `INSERT INTO ${p}membership_users
+           (id, telegram_id, username, first_name, last_name, membership_level, membership_status, membership_source, current_requirement_id, created_at, updated_at)
+         SELECT :muid, :uid, :uname, :fname, :lname, 'FREE', 'PENDING', 'EXCHANGE', :reqRef, :nowSec, :nowSec
+         FROM (SELECT 1)
+         WHERE ${fenceSql}
+         ON CONFLICT(telegram_id) DO UPDATE SET
+           username = COALESCE(excluded.username, ${p}membership_users.username),
+           first_name = COALESCE(excluded.first_name, ${p}membership_users.first_name),
+           last_name = COALESCE(excluded.last_name, ${p}membership_users.last_name),
+           membership_status = 'PENDING',
+           membership_source = 'EXCHANGE',
+           current_requirement_id = COALESCE(excluded.current_requirement_id, ${p}membership_users.current_requirement_id),
+           updated_at = excluded.updated_at
+         WHERE ${fenceSql}`,
+        {
+          ":muid": muId,
+          ":uid": uid,
+          ":uname": ctx.user.username || null,
+          ":fname": ctx.user.first_name || null,
+          ":lname": ctx.user.last_name || null,
+          ":reqRef": activeRequirement?.id || null,
+          ":nowSec": nowSec,
+        }
+      );
+      if (Number(muUpsert?.rowsAffected ?? muUpsert?.changes ?? 0) === 0) {
+        await ctx.db.run(`DELETE FROM ${p}membership_requests WHERE id = :id`, { ":id": reqId }).catch(() => {});
+        return ctx.json(
+          {
+            ok: false,
+            status: "error",
+            code: "MEMBERSHIP_REQUEST_FENCED",
+            message: "Membership request blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      const auditId = `mal_${uid}_${nowSec}_${Math.floor(Math.random() * 10000)}`;
+      await ctx.db
+        .run(
+          `INSERT INTO ${p}membership_audit_logs
+             (id, admin_id, admin_username, target_telegram_id, request_id, action, level_before, level_after, status_before, status_after, detail, requirement_id, created_at)
+           VALUES (:aid, :uid, :uname, :uid, :reqId, 'USER_SUBMIT_REQUEST', :lbefore, :lafter, :sbefore, 'PENDING', :detail, :reqRef, :nowSec)`,
+          {
+            ":aid": auditId,
+            ":uid": uid,
+            ":uname": ctx.user.username || null,
+            ":reqId": reqId,
+            ":lbefore": memberRow?.membership_level || "FREE",
+            ":lafter": memberRow?.membership_level || "FREE",
+            ":sbefore": currentStatus,
+            ":detail": JSON.stringify({ exchange: exchangeName, rules_version: acceptedRulesVersion }),
+            ":reqRef": activeRequirement?.id || null,
+            ":nowSec": nowSec,
+          }
+        )
+        .catch(() => {});
+
+      return ctx.json(
+        {
+          ok: true,
+          status: "success",
+          request_id: reqId,
+          membership_status: "PENDING",
+          data: {
+            id: reqId,
+            status: "PENDING",
+            exchange: exchangeName,
+            exchange_name: exchangeName,
+            uid: exchangeUid,
+            exchange_uid: exchangeUid,
+            rules_version: acceptedRulesVersion,
+            requirement_version: activeRequirement ? Number(activeRequirement.version) : null,
+            submitted_at: nowSec,
+          },
+        },
+        201
+      );
     },
 
     async handleMembershipWelcomeShown(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/membership/welcome-shown");
-      return ctx.json({ status: "success", welcome_shown: true });
+      const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+
+      const fenceSql = buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec");
+      const muId = `mu_${uid}`;
+      const upd = await ctx.db.run(
+        `INSERT INTO ${p}membership_users
+           (id, telegram_id, username, first_name, last_name, membership_level, membership_status, membership_source, welcome_shown, created_at, updated_at)
+         SELECT :muid, :uid, :uname, :fname, :lname, 'FREE', 'INACTIVE', 'MANUAL', 1, :nowSec, :nowSec
+         FROM (SELECT 1)
+         WHERE ${fenceSql}
+         ON CONFLICT(telegram_id) DO UPDATE SET
+           welcome_shown = 1,
+           updated_at = excluded.updated_at
+         WHERE ${fenceSql}`,
+        {
+          ":muid": muId,
+          ":uid": uid,
+          ":uname": ctx.user.username || null,
+          ":fname": ctx.user.first_name || null,
+          ":lname": ctx.user.last_name || null,
+          ":nowSec": nowSec,
+        }
+      );
+      if (Number(upd?.rowsAffected ?? upd?.changes ?? 0) === 0) {
+        return ctx.json(
+          {
+            ok: false,
+            status: "error",
+            code: "MEMBERSHIP_WELCOME_FENCED",
+            message: "Welcome update blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+      return ctx.json({
+        ok: true,
+        status: "success",
+        welcome_shown: true,
+        data: { marked: true, welcome_shown: true },
+      });
     },
 
     async handleAdvertisementsPopups(ctx) {
@@ -5518,12 +6977,228 @@ export function createCoreEndpointHandlers({
 
     async handleAdvertisementsRequiredChannels(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/advertisements/required-channels");
-      return ctx.json({ status: "success", channels: [] });
+      const rows = await ctx.db.all(
+        `SELECT c.id, c.campaign_id, c.channel_username, c.channel_title, c.join_url, c.display_order
+         FROM ${p}ad_channels c
+         JOIN ${p}ad_campaigns camp ON camp.id = c.campaign_id
+         WHERE c.is_active = 1 AND camp.status = 'active'
+         ORDER BY c.display_order ASC, c.created_at ASC`
+      );
+      const channels = (rows || []).map((r) => {
+        const cleanUsername = String(r.channel_username || "").trim().replace(/^@+/, "");
+        const safeJoinUrl = sanitizeTelegramJoinUrl(r.join_url, cleanUsername);
+        return {
+          id: String(r.id),
+          campaign_id: String(r.campaign_id),
+          username: cleanUsername,
+          title: String(r.channel_title || cleanUsername),
+          joinUrl: safeJoinUrl,
+          join_url: safeJoinUrl,
+          displayOrder: Number(r.display_order || 0),
+          display_order: Number(r.display_order || 0),
+        };
+      });
+      return ctx.json({
+        status: "success",
+        channels,
+        count: channels.length,
+      });
+    },
+
+    async handleServeAdImage(ctx, rawImageId) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/advertisements/image/:id");
+      const imageId = String(rawImageId || "").trim();
+      const notFoundHeaders = {
+        "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      };
+      if (!AD_IMAGE_ID_REGEX.test(imageId)) {
+        return ctx.binary("Not Found", 404, notFoundHeaders);
+      }
+      const row = await ctx.db.get(
+        `SELECT title, sections FROM ${p}app_content WHERE id = :cid`,
+        { ":cid": `${AD_IMAGE_CONTENT_PREFIX}${imageId}` }
+      );
+      if (!row || !row.sections) {
+        return ctx.binary("Not Found", 404, notFoundHeaders);
+      }
+
+      let rawMime = "";
+      let rawBase64 = "";
+      const secStr = String(row.sections || "");
+      if (secStr.trim().startsWith("{")) {
+        const parsed = safeParseJsonObject(secStr, null);
+        if (!parsed) {
+          return ctx.binary("Not Found", 404, notFoundHeaders);
+        }
+        rawMime = String(parsed.content_type || parsed.contentType || row.title || "");
+        rawBase64 = String(parsed.base64 || "");
+      } else {
+        const nlIdx = secStr.indexOf("\n");
+        if (nlIdx > 0) {
+          rawMime = secStr.slice(0, nlIdx).trim();
+          rawBase64 = secStr.slice(nlIdx + 1).trim();
+        } else {
+          rawMime = String(row.title || "").trim();
+          rawBase64 = secStr.trim();
+        }
+      }
+
+      const validated = decodeAndValidateAdImage(rawMime, rawBase64);
+      if (!validated.ok) {
+        return ctx.binary("Not Found", 404, notFoundHeaders);
+      }
+
+      const acao = computeAdImageAcao(ctx.headers, effectiveAdImageWebAppUrl);
+      const headers = {
+        "Content-Type": validated.contentType,
+        "Content-Length": String(validated.bytes.byteLength),
+        "Cache-Control": "public, max-age=86400, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        Vary: "Origin",
+        ...(acao ? { "Access-Control-Allow-Origin": acao } : {}),
+      };
+      return ctx.binary(validated.bytes, 200, headers);
     },
 
     async handleGetContent(ctx, key) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/content/:key");
-      return ctx.json({ status: "success", key: String(key || ""), content: null });
+      const contentKey = String(key || "").trim().toLowerCase();
+      if (!ALLOWED_PUBLIC_CONTENT_KEYS.has(contentKey)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_CONTENT_KEY", message: "Invalid content type" },
+          400
+        );
+      }
+      const lang = ctx.query?.get("lang") === "en" ? "en" : "fa";
+      const row = await ctx.db.get(
+        `SELECT id, title, sections, title_en, sections_en, version, updated_at, updated_by
+         FROM ${p}app_content
+         WHERE id = :id`,
+        { ":id": contentKey }
+      );
+
+      let title;
+      let sections;
+      let version = row?.version || "1.0.0";
+      const updatedAt = row?.updated_at ?? null;
+
+      if (lang === "en") {
+        const dbTitleEn = typeof row?.title_en === "string" ? row.title_en.trim() : "";
+        const dbSectionsEn = safeParseJsonArray(row?.sections_en, []);
+        const enFallback = DEFAULT_APP_CONTENT_EN[contentKey];
+        // Strict bilingual rule: EN never falls back to Persian!
+        title = dbTitleEn || enFallback.title;
+        sections = dbSectionsEn.length > 0 ? dbSectionsEn : enFallback.sections;
+      } else {
+        const dbTitleFa = typeof row?.title === "string" ? row.title.trim() : "";
+        const dbSectionsFa = safeParseJsonArray(row?.sections, []);
+        const faFallback = DEFAULT_APP_CONTENT_FA[contentKey];
+        title = dbTitleFa || faFallback.title;
+        sections = dbSectionsFa.length > 0 ? dbSectionsFa : faFallback.sections;
+      }
+
+      const payload = {
+        type: contentKey,
+        lang,
+        title,
+        sections,
+        version,
+        updated_at: updatedAt,
+      };
+      return ctx.json({
+        status: "success",
+        key: contentKey,
+        lang,
+        data: payload,
+        content: payload,
+      });
+    },
+
+    async handleAdminUpdateContent(ctx, key) {
+      assertPublicDbProxyEnforced(ctx.db, "PUT /api/admin/content/:key");
+      const contentKey = String(key || "").trim().toLowerCase();
+      if (!ALLOWED_PUBLIC_CONTENT_KEYS.has(contentKey)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_CONTENT_KEY", message: "Invalid content type" },
+          400
+        );
+      }
+      const lang = ctx.query?.get("lang") === "en" ? "en" : "fa";
+      const body = ctx.body || {};
+      const title = String(body.title || "").trim().slice(0, 200);
+      if (!title) {
+        return ctx.json(
+          { status: "error", code: "VALIDATION_ERROR", message: "title is required" },
+          400
+        );
+      }
+      if (!Array.isArray(body.sections) || body.sections.length === 0 || body.sections.length > 50) {
+        return ctx.json(
+          { status: "error", code: "VALIDATION_ERROR", message: "sections must be a non-empty array (max 50)" },
+          400
+        );
+      }
+      const cleanSections = body.sections.map((s) => ({
+        heading: String(s?.heading || "").trim().slice(0, 200),
+        body: String(s?.body || "").trim().slice(0, 5000),
+      }));
+      const version = String(body.version || "1.0.0").trim().slice(0, 32);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const adminId = String(ctx.user.id);
+
+      const existing = await ctx.db.get(
+        `SELECT id, title, sections, title_en, sections_en, version FROM ${p}app_content WHERE id = :id`,
+        { ":id": contentKey }
+      );
+      const faDefault = DEFAULT_APP_CONTENT_FA[contentKey];
+      const enDefault = DEFAULT_APP_CONTENT_EN[contentKey];
+
+      const nextTitleFa = lang === "fa" ? title : (existing?.title || faDefault.title);
+      const nextSectionsFa = lang === "fa" ? JSON.stringify(cleanSections) : (existing?.sections || JSON.stringify(faDefault.sections));
+      const nextTitleEn = lang === "en" ? title : (existing?.title_en || enDefault.title);
+      const nextSectionsEn = lang === "en" ? JSON.stringify(cleanSections) : (existing?.sections_en || JSON.stringify(enDefault.sections));
+
+      await ctx.db.run(
+        `INSERT INTO ${p}app_content (id, title, sections, title_en, sections_en, version, updated_at, updated_by)
+         VALUES (:id, :tfa, :sfa, :ten, :sen, :ver, :nowSec, :adminId)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           sections = excluded.sections,
+           title_en = excluded.title_en,
+           sections_en = excluded.sections_en,
+           version = excluded.version,
+           updated_at = excluded.updated_at,
+           updated_by = excluded.updated_by`,
+        {
+          ":id": contentKey,
+          ":tfa": nextTitleFa,
+          ":sfa": nextSectionsFa,
+          ":ten": nextTitleEn,
+          ":sen": nextSectionsEn,
+          ":ver": version,
+          ":nowSec": nowSec,
+          ":adminId": adminId,
+        }
+      );
+
+      const saved = {
+        type: contentKey,
+        lang,
+        title,
+        sections: cleanSections,
+        version,
+        updated_at: nowSec,
+      };
+      return ctx.json({
+        status: "success",
+        key: contentKey,
+        lang,
+        data: saved,
+        content: saved,
+      });
     },
 
     async handleNotifDiagReport(ctx) {

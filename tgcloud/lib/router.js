@@ -147,7 +147,22 @@ export class UniversalResponse {
   }
 
   async text() {
+    if (this.body instanceof Uint8Array) {
+      let out = "";
+      for (let i = 0; i < this.body.length; i++) out += String.fromCharCode(this.body[i]);
+      return out;
+    }
     return typeof this.body === "string" ? this.body : JSON.stringify(this.body);
+  }
+
+  async arrayBuffer() {
+    if (this.body instanceof Uint8Array) {
+      return this.body.buffer.slice(this.body.byteOffset, this.body.byteOffset + this.body.byteLength);
+    }
+    const str = await this.text();
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
+    return out.buffer;
   }
 }
 
@@ -367,7 +382,29 @@ export function createTelegramServerlessApp({
       body: parsedBody,
       db: publicDb,
       sqlBridge,
-      json: (payload, status = 200, extraHeaders = {}) => jsonResponse(payload, status, extraHeaders), csv: (csvText, filename) => { const headers = { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${filename}"`, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" }; if (typeof Response !== "undefined") { try { return new Response(csvText, { status: 200, headers }); } catch {} } return new UniversalResponse(csvText, { status: 200, headers }); },
+      json: (payload, status = 200, extraHeaders = {}) => jsonResponse(payload, status, extraHeaders),
+      csv: (csvText, filename) => {
+        const csvHeaders = {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${filename}"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        };
+        if (typeof Response !== "undefined") {
+          try {
+            return new Response(csvText, { status: 200, headers: csvHeaders });
+          } catch {}
+        }
+        return new UniversalResponse(csvText, { status: 200, headers: csvHeaders });
+      },
+      binary: (payload, status = 200, binHeaders = {}) => {
+        if (typeof Response !== "undefined") {
+          try {
+            return new Response(payload, { status, headers: binHeaders });
+          } catch {}
+        }
+        return new UniversalResponse(payload, { status, headers: binHeaders });
+      },
       user: optionalVerifiedUser,
       isAdmin: false,
       nowMs: requestInput.nowMs,
@@ -452,8 +489,9 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/advertisements/popups") {
         return await handlers.handleAdvertisementsPopups(baseCtx);
       }
-      if (method === "GET" && pathname === "/api/advertisements/required-channels") {
-        return await handlers.handleAdvertisementsRequiredChannels(baseCtx);
+      if (method === "GET" && /^\/api\/advertisements\/image\/[^/]+$/.test(pathname)) {
+        const imageId = pathname.slice("/api/advertisements/image/".length);
+        return await handlers.handleServeAdImage(baseCtx, imageId);
       }
       if (method === "GET" && pathname === "/api/rewards/vpn/plans") {
         return await handlers.handleGetVpnPlans(baseCtx);
@@ -639,7 +677,10 @@ export function createTelegramServerlessApp({
       if (method === "GET" && (pathname === "/api/referrals/stats" || pathname === "/api/referral/summary")) {
         return await handlers.handleReferralStats(authedCtx);
       }
-      if (method === "GET" && (pathname === "/api/referrals/tokens" || pathname === "/api/referrals/history" || pathname === "/api/referral/list")) {
+      if (method === "GET" && (pathname === "/api/referrals/history" || pathname === "/api/referral/list")) {
+        return await handlers.handleReferralHistory(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/referrals/tokens") {
         return await handlers.handleReferralTokens(authedCtx);
       }
       if (method === "GET" && pathname === "/api/referrals/leaderboard") {
@@ -699,6 +740,10 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/campaigns") {
         return await handlers.handleListActiveCampaigns(authedCtx);
       }
+      if (method === "GET" && /^\/api\/campaigns\/[A-Za-z0-9_-]+$/.test(pathname)) {
+        const campaignId = pathname.split("/")[3];
+        return await handlers.handleGetCampaignDetail(authedCtx, campaignId);
+      }
       if (method === "POST" && /^\/api\/campaigns\/[A-Za-z0-9_-]+\/register$/.test(pathname)) {
         const campaignId = pathname.split("/")[3];
         return await handlers.handleRegisterCampaign(authedCtx, campaignId);
@@ -757,7 +802,10 @@ export function createTelegramServerlessApp({
         return await handlers.handleDeleteCalendarReminder(authedCtx, rawKey);
       }
 
-      // ── Advertisements Popup Impression
+      // ── Advertisements (Authenticated User Routes)
+      if (method === "GET" && pathname === "/api/advertisements/required-channels") {
+        return await handlers.handleAdvertisementsRequiredChannels(authedCtx);
+      }
       if (method === "POST" && /^\/api\/advertisements\/popups\/[^/]+\/shown$/.test(pathname)) {
         const popupId = pathname.split("/")[4];
         return await handlers.handleMarkPopupShown(authedCtx, popupId);
@@ -804,17 +852,63 @@ export function createTelegramServerlessApp({
       }
 
       // ── VIP Membership
-      if (method === "GET" && (pathname === "/api/membership/status" || pathname === "/api/membership/requirement" || pathname === "/api/membership/rules")) {
+      if (method === "GET" && pathname === "/api/membership/status") {
         return await handlers.handleGetMembershipStatus(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/membership/requirement") {
+        return await handlers.handleGetMembershipRequirement(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/membership/rules") {
+        return await handlers.handleGetMembershipRules(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/membership/rules/accepted") {
+        return await handlers.handleCheckMembershipRulesAccepted(authedCtx);
       }
       if (method === "POST" && (pathname === "/api/membership/accept-rules" || pathname === "/api/membership/rules/accept")) {
         return await handlers.handleAcceptMembershipRules(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/membership/request") {
+        return await handlers.handleGetMyMembershipRequests(authedCtx);
       }
       if (method === "POST" && (pathname === "/api/membership/request" || pathname === "/api/membership/UID")) {
         return await handlers.handleSubmitMembershipRequest(authedCtx);
       }
       if (method === "POST" && pathname === "/api/membership/welcome-shown") {
         return await handlers.handleMembershipWelcomeShown(authedCtx);
+      }
+
+      // ── System Maintenance (Admin RBAC: system.maintenance)
+      if (method === "GET" && pathname === "/api/admin/maintenance") {
+        const adminCheck = requirePermissionGate("system.maintenance");
+        if (adminCheck) return adminCheck;
+        return await handlers.handleAdminGetMaintenance(authedCtx);
+      }
+      if ((method === "PUT" || method === "POST") && (pathname === "/api/admin/maintenance" || pathname === "/api/system/maintenance")) {
+        const adminCheck = requirePermissionGate("system.maintenance");
+        if (adminCheck) return adminCheck;
+        return await handlers.handleAdminUpdateMaintenance(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/admin/maintenance/notif-texts") {
+        const adminCheck = requirePermissionGate("system.maintenance");
+        if (adminCheck) return adminCheck;
+        return await handlers.handleAdminGetMaintenanceNotifTexts(authedCtx);
+      }
+      if ((method === "PUT" || method === "POST") && pathname === "/api/admin/maintenance/notif-texts") {
+        const adminCheck = requirePermissionGate("system.maintenance");
+        if (adminCheck) return adminCheck;
+        return await handlers.handleAdminUpdateMaintenanceNotifTexts(authedCtx);
+      }
+
+      // ── Bilingual App Content Admin Update (Super-Admin only)
+      if (method === "PUT" && /^\/api\/admin\/content\/[A-Za-z0-9_-]+$/.test(pathname)) {
+        if (!authedCtx.isSuperAdmin) {
+          return jsonResponse(
+            { status: "error", code: "FORBIDDEN_SUPER_ADMIN_ONLY", message: "Super administrator access required" },
+            403
+          );
+        }
+        const key = pathname.split("/").pop();
+        return await handlers.handleAdminUpdateContent(authedCtx, key);
       }
 
       // ── AI Assistant

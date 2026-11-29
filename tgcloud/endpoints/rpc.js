@@ -61,13 +61,13 @@ export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/api\/referral\/(?:summary|list)$/,
   /^\/api\/alerts(?:\/[A-Za-z0-9_-]+)?$/,
   /^\/api\/tickets(?:\/all|\/[A-Za-z0-9_-]+(?:\/(?:messages|reply))?)?$/,
-  /^\/api\/campaigns(?:\/[A-Za-z0-9_-]+\/register)?$/,
+  /^\/api\/campaigns(?:\/[A-Za-z0-9_-]+(?:\/register)?)?$/,
   /^\/api\/cosmetics(?:\/(?:catalog|me|mine|purchase|equip|avatar\/upload|[A-Za-z0-9_-]+\/(?:purchase|activate)))?$/,
   /^\/api\/rewards\/(?:vpn\/(?:plans|purchase)|purchases)$/,
   /^\/api\/notifications(?:\/(?:unread-count|read-all|settings|platform\/settings|\d+(?:\/read)?))?$/,
   /^\/api\/notif-diag-report$/,
   /^\/api\/notify$/,
-  /^\/api\/membership\/(?:status|requirement|rules(?:\/accept)?|accept-rules|request|UID|welcome-shown|admin-Requests|admin-Users)$/,
+  /^\/api\/membership\/(?:status|requirement|rules(?:\/(?:accept|accepted))?|accept-rules|request|UID|welcome-shown|admin-Requests|admin-Users)$/,
   /^\/api\/assistant\/(?:limits|chat|Info|analyze|pro)$/,
   /^\/api\/admin\/(?:is-admin|stats|dashboard|system-health|users(?:\/(?:premium|Points))?|withdrawals(?:\/[A-Za-z0-9_-]+\/(?:approve|reject|mark-paid))?|tickets(?:\/[A-Za-z0-9_-]+(?:\/(?:reply|close))?)?|broadcast|broadcasts|campaigns(?:\/[A-Za-z0-9_-]+(?:\/registrations(?:\/export)?)?)?|membership\/[A-Za-z0-9_\/-]+|notifications\/[A-Za-z0-9_\/-]+|reward-center\/[A-Za-z0-9_\/-]+|rewards(?:\/[A-Za-z0-9_\/-]+)?|reward-purchases(?:\/[A-Za-z0-9_\/-]+)?|alert-economy\/dashboard|analyses|content\/[A-Za-z0-9_-]+|logs|maintenance(?:\/notif-texts)?|referrals|transactions|wallet\/[A-Za-z0-9_\/-]+|wheel\/[A-Za-z0-9_\/-]+|cosmetics\/[A-Za-z0-9_\/-]+|Settings)$/,
 ]);
@@ -483,6 +483,23 @@ export function createRpcEndpointHandler(options = {}) {
         }
       } else {
         responseBody = response.body ?? null;
+      }
+    } else if (contentType.startsWith("image/")) {
+      let bytes = null;
+      if (typeof response.arrayBuffer === "function") {
+        bytes = new Uint8Array(await response.arrayBuffer());
+      } else if (response?.body instanceof Uint8Array) {
+        bytes = response.body;
+      }
+      if (bytes) {
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) {
+          bin += String.fromCharCode(bytes[i]);
+        }
+        responseBody = btoa(bin);
+        respHeaders["x-rpc-body-encoding"] = "base64";
+      } else {
+        responseBody = "";
       }
     } else {
       responseBody =
