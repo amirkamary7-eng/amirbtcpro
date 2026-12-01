@@ -13,6 +13,7 @@ import {
   assertPublicDbProxyEnforced,
   isVerifiedStagingVaultIdentity,
 } from "./security-boundary.js";
+import { createAdminCommerceAdsHandlers } from "./admin-commerce-ads.js";
 import { resolveStagingConfig, buildChannelJoinUrl } from "./staging-config.js";
 import {
   getBalance,
@@ -735,6 +736,11 @@ export function createCoreEndpointHandlers({
   // Always use the staging-filtered webAppUrl (even when createCoreEndpointHandlers is called directly)
   const effectiveAdImageWebAppUrl = String(targetWebAppUrl || "").trim();
   const targetAppId = stagingConfig.telegramAppId;
+  const campaignAdminDelegate = createAdminCommerceAdsHandlers({
+    privilegedGateway,
+    prefix: p,
+    nowMs: configuredNowMs,
+  });
 
   function resolveCurrentMs(ctx) {
     if (ctx && Number.isFinite(Number(ctx.nowMs)) && Number(ctx.nowMs) > 0) {
@@ -4337,95 +4343,11 @@ export function createCoreEndpointHandlers({
     },
 
     async handleAdminCreateCampaign(ctx) {
-      assertPublicDbProxyEnforced(ctx.db, "POST /api/admin/campaigns");
-      const body = ctx.body || {};
-      const titleFa = String(body.title_fa || "").trim();
-      const titleEn = String(body.title_en || "").trim();
-      if (!titleFa || !titleEn) {
-        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "title_fa and title_en are required" }, 400);
-      }
-      const id = body.id ? String(body.id).trim() : `camp_${Date.now()}`;
-      const rawStatus = String(body.status || "DRAFT").toUpperCase();
-      const status = rawStatus === "PUBLISHED" || rawStatus === "STOPPED" ? rawStatus : "DRAFT";
-      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
-      const startsAt = parseTimestampSec(body.starts_at) ?? nowSec;
-      const endsAt = body.ends_at !== undefined && body.ends_at !== null && body.ends_at !== "" ? parseTimestampSec(body.ends_at) : null;
-      const safeImg = sanitizeSafeImageUrl(body.image_url);
-      if (safeImg === null) {
-        return ctx.json({ status: "error", code: "INVALID_IMAGE_URL", message: "Invalid image URL" }, 400);
-      }
-
-      await ctx.db.run(
-        `INSERT INTO ${p}promo_campaigns (id, title_fa, title_en, summary_fa, summary_en, body_fa, body_en, image_url, registration_url, starts_at, ends_at, status, created_at, updated_at)
-         VALUES (:id, :tfa, :ten, :sfa, :sen, :bfa, :ben, :img, :rurl, :st, :et, :status, :nowSec, :nowSec)`,
-        {
-          ":id": id,
-          ":tfa": titleFa,
-          ":ten": titleEn,
-          ":sfa": body.summary_fa || "",
-          ":sen": body.summary_en || "",
-          ":bfa": body.body_fa || "",
-          ":ben": body.body_en || "",
-          ":img": safeImg || null,
-          ":rurl": body.registration_url ? sanitizeMembershipRegisterUrl(body.registration_url) || null : null,
-          ":st": startsAt,
-          ":et": endsAt,
-          ":status": status,
-          ":nowSec": nowSec,
-        }
-      );
-
-      const created = await ctx.db.get(`SELECT * FROM ${p}promo_campaigns WHERE id = :id`, { ":id": id });
-      return ctx.json({
-        status: "success",
-        campaign: {
-          ...created,
-          effective_status: computeCampaignEffectiveStatus(created, nowSec),
-          registration_count: 0,
-        },
-      });
+      return await campaignAdminDelegate.handleAdminCreateCampaign(ctx);
     },
 
     async handleAdminExportCampaignRegistrationsCsv(ctx, campaignId) {
-      assertPublicDbProxyEnforced(ctx.db, "GET /api/admin/campaigns/:id/registrations/export");
-      const camp = await ctx.db.get(`SELECT id FROM ${p}promo_campaigns WHERE id = :cid`, { ":cid": String(campaignId) });
-      if (!camp) {
-        return ctx.json({ status: "error", code: "CAMPAIGN_NOT_FOUND", message: "Campaign not found" }, 404);
-      }
-
-      const rows = await ctx.db.all(
-        `SELECT r.id, r.telegram_id, u.username, u.first_name, u.last_name, r.registered_at
-         FROM ${p}promo_campaign_registrations r
-         LEFT JOIN ${p}users u ON u.telegram_id = r.telegram_id
-         WHERE r.campaign_id = :cid
-         ORDER BY r.registered_at DESC, r.id DESC
-         LIMIT 1000`,
-        { ":cid": camp.id }
-      );
-
-      const lines = ["\uFEFFRegistration ID,Telegram ID,Username,First Name,Last Name,Registered At"];
-      for (const r of rows || []) {
-        lines.push(
-          [
-            escapeCsvCell(r.id),
-            escapeCsvCell(r.telegram_id),
-            escapeCsvCell(r.username || ""),
-            escapeCsvCell(r.first_name || ""),
-            escapeCsvCell(r.last_name || ""),
-            escapeCsvCell(r.registered_at),
-          ].join(",")
-        );
-      }
-
-      return ctx.csv ? ctx.csv(lines.join("\r\n"), `campaign-${camp.id}-registrations.csv`) : new Response(lines.join("\r\n"), {
-        status: 200,
-        headers: {
-          "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="campaign-${camp.id}-registrations.csv"`,
-          "Cache-Control": "no-store, no-cache, must-revalidate",
-          "X-Content-Type-Options": "nosniff",
-        },
-      });
+      return await campaignAdminDelegate.handleAdminExportCampaignRegistrationsCsv(ctx, campaignId);
     },
 
     // ── 11. Cosmetics, Wheel & Rewards ───────────────────────────────────────

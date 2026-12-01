@@ -30,6 +30,7 @@ import {
 } from "../lib/staging-config.js";
 
 export const MAX_RPC_BODY_BYTES = 262144; // 256 KB
+export const MAX_UPLOAD_IMAGE_RPC_BODY_BYTES = 1048576; // 1 MB (upload-image only)
 
 export const ALLOWED_RPC_METHODS = Object.freeze(
   new Set(["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -57,8 +58,12 @@ export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
   Object.freeze({ pattern: /^\/api\/admin\/maintenance$/, methods: Object.freeze(new Set(["GET", "PUT", "POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/maintenance\/notif-texts$/, methods: Object.freeze(new Set(["GET", "PUT", "POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/content\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT"])) }),
-  Object.freeze({ pattern: /^\/api\/admin\/campaigns$/, methods: Object.freeze(new Set(["POST"])) }),
-  Object.freeze({ pattern: /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]+\/registrations\/export$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/campaigns$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/campaigns\/upload-image$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/campaigns\/(?!upload-image$)[A-Za-z0-9_-]{1,64}$/, methods: Object.freeze(new Set(["GET", "PUT", "PATCH", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]{1,64}\/status$/, methods: Object.freeze(new Set(["PUT", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]{1,64}\/registrations$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]{1,64}\/registrations\/export$/, methods: Object.freeze(new Set(["GET"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/analyses$/, methods: Object.freeze(new Set(["POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/analyses\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT", "DELETE"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/membership\/stats$/, methods: Object.freeze(new Set(["GET"])) }),
@@ -339,18 +344,22 @@ export function validateRpcInputEnvelope(input) {
   }
   const fullUrl = queryParts.length > 0 ? `${pathname}?${queryParts.join("&")}` : pathname;
 
-  // Validate and bound request body size
+  // Validate and bound request body size (256 KB default; 1 MB exclusively for campaign upload-image)
+  const effectiveMaxBodyBytes =
+    method === "POST" && pathname === "/api/admin/campaigns/upload-image"
+      ? MAX_UPLOAD_IMAGE_RPC_BODY_BYTES
+      : MAX_RPC_BODY_BYTES;
   let bodyRaw = "";
   let parsedBody = {};
   if (method !== "GET" && input.body !== undefined && input.body !== null && input.body !== "") {
     if (typeof input.body === "string") {
       bodyRaw = input.body;
-      if (computeUtf8ByteLength(bodyRaw) > MAX_RPC_BODY_BYTES) {
+      if (computeUtf8ByteLength(bodyRaw) > effectiveMaxBodyBytes) {
         return {
           ok: false,
           status: 413,
           code: "RPC_PAYLOAD_TOO_LARGE",
-          message: `Request body exceeds maximum allowed size (${MAX_RPC_BODY_BYTES} bytes)`,
+          message: `Request body exceeds maximum allowed size (${effectiveMaxBodyBytes} bytes)`,
         };
       }
       try {
@@ -365,12 +374,12 @@ export function validateRpcInputEnvelope(input) {
       }
     } else if (typeof input.body === "object" && !Array.isArray(input.body)) {
       bodyRaw = JSON.stringify(input.body);
-      if (computeUtf8ByteLength(bodyRaw) > MAX_RPC_BODY_BYTES) {
+      if (computeUtf8ByteLength(bodyRaw) > effectiveMaxBodyBytes) {
         return {
           ok: false,
           status: 413,
           code: "RPC_PAYLOAD_TOO_LARGE",
-          message: `Request body exceeds maximum allowed size (${MAX_RPC_BODY_BYTES} bytes)`,
+          message: `Request body exceeds maximum allowed size (${effectiveMaxBodyBytes} bytes)`,
         };
       }
       parsedBody = { ...input.body };

@@ -24,6 +24,7 @@ import { createCloudflareBridge } from "./cloudflare-bridge.js";
 import { createCoreEndpointHandlers } from "./core-endpoints.js";
 import { createAdminCoreHandlers } from "./admin-core.js";
 import { createAdminMembershipHandlers } from "./admin-membership.js";
+import { createAdminCommerceAdsHandlers } from "./admin-commerce-ads.js";
 import { resolveStagingConfig } from "./staging-config.js";
 
 const CORS_HEADERS = Object.freeze({
@@ -288,6 +289,12 @@ export function createTelegramServerlessApp({
   const adminMembershipHandlers = createAdminMembershipHandlers({
     privilegedGateway,
     apiClient,
+    prefix: p,
+    nowMs,
+  });
+
+  const adminCommerceAdsHandlers = createAdminCommerceAdsHandlers({
+    privilegedGateway,
     prefix: p,
     nowMs,
   });
@@ -776,16 +783,56 @@ export function createTelegramServerlessApp({
         const campaignId = pathname.split("/")[3];
         return await handlers.handleRegisterCampaign(authedCtx, campaignId);
       }
+      if (method === "GET" && pathname === "/api/admin/campaigns") {
+        const adminCheck = requirePermissionGate("campaigns.view");
+        if (adminCheck) return adminCheck;
+        return await adminCommerceAdsHandlers.handleAdminListCampaigns(authedCtx);
+      }
       if (method === "POST" && pathname === "/api/admin/campaigns") {
         const adminCheck = requirePermissionGate("campaigns.manage");
         if (adminCheck) return adminCheck;
-        return await handlers.handleAdminCreateCampaign(authedCtx);
+        return await adminCommerceAdsHandlers.handleAdminCreateCampaign(authedCtx);
       }
-      if (method === "GET" && /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]+\/registrations\/export$/.test(pathname)) {
+      if (method === "POST" && pathname === "/api/admin/campaigns/upload-image") {
+        const adminCheck = requirePermissionGate("campaigns.manage");
+        if (adminCheck) return adminCheck;
+        return await adminCommerceAdsHandlers.handleAdminUploadCampaignImage(authedCtx);
+      }
+      if (method === "GET" && /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]{1,64}\/registrations\/export$/.test(pathname)) {
         const adminCheck = requirePermissionGate("campaigns.view");
         if (adminCheck) return adminCheck;
         const campaignId = pathname.split("/")[4];
-        return await handlers.handleAdminExportCampaignRegistrationsCsv(authedCtx, campaignId);
+        return await adminCommerceAdsHandlers.handleAdminExportCampaignRegistrationsCsv(authedCtx, campaignId);
+      }
+      if (method === "GET" && /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]{1,64}\/registrations$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("campaigns.view");
+        if (adminCheck) return adminCheck;
+        const campaignId = pathname.split("/")[4];
+        return await adminCommerceAdsHandlers.handleAdminListRegistrations(authedCtx, campaignId);
+      }
+      if ((method === "PUT" || method === "POST") && /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]{1,64}\/status$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("campaigns.manage");
+        if (adminCheck) return adminCheck;
+        const campaignId = pathname.split("/")[4];
+        return await adminCommerceAdsHandlers.handleAdminSetCampaignStatus(authedCtx, campaignId);
+      }
+      if (/^\/api\/admin\/campaigns\/(?!upload-image$)[A-Za-z0-9_-]{1,64}$/.test(pathname)) {
+        const campaignId = pathname.split("/")[4];
+        if (method === "GET") {
+          const adminCheck = requirePermissionGate("campaigns.view");
+          if (adminCheck) return adminCheck;
+          return await adminCommerceAdsHandlers.handleAdminGetCampaign(authedCtx, campaignId);
+        }
+        if (method === "PUT" || method === "PATCH") {
+          const adminCheck = requirePermissionGate("campaigns.manage");
+          if (adminCheck) return adminCheck;
+          return await adminCommerceAdsHandlers.handleAdminUpdateCampaign(authedCtx, campaignId);
+        }
+        if (method === "DELETE") {
+          const adminCheck = requirePermissionGate("campaigns.manage");
+          if (adminCheck) return adminCheck;
+          return await adminCommerceAdsHandlers.handleAdminDeleteCampaign(authedCtx, campaignId);
+        }
       }
 
       // ── Cosmetics Store
@@ -1190,6 +1237,7 @@ export function createTelegramServerlessApp({
     cloudflareBridge,
     handlers,
     adminCoreHandlers,
+    adminCommerceAdsHandlers,
     handleRequest,
   });
 }

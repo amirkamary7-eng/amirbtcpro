@@ -43,6 +43,7 @@ function loadSources() {
     "core-endpoints.js",
     "admin-core.js",
     "admin-membership.js",
+    "admin-commerce-ads.js",
     "router.js",
   ];
 
