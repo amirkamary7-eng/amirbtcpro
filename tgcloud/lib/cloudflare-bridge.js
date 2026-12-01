@@ -154,23 +154,45 @@ export function createCloudflareBridge({
     };
   }
 
+  function parseTimestampSec(val) {
+    if (val === null || val === undefined || val === "") return null;
+    if (typeof val === "number" && Number.isFinite(val)) {
+      return val > 100000000000 ? Math.floor(val / 1000) : Math.floor(val);
+    }
+    const str = String(val).trim();
+    if (!str) return null;
+    if (/^\d+$/.test(str)) {
+      const n = Number(str);
+      return n > 100000000000 ? Math.floor(n / 1000) : Math.floor(n);
+    }
+    const ms = Date.parse(str);
+    return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+  }
+
   /**
    * POST /api/assistant/chat & GET /api/assistant/limits
    * Delegates AI generation to Cloudflare AI Router (GroqRouterDO / Gemini / OpenRouter)
    * while enforcing user tier quota from SQLite (`membership_users` + `token_balances`).
    */
-  async function getAssistantLimits(userId) {
+  async function getAssistantLimits(userId, options = {}) {
     assertPublicDbProxyEnforced(publicDb, "cloudflareBridge.getAssistantLimits");
     const uid = String(userId);
+    const nowSec = Number.isFinite(options.nowSec)
+      ? Math.floor(options.nowSec)
+      : Math.floor(Date.now() / 1000);
     const vipRow = await publicDb.get(
-      `SELECT membership_level, membership_status FROM ${p}membership_users WHERE telegram_id = :uid`,
+      `SELECT membership_level, membership_status, expire_at FROM ${p}membership_users WHERE telegram_id = :uid`,
       { ":uid": uid }
     );
 
+    const status = String(vipRow?.membership_status || "").toUpperCase();
+    const level = String(vipRow?.membership_level || "").toUpperCase();
+    const expSec = parseTimestampSec(vipRow?.expire_at);
     const isVip = Boolean(
       vipRow &&
-        (vipRow.membership_status === "ACTIVE" || vipRow.membership_status === "APPROVED") &&
-        (vipRow.membership_level === "VIP" || vipRow.membership_level === "PREMIUM")
+        (status === "ACTIVE" || status === "APPROVED") &&
+        (level === "VIP" || level === "PREMIUM" || level === "ELITE") &&
+        (expSec === null || expSec > nowSec)
     );
     const dailyLimit = isVip ? 50 : 10;
 
@@ -183,9 +205,9 @@ export function createCloudflareBridge({
     };
   }
 
-  async function forwardAssistantChat({ userId, message, history = [], image = null }) {
+  async function forwardAssistantChat({ userId, message, history = [], image = null, nowSec = undefined }) {
     assertPublicDbProxyEnforced(publicDb, "cloudflareBridge.forwardAssistantChat");
-    const limits = await getAssistantLimits(userId);
+    const limits = await getAssistantLimits(userId, { nowSec });
 
     try {
       const remote = await callCloudflareS2s({

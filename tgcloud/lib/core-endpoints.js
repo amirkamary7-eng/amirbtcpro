@@ -396,15 +396,15 @@ function isMembershipTransitionAllowed(fromStatus, toStatus) {
 
 /**
  * SEC-08: Strict allowlist for exchange registration URLs.
- * Only https:// URLs with a valid hostname (no userinfo, no control chars, no javascript:/data:/http:).
+ * Only http:// or https:// URLs with a valid hostname (no userinfo, no control chars, no javascript:/data:).
  */
 function sanitizeMembershipRegisterUrl(rawUrl) {
   const s = String(rawUrl || "").trim();
-  if (!s || s.length > 512) return "";
+  if (!s || s.length > 2048) return "";
   if (/[\x00-\x1f\x7f\s]/.test(s)) return "";
-  const m = /^https:\/\/([^\/?#]+)([\/?#].*)?$/i.exec(s);
+  const m = /^(https?):\/\/([^\/?#]+)([\/?#].*)?$/i.exec(s);
   if (!m) return "";
-  const authority = m[1];
+  const authority = m[2];
   if (authority.includes("@") || authority.includes("\\")) return "";
   const host = authority.replace(/:\d+$/, "");
   if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/.test(host)) {
@@ -412,6 +412,13 @@ function sanitizeMembershipRegisterUrl(rawUrl) {
   }
   return s;
 }
+
+const EN_FALLBACK_RULES = Object.freeze({
+  title_en: "AMIR.BTC Premium Membership Terms & Conditions",
+  body_markdown_en:
+    "1. You must register on the designated exchange using our official referral link.\n2. Your Exchange UID must be verified by our team before Premium activation.\n3. Sharing account credentials or submitting fraudulent UIDs will result in permanent suspension.\n4. Trading involves risk. All analyses and signals are for educational purposes only.",
+  summary_en: "Official referral registration and UID verification required for Premium access.",
+});
 
 function sanitizeSafeImageUrl(rawUrl) {
   const s = String(rawUrl || "").trim();
@@ -1194,13 +1201,9 @@ export function createCoreEndpointHandlers({
   async function resolveIsPremiumUser(db, uid, nowSec) {
     assertPublicDbProxyEnforced(db, "resolveIsPremiumUser");
     const cleanUid = String(uid);
-    const userRow = await db.get(
-      `SELECT is_premium FROM ${p}users WHERE telegram_id = :uid`,
-      { ":uid": cleanUid }
-    );
-    if (Number(userRow?.is_premium || 0) === 1) {
-      return true;
-    }
+    const effectiveNowSec = Number.isFinite(Number(nowSec))
+      ? Math.floor(Number(nowSec))
+      : Math.floor(Date.now() / 1000);
     const vipRow = await db.get(
       `SELECT membership_level, membership_status, expire_at
        FROM ${p}membership_users WHERE telegram_id = :uid`,
@@ -1212,7 +1215,7 @@ export function createCoreEndpointHandlers({
     if (status !== "APPROVED" && status !== "ACTIVE") return false;
     if (!["VIP", "PREMIUM", "ELITE"].includes(level)) return false;
     const expSec = parseTimestampSec(vipRow.expire_at);
-    if (expSec !== null && expSec <= nowSec) return false;
+    if (expSec !== null && expSec <= effectiveNowSec) return false;
     return true;
   }
 
@@ -1310,24 +1313,17 @@ export function createCoreEndpointHandlers({
   async function buildUserBootstrapPayload(db, userRow, isAdmin, extra = {}) {
     assertPublicDbProxyEnforced(db, "buildUserBootstrapPayload");
     const uid = String(userRow.telegram_id);
+    const { nowSec: extraNowSec, ...restExtra } = extra || {};
+    const effectiveNowSec = Number.isFinite(Number(extraNowSec))
+      ? Math.floor(Number(extraNowSec))
+      : Math.floor(Date.now() / 1000);
     const wlRows = await db.all(
       `SELECT symbol FROM ${p}watchlist_items WHERE user_id = :uid ORDER BY position ASC, id ASC`,
       { ":uid": uid }
     );
     const watchlist = (wlRows || []).map((r) => String(r.symbol).toUpperCase());
 
-    const vipRow = await db.get(
-      `SELECT membership_level, membership_status FROM ${p}membership_users WHERE telegram_id = :uid`,
-      { ":uid": uid }
-    );
-    const isVipMember = Boolean(
-      vipRow &&
-        (vipRow.membership_status === "ACTIVE" || vipRow.membership_status === "APPROVED") &&
-        vipRow.membership_level &&
-        vipRow.membership_level !== "FREE" &&
-        vipRow.membership_level !== "NORMAL"
-    );
-    const isPremium = Number(userRow.is_premium || 0) === 1 || isVipMember;
+    const isPremium = await resolveIsPremiumUser(db, uid, effectiveNowSec);
     const channelJoined = Number(userRow.channel_joined || 0) === 1;
     const adminFlag = Boolean(isAdmin);
     const bal = await getBalance(db, uid, { prefix: p });
@@ -1358,7 +1354,7 @@ export function createCoreEndpointHandlers({
       web_app_url: targetWebAppUrl || null,
       bot_username: cleanBotUsername || null,
       required_channel: targetChannel || null,
-      ...extra,
+      ...restExtra,
     };
   }
 
@@ -1553,6 +1549,7 @@ export function createCoreEndpointHandlers({
 
       const payload = await buildUserBootstrapPayload(ctx.db, userRow, ctx.isAdmin, {
         referral_attributed: referralAttributed,
+        nowSec,
       });
       return ctx.json(payload);
     },
@@ -1564,7 +1561,7 @@ export function createCoreEndpointHandlers({
         markMiniAppOpened: true,
         nowSec,
       });
-      const payload = await buildUserBootstrapPayload(ctx.db, userRow, ctx.isAdmin);
+      const payload = await buildUserBootstrapPayload(ctx.db, userRow, ctx.isAdmin, { nowSec });
       return ctx.json(payload);
     },
 
@@ -2468,19 +2465,8 @@ export function createCoreEndpointHandlers({
         );
       }
 
-      const userRow = await ensureUserRecord(ctx.db, ctx.user);
-      const vipRow = await ctx.db.get(
-        `SELECT membership_level, membership_status FROM ${p}membership_users WHERE telegram_id = :uid`,
-        { ":uid": uid }
-      );
-      const isVipMember = Boolean(
-        vipRow &&
-          (vipRow.membership_status === "ACTIVE" || vipRow.membership_status === "APPROVED") &&
-          vipRow.membership_level &&
-          vipRow.membership_level !== "FREE" &&
-          vipRow.membership_level !== "NORMAL"
-      );
-      const isPremium = Number(userRow?.is_premium || 0) === 1 || isVipMember;
+      await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
 
       // Authoritative server-side reward calculation: never trust client reward_amount
       const rewardAmount = isPremium
@@ -3562,6 +3548,29 @@ export function createCoreEndpointHandlers({
     // ── 9. Analyses ──────────────────────────────────────────────────────────
     async handleListAnalyses(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/analyses");
+      const rawVersionParam = ctx.query?.get("version");
+      let requestedVersion = null;
+      if (rawVersionParam !== null && rawVersionParam !== undefined && String(rawVersionParam).trim() !== "") {
+        const cleanVer = String(rawVersionParam).trim();
+        if (!/^-?\d+$/.test(cleanVer) || !Number.isSafeInteger(Number(cleanVer))) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "VALIDATION_ERROR",
+              detail: [
+                {
+                  loc: ["query", "version"],
+                  type: "int_parsing",
+                  msg: "Input should be a valid integer",
+                },
+              ],
+            },
+            422
+          );
+        }
+        requestedVersion = Number(cleanVer);
+      }
+
       const nowMs = resolveCurrentMs(ctx);
       const todayStr = getTehranDateString(nowMs);
       const todayStartSec = getTehranDateStartEpochSec(todayStr);
@@ -3577,14 +3586,14 @@ export function createCoreEndpointHandlers({
            COUNT(*) AS total,
            SUM(CASE WHEN COALESCE(featured, 0) = 1 THEN 1 ELSE 0 END) AS featured_count,
            SUM(CASE WHEN COALESCE(featured, 0) = 0 THEN 1 ELSE 0 END) AS active_count,
-           SUM(CASE WHEN created_at >= :todayStart THEN 1 ELSE 0 END) AS today_count,
-           COALESCE(MAX(updated_at), 0) AS max_updated,
-           COALESCE(MAX(created_at), 0) AS max_created
+           SUM(CASE WHEN created_at >= :todayStart THEN 1 ELSE 0 END) AS today_count
          FROM ${p}analyses`,
         { ":todayStart": todayStartSec }
       );
-      const latestRow = await ctx.db.get(
-        `SELECT id, updated_at, created_at FROM ${p}analyses ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1`
+      const allMetaRows = await ctx.db.all(
+        `SELECT id, COALESCE(featured, 0) AS featured, COALESCE(updated_at, 0) AS updated_at, COALESCE(created_at, 0) AS created_at
+         FROM ${p}analyses
+         ORDER BY id ASC`
       );
 
       const totalCount = Number(statsRow?.total || 0);
@@ -3609,12 +3618,19 @@ export function createCoreEndpointHandlers({
       );
       const featured = (featuredRows || []).map(serializeAnalysisRow);
 
-      const latestVersion = latestRow
-        ? `${totalCount}:${featuredCount}:${latestRow.id}:${statsRow?.max_updated || latestRow.updated_at || latestRow.created_at || 0}`
-        : "0";
+      let latestVersion = 0;
+      if (totalCount > 0 && Array.isArray(allMetaRows) && allMetaRows.length > 0) {
+        const fingerprint = `${totalCount}:${featuredCount}:${allMetaRows
+          .map((r) => `${r.id}|${r.featured}|${r.updated_at}|${r.created_at}`)
+          .join(",")}`;
+        let h = 5381;
+        for (let i = 0; i < fingerprint.length; i++) {
+          h = ((h << 5) + h + fingerprint.charCodeAt(i)) | 0;
+        }
+        latestVersion = (h >>> 0) || 1;
+      }
 
-      const requestedVersion = ctx.query?.get("version");
-      if (requestedVersion && String(requestedVersion) === latestVersion) {
+      if (requestedVersion !== null && requestedVersion === latestVersion) {
         return ctx.json({
           status: "success",
           unchanged: true,
@@ -3658,19 +3674,50 @@ export function createCoreEndpointHandlers({
       const body = ctx.body || {};
       const coin = String(body.coin || "").trim().toUpperCase();
       const text = String(body.text ?? body.content ?? "").trim();
-      if (!coin || !text) {
-        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "coin and text are required" }, 400);
+      if (!coin || coin.length > 16 || !text || text.length > 50000) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "coin (1..16) and text (1..50000) are required" }, 400);
       }
       const safeImg = sanitizeSafeImageUrl(body.image);
       if (safeImg === null) {
         return ctx.json({ status: "error", code: "INVALID_IMAGE_URL", message: "Invalid image URL scheme" }, 400);
       }
-      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
-      const id = body.id ? String(body.id).trim() : `an_${Date.now()}`;
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const id = body.id ? String(body.id).trim() : `an_${nowMs}`;
       const authorId = String(ctx.user.id);
-      const isFeatured = body.featured === true || Number(body.featured) === 1 ? 1 : 0;
+      const wantFeatured = body.featured === true || Number(body.featured) === 1;
+      const forceFeatured = body.force_featured === true || Number(body.force_featured) === 1;
       await ensureUserRecord(ctx.db, ctx.user, { nowSec });
 
+      if (wantFeatured) {
+        const featCountRow = await ctx.db.get(
+          `SELECT COUNT(*) AS cnt FROM ${p}analyses WHERE COALESCE(featured, 0) = 1`
+        );
+        const featCount = Number(featCountRow?.cnt || 0);
+        if (featCount >= 5 && !forceFeatured) {
+          return ctx.json({
+            status: "FEATURED_LIMIT_REACHED",
+            count: featCount,
+            max: 5,
+          });
+        }
+        if (featCount >= 5 && forceFeatured) {
+          await ctx.db.run(
+            `UPDATE ${p}analyses
+             SET featured = 0, updated_at = :nowSec
+             WHERE id = (
+               SELECT id FROM ${p}analyses
+               WHERE COALESCE(featured, 0) = 1
+               ORDER BY created_at ASC, id ASC
+               LIMIT 1
+             )`,
+            { ":nowSec": nowSec }
+          );
+        }
+      }
+
+      const isFeatured = wantFeatured ? 1 : 0;
+      const title = String(body.title || `${coin} Analysis`).trim();
       await ctx.db.run(
         `INSERT INTO ${p}analyses (id, coin, timeframe, image, text, title, support_level, current_price, resistance_level, featured, category, author, author_id, created_at, updated_at)
          VALUES (:id, :coin, :tf, :img, :txt, :title, :sup, :cur, :res, :feat, :cat, :author, :aid, :nowSec, :nowSec)`,
@@ -3680,7 +3727,7 @@ export function createCoreEndpointHandlers({
           ":tf": String(body.timeframe || "4H").trim(),
           ":img": safeImg,
           ":txt": text,
-          ":title": String(body.title || `${coin} Analysis`).trim(),
+          ":title": title,
           ":sup": String(body.support_level || "").trim(),
           ":cur": String(body.current_price || "").trim(),
           ":res": String(body.resistance_level || "").trim(),
@@ -3691,6 +3738,24 @@ export function createCoreEndpointHandlers({
           ":nowSec": nowSec,
         }
       );
+
+      // Record broadcast notification job for new analysis
+      const snippet = text.length > 100 ? `${text.slice(0, 100)}...` : text;
+      await ctx.db
+        .run(
+          `INSERT INTO ${p}notification_broadcasts
+             (admin_id, title, message, category, priority, channel, status, metadata, created_at)
+           VALUES (:aid, :title, :msg, 'analysis', 'medium', 'both', 'pending', :meta, :nowSec)`,
+          {
+            ":aid": authorId,
+            ":title": `📊 تحلیل جدید: ${coin}`,
+            ":msg": snippet,
+            ":meta": JSON.stringify({ coin, analysisId: id }),
+            ":nowSec": nowSec,
+          }
+        )
+        .catch(() => null);
+
       const created = await ctx.db.get(
         `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
                 resistance_level, views_count, featured, category, author, created_at, updated_at
@@ -3698,7 +3763,272 @@ export function createCoreEndpointHandlers({
         { ":id": id }
       );
       const serialized = serializeAnalysisRow(created);
-      return ctx.json({ status: "success", analysis: serialized, version: `${created.id}:${created.created_at}` });
+
+      const todayStr = getTehranDateString(nowMs);
+      const todayStartSec = getTehranDateStartEpochSec(todayStr);
+      const statsRow = await ctx.db.get(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN COALESCE(featured, 0) = 1 THEN 1 ELSE 0 END) AS featured_count,
+           SUM(CASE WHEN COALESCE(featured, 0) = 0 THEN 1 ELSE 0 END) AS active_count,
+           SUM(CASE WHEN created_at >= :todayStart THEN 1 ELSE 0 END) AS today_count
+         FROM ${p}analyses`,
+        { ":todayStart": todayStartSec }
+      );
+      const allMetaRows = await ctx.db.all(
+        `SELECT id, COALESCE(featured, 0) AS featured, COALESCE(updated_at, 0) AS updated_at, COALESCE(created_at, 0) AS created_at
+         FROM ${p}analyses ORDER BY id ASC`
+      );
+      const totalCount = Number(statsRow?.total || 0);
+      const featuredCount = Number(statsRow?.featured_count || 0);
+      let latestVersion = 0;
+      if (totalCount > 0 && Array.isArray(allMetaRows) && allMetaRows.length > 0) {
+        const fingerprint = `${totalCount}:${featuredCount}:${allMetaRows
+          .map((r) => `${r.id}|${r.featured}|${r.updated_at}|${r.created_at}`)
+          .join(",")}`;
+        let h = 5381;
+        for (let i = 0; i < fingerprint.length; i++) {
+          h = ((h << 5) + h + fingerprint.charCodeAt(i)) | 0;
+        }
+        latestVersion = (h >>> 0) || 1;
+      }
+      const featuredRows = await ctx.db.all(
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses WHERE COALESCE(featured, 0) = 1 ORDER BY created_at DESC, id DESC LIMIT 5`
+      );
+      return ctx.json({
+        status: "success",
+        analysis: serialized,
+        version: latestVersion,
+        stats: {
+          total: totalCount,
+          featured: featuredCount,
+          active: Number(statsRow?.active_count || 0),
+          today: Number(statsRow?.today_count || 0),
+        },
+        featured: (featuredRows || []).map(serializeAnalysisRow),
+      });
+    },
+
+    async handleUpdateAnalysis(ctx, analysisId) {
+      assertPublicDbProxyEnforced(ctx.db, "PUT /api/analyses/:id");
+      const cleanId = String(analysisId || "").trim();
+      if (!cleanId) {
+        return ctx.json({ status: "error", code: "MISSING_ANALYSIS_ID", message: "Analysis ID is required" }, 400);
+      }
+      const existing = await ctx.db.get(
+        `SELECT * FROM ${p}analyses WHERE id = :id`,
+        { ":id": cleanId }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "ANALYSIS_NOT_FOUND", message: "Analysis not found" }, 404);
+      }
+
+      const body = ctx.body || {};
+      const coin = body.coin !== undefined ? String(body.coin || "").trim().toUpperCase() : String(existing.coin || "").toUpperCase();
+      const text = (body.text !== undefined || body.content !== undefined)
+        ? String(body.text ?? body.content ?? "").trim()
+        : String(existing.text || "");
+      if (!coin || coin.length > 16 || !text || text.length > 50000) {
+        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "coin (1..16) and text (1..50000) are required" }, 400);
+      }
+      const safeImg = body.image !== undefined ? sanitizeSafeImageUrl(body.image) : existing.image || "";
+      if (safeImg === null) {
+        return ctx.json({ status: "error", code: "INVALID_IMAGE_URL", message: "Invalid image URL scheme" }, 400);
+      }
+
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const wasFeatured = Number(existing.featured || 0) === 1;
+      const wantFeatured = body.featured !== undefined
+        ? (body.featured === true || Number(body.featured) === 1)
+        : wasFeatured;
+      const forceFeatured = body.force_featured === true || Number(body.force_featured) === 1;
+
+      if (wantFeatured && !wasFeatured) {
+        const featCountRow = await ctx.db.get(
+          `SELECT COUNT(*) AS cnt FROM ${p}analyses WHERE COALESCE(featured, 0) = 1 AND id != :id`,
+          { ":id": cleanId }
+        );
+        const featCount = Number(featCountRow?.cnt || 0);
+        if (featCount >= 5 && !forceFeatured) {
+          return ctx.json({
+            status: "FEATURED_LIMIT_REACHED",
+            count: featCount,
+            max: 5,
+          });
+        }
+        if (featCount >= 5 && forceFeatured) {
+          await ctx.db.run(
+            `UPDATE ${p}analyses
+             SET featured = 0, updated_at = :nowSec
+             WHERE id = (
+               SELECT id FROM ${p}analyses
+               WHERE COALESCE(featured, 0) = 1 AND id != :id
+               ORDER BY created_at ASC, id ASC
+               LIMIT 1
+             )`,
+            { ":id": cleanId, ":nowSec": nowSec }
+          );
+        }
+      }
+
+      await ctx.db.run(
+        `UPDATE ${p}analyses
+         SET coin = :coin,
+             timeframe = :tf,
+             image = :img,
+             text = :txt,
+             title = :title,
+             support_level = :sup,
+             current_price = :cur,
+             resistance_level = :res,
+             featured = :feat,
+             category = :cat,
+             author = :author,
+             updated_at = :nowSec
+         WHERE id = :id`,
+        {
+          ":id": cleanId,
+          ":coin": coin,
+          ":tf": body.timeframe !== undefined ? String(body.timeframe || "4H").trim() : String(existing.timeframe || "4H"),
+          ":img": safeImg,
+          ":txt": text,
+          ":title": body.title !== undefined ? String(body.title || `${coin} Analysis`).trim() : String(existing.title || `${coin} Analysis`),
+          ":sup": body.support_level !== undefined ? String(body.support_level || "").trim() : String(existing.support_level || ""),
+          ":cur": body.current_price !== undefined ? String(body.current_price || "").trim() : String(existing.current_price || ""),
+          ":res": body.resistance_level !== undefined ? String(body.resistance_level || "").trim() : String(existing.resistance_level || ""),
+          ":feat": wantFeatured ? 1 : 0,
+          ":cat": body.category !== undefined ? String(body.category || "crypto").trim() : String(existing.category || "crypto"),
+          ":author": body.author !== undefined ? String(body.author || "Admin").trim() : String(existing.author || "Admin"),
+          ":nowSec": nowSec,
+        }
+      );
+
+      const updated = await ctx.db.get(
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses WHERE id = :id`,
+        { ":id": cleanId }
+      );
+      const serialized = serializeAnalysisRow(updated);
+
+      const todayStr = getTehranDateString(nowMs);
+      const todayStartSec = getTehranDateStartEpochSec(todayStr);
+      const statsRow = await ctx.db.get(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN COALESCE(featured, 0) = 1 THEN 1 ELSE 0 END) AS featured_count,
+           SUM(CASE WHEN COALESCE(featured, 0) = 0 THEN 1 ELSE 0 END) AS active_count,
+           SUM(CASE WHEN created_at >= :todayStart THEN 1 ELSE 0 END) AS today_count
+         FROM ${p}analyses`,
+        { ":todayStart": todayStartSec }
+      );
+      const allMetaRows = await ctx.db.all(
+        `SELECT id, COALESCE(featured, 0) AS featured, COALESCE(updated_at, 0) AS updated_at, COALESCE(created_at, 0) AS created_at
+         FROM ${p}analyses ORDER BY id ASC`
+      );
+      const totalCount = Number(statsRow?.total || 0);
+      const featuredCount = Number(statsRow?.featured_count || 0);
+      let latestVersion = 0;
+      if (totalCount > 0 && Array.isArray(allMetaRows) && allMetaRows.length > 0) {
+        const fingerprint = `${totalCount}:${featuredCount}:${allMetaRows
+          .map((r) => `${r.id}|${r.featured}|${r.updated_at}|${r.created_at}`)
+          .join(",")}`;
+        let h = 5381;
+        for (let i = 0; i < fingerprint.length; i++) {
+          h = ((h << 5) + h + fingerprint.charCodeAt(i)) | 0;
+        }
+        latestVersion = (h >>> 0) || 1;
+      }
+      const featuredRows = await ctx.db.all(
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses WHERE COALESCE(featured, 0) = 1 ORDER BY created_at DESC, id DESC LIMIT 5`
+      );
+
+      return ctx.json({
+        status: "success",
+        analysis: serialized,
+        version: latestVersion,
+        stats: {
+          total: totalCount,
+          featured: featuredCount,
+          active: Number(statsRow?.active_count || 0),
+          today: Number(statsRow?.today_count || 0),
+        },
+        featured: (featuredRows || []).map(serializeAnalysisRow),
+      });
+    },
+
+    async handleDeleteAnalysis(ctx, analysisId) {
+      assertPublicDbProxyEnforced(ctx.db, "DELETE /api/analyses/:id");
+      const cleanId = String(analysisId || "").trim();
+      if (!cleanId) {
+        return ctx.json({ status: "error", code: "MISSING_ANALYSIS_ID", message: "Analysis ID is required" }, 400);
+      }
+      const existing = await ctx.db.get(
+        `SELECT id FROM ${p}analyses WHERE id = :id`,
+        { ":id": cleanId }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "ANALYSIS_NOT_FOUND", message: "Analysis not found" }, 404);
+      }
+      await ctx.db.run(
+        `DELETE FROM ${p}analyses WHERE id = :id`,
+        { ":id": cleanId }
+      );
+
+      const nowMs = resolveCurrentMs(ctx);
+      const todayStr = getTehranDateString(nowMs);
+      const todayStartSec = getTehranDateStartEpochSec(todayStr);
+      const statsRow = await ctx.db.get(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN COALESCE(featured, 0) = 1 THEN 1 ELSE 0 END) AS featured_count,
+           SUM(CASE WHEN COALESCE(featured, 0) = 0 THEN 1 ELSE 0 END) AS active_count,
+           SUM(CASE WHEN created_at >= :todayStart THEN 1 ELSE 0 END) AS today_count
+         FROM ${p}analyses`,
+        { ":todayStart": todayStartSec }
+      );
+      const allMetaRows = await ctx.db.all(
+        `SELECT id, COALESCE(featured, 0) AS featured, COALESCE(updated_at, 0) AS updated_at, COALESCE(created_at, 0) AS created_at
+         FROM ${p}analyses ORDER BY id ASC`
+      );
+      const totalCount = Number(statsRow?.total || 0);
+      const featuredCount = Number(statsRow?.featured_count || 0);
+      let latestVersion = 0;
+      if (totalCount > 0 && Array.isArray(allMetaRows) && allMetaRows.length > 0) {
+        const fingerprint = `${totalCount}:${featuredCount}:${allMetaRows
+          .map((r) => `${r.id}|${r.featured}|${r.updated_at}|${r.created_at}`)
+          .join(",")}`;
+        let h = 5381;
+        for (let i = 0; i < fingerprint.length; i++) {
+          h = ((h << 5) + h + fingerprint.charCodeAt(i)) | 0;
+        }
+        latestVersion = (h >>> 0) || 1;
+      }
+      const featuredRows = await ctx.db.all(
+        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
+                resistance_level, views_count, featured, category, author, created_at, updated_at
+         FROM ${p}analyses WHERE COALESCE(featured, 0) = 1 ORDER BY created_at DESC, id DESC LIMIT 5`
+      );
+
+      return ctx.json({
+        status: "success",
+        analysis: null,
+        deleted: true,
+        id: cleanId,
+        version: latestVersion,
+        stats: {
+          total: totalCount,
+          featured: featuredCount,
+          active: Number(statsRow?.active_count || 0),
+          today: Number(statsRow?.today_count || 0),
+        },
+        featured: (featuredRows || []).map(serializeAnalysisRow),
+      });
     },
 
     async handleGetAnalysisDetail(ctx, analysisId) {
@@ -3716,10 +4046,7 @@ export function createCoreEndpointHandlers({
       if (!row) {
         return ctx.json({ status: "error", code: "ANALYSIS_NOT_FOUND", message: "Analysis not found" }, 404);
       }
-      await ctx.db.run(
-        `UPDATE ${p}analyses SET views_count = COALESCE(views_count, 0) + 1 WHERE id = :id`,
-        { ":id": cleanId }
-      );
+      // Step D (ANVIEW-SPAM): GET /api/analyses/:id is strictly read-only for views_count.
       if (ctx.user?.id) {
         const nowMs = resolveCurrentMs(ctx);
         const nowSec = Math.floor(nowMs / 1000);
@@ -3732,13 +4059,7 @@ export function createCoreEndpointHandlers({
           nowSec,
         });
       }
-      const updated = await ctx.db.get(
-        `SELECT id, coin, timeframe, image, text, title, support_level, current_price,
-                resistance_level, views_count, featured, category, author, created_at, updated_at
-         FROM ${p}analyses WHERE id = :id`,
-        { ":id": cleanId }
-      );
-      return ctx.json({ status: "success", analysis: serializeAnalysisRow(updated || row) });
+      return ctx.json({ status: "success", analysis: serializeAnalysisRow(row) });
     },
 
     async handleRecordAnalysisView(ctx, analysisId) {
@@ -3754,16 +4075,64 @@ export function createCoreEndpointHandlers({
       if (!row) {
         return ctx.json({ status: "error", code: "ANALYSIS_NOT_FOUND", message: "Analysis not found" }, 404);
       }
+
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const uid = ctx.user?.id ? String(ctx.user.id) : null;
+
+      if (uid) {
+        const dedupId = `an_view:${uid}:${cleanId}`;
+        const existingView = await ctx.db.get(
+          `SELECT sections, updated_at FROM ${p}app_content WHERE id = :did`,
+          { ":did": dedupId }
+        );
+        if (existingView) {
+          let viewedAtSec = parseTimestampSec(existingView.updated_at);
+          const parsedSec = safeParseJsonObject(existingView.sections, {});
+          if (Number.isFinite(Number(parsedSec.viewed_at))) {
+            viewedAtSec = Math.floor(Number(parsedSec.viewed_at));
+          }
+          if (viewedAtSec !== null && nowSec - viewedAtSec < 86400) {
+            const weekStartStr = getTehranWeekStart(getTehranDateString(nowMs));
+            await privilegedGateway.recordMissionActionEvidence({
+              userId: uid,
+              missionId: "read_analysis",
+              targetId: String(row.id),
+              periodKey: `weekly:${weekStartStr}`,
+              nowSec,
+            });
+            return ctx.json({
+              status: "success",
+              id: String(row.id),
+              views: Number(row.views_count || 0),
+              views_count: Number(row.views_count || 0),
+              already_viewed: true,
+            });
+          }
+        }
+
+        await ctx.db.run(
+          `INSERT INTO ${p}app_content (id, title, version, sections, updated_at)
+           VALUES (:did, 'VIEWED', '1', :sec, :nowSec)
+           ON CONFLICT(id) DO UPDATE SET
+             sections = :sec,
+             updated_at = :nowSec`,
+          {
+            ":did": dedupId,
+            ":sec": JSON.stringify({ viewed_at: nowSec, user_id: uid, analysis_id: cleanId }),
+            ":nowSec": nowSec,
+          }
+        );
+      }
+
       await ctx.db.run(
         `UPDATE ${p}analyses SET views_count = COALESCE(views_count, 0) + 1 WHERE id = :id`,
         { ":id": cleanId }
       );
-      if (ctx.user?.id) {
-        const nowMs = resolveCurrentMs(ctx);
-        const nowSec = Math.floor(nowMs / 1000);
+      if (uid) {
         const weekStartStr = getTehranWeekStart(getTehranDateString(nowMs));
         await privilegedGateway.recordMissionActionEvidence({
-          userId: String(ctx.user.id),
+          userId: uid,
           missionId: "read_analysis",
           targetId: String(row.id),
           periodKey: `weekly:${weekStartStr}`,
@@ -5125,14 +5494,23 @@ export function createCoreEndpointHandlers({
         });
       }
       const isEn = lang === "en";
+      const titleEn = typeof rules.title_en === "string" && rules.title_en.trim()
+        ? rules.title_en.trim()
+        : EN_FALLBACK_RULES.title_en;
+      const bodyEn = typeof rules.body_markdown_en === "string" && rules.body_markdown_en.trim()
+        ? rules.body_markdown_en.trim()
+        : EN_FALLBACK_RULES.body_markdown_en;
+      const summaryEn = typeof rules.summary_en === "string" && rules.summary_en.trim()
+        ? rules.summary_en.trim()
+        : EN_FALLBACK_RULES.summary_en;
       const formatted = {
         active: true,
         id: rules.id,
         version: Number(rules.version),
         lang,
-        title: isEn && rules.title_en ? rules.title_en : rules.title,
-        body_markdown: isEn && rules.body_markdown_en ? rules.body_markdown_en : rules.body_markdown,
-        summary: isEn && rules.summary_en ? rules.summary_en : (rules.summary || ""),
+        title: isEn ? titleEn : rules.title,
+        body_markdown: isEn ? bodyEn : rules.body_markdown,
+        summary: isEn ? summaryEn : (rules.summary || ""),
         effective_at: rules.effective_at ?? null,
         created_at: rules.created_at ?? null,
       };
@@ -5376,7 +5754,8 @@ export function createCoreEndpointHandlers({
 
     async handleAssistantLimits(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/assistant/limits");
-      const result = await cloudflareBridge.getAssistantLimits(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const result = await cloudflareBridge.getAssistantLimits(ctx.user.id, { nowSec });
       return ctx.json(result);
     },
 
@@ -5386,11 +5765,13 @@ export function createCoreEndpointHandlers({
       if (!message) {
         return ctx.json({ status: "error", code: "EMPTY_MESSAGE", message: "Message is required" }, 400);
       }
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       const result = await cloudflareBridge.forwardAssistantChat({
         userId: ctx.user.id,
         message,
         history: ctx.body?.history || [],
         image: ctx.body?.image || null,
+        nowSec,
       });
       if (result.status === "error") {
         return ctx.json(result, result.httpStatus || 503);

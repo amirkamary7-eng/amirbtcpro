@@ -42,6 +42,7 @@ function loadSources() {
     "cloudflare-bridge.js",
     "core-endpoints.js",
     "admin-core.js",
+    "admin-membership.js",
     "router.js",
   ];
 

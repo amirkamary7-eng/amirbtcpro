@@ -23,6 +23,7 @@ import { createSqliteQueryBridge } from "./sql-adapter.js";
 import { createCloudflareBridge } from "./cloudflare-bridge.js";
 import { createCoreEndpointHandlers } from "./core-endpoints.js";
 import { createAdminCoreHandlers } from "./admin-core.js";
+import { createAdminMembershipHandlers } from "./admin-membership.js";
 import { resolveStagingConfig } from "./staging-config.js";
 
 const CORS_HEADERS = Object.freeze({
@@ -284,6 +285,13 @@ export function createTelegramServerlessApp({
     nowMs,
   });
 
+  const adminMembershipHandlers = createAdminMembershipHandlers({
+    privilegedGateway,
+    apiClient,
+    prefix: p,
+    nowMs,
+  });
+
   async function resolveAdminContext(userId) {
     const uid = String(userId ?? "").trim();
     if (!uid) {
@@ -395,7 +403,7 @@ export function createTelegramServerlessApp({
         const csvHeaders = {
           "Content-Type": "text/csv; charset=utf-8",
           "Content-Disposition": `attachment; filename="${filename}"`,
-          "Cache-Control": "no-store",
+          "Cache-Control": "no-store, no-cache, must-revalidate",
           "X-Content-Type-Options": "nosniff",
         };
         if (typeof Response !== "undefined") {
@@ -737,11 +745,23 @@ export function createTelegramServerlessApp({
         return await handlers.handleDeleteTicket(authedCtx, ticketId);
       }
 
-      // ── Market Analyses
-      if (method === "POST" && pathname === "/api/analyses") {
+      // ── Market Analyses (Admin & Legacy Routes)
+      if (method === "POST" && (pathname === "/api/analyses" || pathname === "/api/admin/analyses")) {
         const adminCheck = requirePermissionGate("analysis.publish");
         if (adminCheck) return adminCheck;
         return await handlers.handleCreateAnalysis(authedCtx);
+      }
+      if (method === "PUT" && (/^\/api\/analyses\/[A-Za-z0-9_-]+$/.test(pathname) || /^\/api\/admin\/analyses\/[A-Za-z0-9_-]+$/.test(pathname))) {
+        const adminCheck = requirePermissionGate("analysis.edit");
+        if (adminCheck) return adminCheck;
+        const analysisId = pathname.split("/").pop();
+        return await handlers.handleUpdateAnalysis(authedCtx, analysisId);
+      }
+      if (method === "DELETE" && (/^\/api\/analyses\/[A-Za-z0-9_-]+$/.test(pathname) || /^\/api\/admin\/analyses\/[A-Za-z0-9_-]+$/.test(pathname))) {
+        const adminCheck = requirePermissionGate("analysis.delete");
+        if (adminCheck) return adminCheck;
+        const analysisId = pathname.split("/").pop();
+        return await handlers.handleDeleteAnalysis(authedCtx, analysisId);
       }
 
       // ── Promo Campaigns
@@ -1034,6 +1054,117 @@ export function createTelegramServerlessApp({
         const adminCheck = requirePermissionGate("system.logs");
         if (adminCheck) return adminCheck;
         return await adminCoreHandlers.handleAdminLogs(authedCtx);
+      }
+
+      // ── Sub-batch 2B: Admin Membership Routes (22 routes + REST/Worker aliases)
+      if (pathname === "/api/admin/membership" || pathname.startsWith("/api/admin/membership/")) {
+        const adminCheck = requirePermissionGate("membership.manage");
+        if (adminCheck) return adminCheck;
+
+        if (method === "GET" && pathname === "/api/admin/membership/stats") {
+          return await adminMembershipHandlers.handleAdminMembershipStats(authedCtx);
+        }
+        if (method === "GET" && pathname === "/api/admin/membership/requests/export") {
+          return await adminMembershipHandlers.handleExportRequests(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/requests/bulk-approve") {
+          return await adminMembershipHandlers.handleBulkApproveRequests(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/requests/bulk-reject") {
+          return await adminMembershipHandlers.handleBulkRejectRequests(authedCtx);
+        }
+        if (method === "GET" && pathname === "/api/admin/membership/requests") {
+          return await adminMembershipHandlers.handleListRequests(authedCtx);
+        }
+        if (method === "GET" && (/^\/api\/admin\/membership\/requests\/[A-Za-z0-9_-]+$/.test(pathname) || /^\/api\/admin\/membership\/request\/[A-Za-z0-9_-]+$/.test(pathname))) {
+          const reqId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleGetRequestDetail(authedCtx, reqId);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/approve") {
+          return await adminMembershipHandlers.handleApproveRequest(authedCtx, null);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/requests\/[A-Za-z0-9_-]+\/approve$/.test(pathname)) {
+          const reqId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleApproveRequest(authedCtx, reqId);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/reject") {
+          return await adminMembershipHandlers.handleRejectRequest(authedCtx, null);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/requests\/[A-Za-z0-9_-]+\/reject$/.test(pathname)) {
+          const reqId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleRejectRequest(authedCtx, reqId);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/suspend") {
+          return await adminMembershipHandlers.handleSuspendFromRequest(authedCtx, null);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/requests\/[A-Za-z0-9_-]+\/suspend$/.test(pathname)) {
+          const reqId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleSuspendFromRequest(authedCtx, reqId);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/reactivate") {
+          return await adminMembershipHandlers.handleReactivateFromRequest(authedCtx, null);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/requests\/[A-Za-z0-9_-]+\/reactivate$/.test(pathname)) {
+          const reqId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleReactivateFromRequest(authedCtx, reqId);
+        }
+        if (method === "GET" && pathname === "/api/admin/membership/users/export") {
+          return await adminMembershipHandlers.handleExportUsers(authedCtx);
+        }
+        if (method === "GET" && pathname === "/api/admin/membership/users") {
+          return await adminMembershipHandlers.handleListUsers(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/users/suspend") {
+          return await adminMembershipHandlers.handleSuspendUser(authedCtx, null);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/users/reactivate") {
+          return await adminMembershipHandlers.handleReactivateUser(authedCtx, null);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/users/expire") {
+          return await adminMembershipHandlers.handleExpireUser(authedCtx, null);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/users/set-level") {
+          return await adminMembershipHandlers.handleSetUserLevel(authedCtx, null);
+        }
+        if (method === "GET" && /^\/api\/admin\/membership\/users\/[A-Za-z0-9_-]+$/.test(pathname)) {
+          const telegramId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleGetUserDetail(authedCtx, telegramId);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/users\/[A-Za-z0-9_-]+\/suspend$/.test(pathname)) {
+          const telegramId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleSuspendUser(authedCtx, telegramId);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/users\/[A-Za-z0-9_-]+\/reactivate$/.test(pathname)) {
+          const telegramId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleReactivateUser(authedCtx, telegramId);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/users\/[A-Za-z0-9_-]+\/expire$/.test(pathname)) {
+          const telegramId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleExpireUser(authedCtx, telegramId);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/users\/[A-Za-z0-9_-]+\/set-level$/.test(pathname)) {
+          const telegramId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleSetUserLevel(authedCtx, telegramId);
+        }
+        if (method === "GET" && pathname === "/api/admin/membership/requirements") {
+          return await adminMembershipHandlers.handleListRequirements(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/requirements") {
+          return await adminMembershipHandlers.handleCreateRequirement(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/membership/requirements/activate") {
+          return await adminMembershipHandlers.handleActivateRequirement(authedCtx, null);
+        }
+        if (method === "POST" && /^\/api\/admin\/membership\/requirements\/[A-Za-z0-9_-]+\/activate$/.test(pathname)) {
+          const reqId = pathname.split("/")[5];
+          return await adminMembershipHandlers.handleActivateRequirement(authedCtx, reqId);
+        }
+        if (method === "GET" && pathname === "/api/admin/membership/logs/export") {
+          return await adminMembershipHandlers.handleExportLogs(authedCtx);
+        }
+        if (method === "GET" && pathname === "/api/admin/membership/logs") {
+          return await adminMembershipHandlers.handleListLogs(authedCtx);
+        }
       }
 
       return jsonResponse({ status: "error", code: "NOT_FOUND", message: `Route ${method} ${pathname} not found` }, 404);

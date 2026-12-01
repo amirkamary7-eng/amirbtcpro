@@ -59,6 +59,26 @@ export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
   Object.freeze({ pattern: /^\/api\/admin\/content\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/campaigns$/, methods: Object.freeze(new Set(["POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]+\/registrations\/export$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/analyses$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/analyses\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/stats$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/requests$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/requests\/export$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/requests\/bulk-approve$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/requests\/bulk-reject$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/(?:requests|request)\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/(?:approve|reject|suspend|reactivate)$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/requests\/[A-Za-z0-9_-]+\/(?:approve|reject|suspend|reactivate)$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/users$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/users\/export$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/users\/(?:suspend|reactivate|expire|set-level)$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/users\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/users\/[A-Za-z0-9_-]+\/(?:suspend|reactivate|expire|set-level)$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/requirements$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/requirements\/activate$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/requirements\/[A-Za-z0-9_-]+\/activate$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/logs$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/membership\/logs\/export$/, methods: Object.freeze(new Set(["GET"])) }),
 ]);
 
 export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
@@ -550,6 +570,9 @@ export function createRpcEndpointHandler(options = {}) {
       } else {
         responseBody = "";
       }
+    } else if (contentType.includes("text/csv") && typeof response.arrayBuffer === "function" && typeof TextDecoder !== "undefined") {
+      const csvBytes = new Uint8Array(await response.arrayBuffer());
+      responseBody = new TextDecoder("utf-8", { ignoreBOM: true }).decode(csvBytes);
     } else {
       responseBody =
         typeof response.text === "function"
