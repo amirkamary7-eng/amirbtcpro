@@ -1226,8 +1226,8 @@ describe("Phase 5H-2 / 5H-2F — Support Ticket Route Parity & Database Safety",
     // 1. Run migrateUp on legacy DB
     const up1 = await runner.migrateUp(rawDb);
     assert.strictEqual(up1.ok, true);
-    assert.strictEqual(up1.version, "1.3.0-phase5h-2i-hardened");
-    assert.strictEqual(up1.checksum, "c47f78edd91c704a");
+    assert.strictEqual(up1.version, "1.4.0-batch2a-admin-core");
+    assert.strictEqual(up1.checksum, "673b2dd6b43f5a45");
 
     // 2. Run migrateUp a second time and verifySchema (Scenario #2)
     const up2 = await runner.migrateUp(rawDb);

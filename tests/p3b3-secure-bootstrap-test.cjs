@@ -180,8 +180,8 @@ describe("P3-B.5 — Hardened Secure Bootstrap, Concurrency Lock & Endpoint Cont
     assert.strictEqual(res.version, SCHEMA_VERSION);
     assert.strictEqual(res.checksum, SCHEMA_CHECKSUM);
     assert.strictEqual(res.migrationStatus, "applied");
-    assert.strictEqual(res.tables, 57);
-    assert.strictEqual(res.indexes, 118);
+    assert.strictEqual(res.tables, 60);
+    assert.strictEqual(res.indexes, 125);
     assert.strictEqual(res.triggers, 18);
     assert.strictEqual(res.seedGroupsVerified, 10);
 
@@ -652,8 +652,8 @@ describe("P3-B.5 — Hardened Secure Bootstrap, Concurrency Lock & Endpoint Cont
     assert.strictEqual(resAdmin.ok, true);
     assert.strictEqual(resAdmin.status, undefined, "Native Endpoint SDK returns plain result object directly, not { status, body }");
     assert.strictEqual(resAdmin.migrationStatus, "applied");
-    assert.strictEqual(resAdmin.counts.tables, 57);
-    assert.strictEqual(resAdmin.counts.indexes, 118);
+    assert.strictEqual(resAdmin.counts.tables, 60);
+    assert.strictEqual(resAdmin.counts.indexes, 125);
     assert.strictEqual(resAdmin.counts.triggers, 18);
     assert.strictEqual(resAdmin.counts.seedGroups, 10);
 

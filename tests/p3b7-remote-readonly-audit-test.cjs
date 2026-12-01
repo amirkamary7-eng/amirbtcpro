@@ -244,10 +244,10 @@ describe("P3-B.7 — Remote Read-Only Database Inspection", () => {
     assert.equal(result.admins.activeAdminsCount, 1);
     assert.equal(result.admins.ready, true);
 
-    assert.equal(result.schema.expectedCounts.tables, 57);
-    assert.equal(result.schema.actualCounts.tables, 57);
-    assert.equal(result.schema.expectedCounts.indexes, 118);
-    assert.equal(result.schema.actualCounts.indexes, 118);
+    assert.equal(result.schema.expectedCounts.tables, 60);
+    assert.equal(result.schema.actualCounts.tables, 60);
+    assert.equal(result.schema.expectedCounts.indexes, 125);
+    assert.equal(result.schema.actualCounts.indexes, 125);
     assert.equal(result.schema.expectedCounts.incrementalColumns, 2);
     assert.equal(result.schema.actualCounts.incrementalColumns, 2);
     assert.equal(result.schema.legacyIdempotencyIndexNeedsUpgrade, false);
@@ -342,8 +342,8 @@ describe("P3-B.7 — Remote Read-Only Database Inspection", () => {
     assert.equal(result.fullyBootstrapped, false);
     assert.equal(result.needsBootstrap, true);
     assert.equal(result.bootstrapState, "bootstrap_needed");
-    assert.equal(result.schema.actualCounts.tables, 57);
-    assert.equal(result.schema.actualCounts.indexes, 118);
+    assert.equal(result.schema.actualCounts.tables, 60);
+    assert.equal(result.schema.actualCounts.indexes, 125);
     assert.equal(result.schema.ok, true);
     assert.equal(result.triggers.presentCount, 0);
     assert.equal(result.triggers.missingTriggers.length, 18);
@@ -375,7 +375,7 @@ describe("P3-B.7 — Remote Read-Only Database Inspection", () => {
     assert.equal(result.migrations.tableExists, false);
     assert.equal(result.migrations.status, "missing_table");
     assert.equal(result.schema.actualCounts.tables, 0);
-    assert.equal(result.schema.missingTables.length, 57);
+    assert.equal(result.schema.missingTables.length, 60);
   });
 
   it("blocks when activeAdminsCount is 0 (empty table, inactive admin, or unsupported role)", async () => {

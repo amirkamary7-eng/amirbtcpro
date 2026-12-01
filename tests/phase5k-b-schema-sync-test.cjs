@@ -40,9 +40,9 @@ test("1. Schema artifact count parity: exactly 57 tables, 118 indexes, and 18 tr
     .map((m) => m[2])
     .sort();
 
-  assert.strictEqual(runnerTables.length, 57, "migration-runner.js must define exactly 57 tables");
-  assert.strictEqual(sqlTables.length, 57, "scripts/sqlite-schema.sql must define exactly 57 tables");
-  assert.strictEqual(schemaJsTables.length, 57, "tgcloud/schema.js must export exactly 57 tables");
+  assert.strictEqual(runnerTables.length, 60, "migration-runner.js must define exactly 60 tables");
+  assert.strictEqual(sqlTables.length, 60, "scripts/sqlite-schema.sql must define exactly 60 tables");
+  assert.strictEqual(schemaJsTables.length, 60, "tgcloud/schema.js must export exactly 60 tables");
   assert.deepStrictEqual(runnerTables, sqlTables, "Table names in migration-runner.js and sqlite-schema.sql must be identical");
   assert.deepStrictEqual(runnerTables, schemaJsTables, "Table names in migration-runner.js and schema.js must be identical");
 
@@ -52,8 +52,8 @@ test("1. Schema artifact count parity: exactly 57 tables, 118 indexes, and 18 tr
     .map((m) => m[1])
     .sort();
 
-  assert.strictEqual(runnerIndexes.length, 118, "migration-runner.js must define exactly 118 indexes");
-  assert.strictEqual(sqlIndexes.length, 118, "scripts/sqlite-schema.sql must define exactly 118 indexes");
+  assert.strictEqual(runnerIndexes.length, 125, "migration-runner.js must define exactly 125 indexes");
+  assert.strictEqual(sqlIndexes.length, 125, "scripts/sqlite-schema.sql must define exactly 125 indexes");
   assert.deepStrictEqual(runnerIndexes, sqlIndexes, "Index names in migration-runner.js and sqlite-schema.sql must be identical");
 
   // Trigger counts
@@ -127,14 +127,14 @@ test("3. Column-level parity across all 57 tables between migration-runner and s
 test("4. Schema version and deterministic checksum integrity", async () => {
   const runner = await import(migrationRunnerPath);
 
-  assert.strictEqual(runner.SCHEMA_VERSION, "1.3.0-phase5h-2i-hardened");
-  assert.strictEqual(runner.SCHEMA_CHECKSUM, "c47f78edd91c704a");
+  assert.strictEqual(runner.SCHEMA_VERSION, "1.4.0-batch2a-admin-core");
+  assert.strictEqual(runner.SCHEMA_CHECKSUM, "673b2dd6b43f5a45");
 
   const computed = await runner.computeCanonicalSchemaChecksum();
   assert.strictEqual(
     computed,
     runner.SCHEMA_CHECKSUM,
-    "computeCanonicalSchemaChecksum() must match deterministic 16-character checksum c47f78edd91c704a"
+    "computeCanonicalSchemaChecksum() must match deterministic 16-character checksum 673b2dd6b43f5a45"
   );
 });
 
@@ -149,7 +149,7 @@ test("5. Live database execution: scripts/sqlite-schema.sql compiles cleanly and
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
     .all()
     .map((r) => r.name);
-  assert.strictEqual(tables.length, 57, "Database must contain exactly 57 tables");
+  assert.strictEqual(tables.length, 60, "Database must contain exactly 60 tables");
   assert.ok(tables.includes("telegram_updates"), "telegram_updates table must exist in SQLite database");
   assert.ok(tables.includes("_immutable_guard"), "_immutable_guard table must exist in SQLite database");
   assert.ok(tables.includes("token_balances"), "token_balances table must exist in SQLite database");
@@ -160,7 +160,7 @@ test("5. Live database execution: scripts/sqlite-schema.sql compiles cleanly and
     .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name")
     .all()
     .map((r) => r.name);
-  assert.strictEqual(indexes.length, 118, "Database must contain exactly 118 explicit indexes");
+  assert.strictEqual(indexes.length, 125, "Database must contain exactly 125 explicit indexes");
   assert.ok(indexes.includes("idx_telegram_updates_status_claimed"), "idx_telegram_updates_status_claimed must exist in SQLite database");
 
   // Inspect instantiated triggers

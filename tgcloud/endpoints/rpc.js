@@ -35,6 +35,32 @@ export const ALLOWED_RPC_METHODS = Object.freeze(
   new Set(["GET", "POST", "PUT", "PATCH", "DELETE"])
 );
 
+export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
+  Object.freeze({ pattern: /^\/api\/admin\/is-admin$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/dashboard$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/admins$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/admins\/\d+$/, methods: Object.freeze(new Set(["PUT", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/users$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/users\/[A-Za-z0-9_-]+\/stats$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/tickets$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+\/replies$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+\/reply$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+\/status$/, methods: Object.freeze(new Set(["PUT"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/transactions$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/referrals$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/system-health$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/broadcasts$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/rewards$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/rewards\/[A-Za-z0-9_-]+\/status$/, methods: Object.freeze(new Set(["PUT"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/logs$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/maintenance$/, methods: Object.freeze(new Set(["GET", "PUT", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/maintenance\/notif-texts$/, methods: Object.freeze(new Set(["GET", "PUT", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/content\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/campaigns$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/campaigns\/[A-Za-z0-9_-]+\/registrations\/export$/, methods: Object.freeze(new Set(["GET"])) }),
+]);
+
 export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/$/,
   /^\/api\/health$/,
@@ -69,7 +95,7 @@ export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/api\/notify$/,
   /^\/api\/membership\/(?:status|requirement|rules(?:\/(?:accept|accepted))?|accept-rules|request|UID|welcome-shown|admin-Requests|admin-Users)$/,
   /^\/api\/assistant\/(?:limits|chat|Info|analyze|pro)$/,
-  /^\/api\/admin\/(?:is-admin|stats|dashboard|system-health|users(?:\/(?:premium|Points))?|withdrawals(?:\/[A-Za-z0-9_-]+\/(?:approve|reject|mark-paid))?|tickets(?:\/[A-Za-z0-9_-]+(?:\/(?:reply|close))?)?|broadcast|broadcasts|campaigns(?:\/[A-Za-z0-9_-]+(?:\/registrations(?:\/export)?)?)?|membership\/[A-Za-z0-9_\/-]+|notifications\/[A-Za-z0-9_\/-]+|reward-center\/[A-Za-z0-9_\/-]+|rewards(?:\/[A-Za-z0-9_\/-]+)?|reward-purchases(?:\/[A-Za-z0-9_\/-]+)?|alert-economy\/dashboard|analyses|content\/[A-Za-z0-9_-]+|logs|maintenance(?:\/notif-texts)?|referrals|transactions|wallet\/[A-Za-z0-9_\/-]+|wheel\/[A-Za-z0-9_\/-]+|cosmetics\/[A-Za-z0-9_\/-]+|Settings)$/,
+  ...ALLOWED_ADMIN_RPC_ROUTES.map((r) => r.pattern),
 ]);
 
 const FORBIDDEN_CLIENT_HEADERS = Object.freeze(
@@ -115,7 +141,20 @@ function buildRpcEnvelope(status, body, headers = {}) {
   };
 }
 
-export function isAllowedRpcRoute(pathname) {
+export function isAllowedRpcRoute(pathname, method = null) {
+  if (typeof pathname !== "string") return false;
+  if (pathname.startsWith("/api/admin/")) {
+    const upperMethod = method ? String(method).trim().toUpperCase() : null;
+    for (let i = 0; i < ALLOWED_ADMIN_RPC_ROUTES.length; i++) {
+      const entry = ALLOWED_ADMIN_RPC_ROUTES[i];
+      if (entry.pattern.test(pathname)) {
+        if (!upperMethod || entry.methods.has(upperMethod)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   for (let i = 0; i < ALLOWED_RPC_ROUTE_PATTERNS.length; i++) {
     if (ALLOWED_RPC_ROUTE_PATTERNS[i].test(pathname)) {
       return true;
@@ -234,7 +273,7 @@ export function validateRpcInputEnvelope(input) {
     };
   }
 
-  if (!isAllowedRpcRoute(pathname)) {
+  if (!isAllowedRpcRoute(pathname, method)) {
     return {
       ok: false,
       status: 404,
@@ -416,15 +455,21 @@ export function createRpcEndpointHandler(options = {}) {
 
     const platformInitData = ctx && typeof ctx === "object" ? ctx.initData || null : null;
 
-    // Strip any untrusted privilege or reward claims from body; bind user_id to verified platform user if present
+    // Route-aware body sanitization:
+    // - Caller identity and RBAC are ALWAYS resolved from platform-verified `ctx.initData`
+    //   via `TRUSTED_PLATFORM_AUTH_SYMBOL` and the `admins` table in `router.js`.
+    // - Forged caller privilege/status flags are ALWAYS stripped on every route.
+    // - On non-admin routes, strip `role`, `permissions`, `is_premium`, `reward_amount`, `amount`
+    //   and bind `safeBody.user_id` to the verified platform user.
+    // - On `/api/admin/*` routes, preserve legitimate admin target/mutation payload fields
+    //   (`user_id`, `telegram_id`, `role`, `permissions`, `is_premium`, `amount`, `reward_amount`).
+    const isAdminRoute = validated.pathname.startsWith("/api/admin/");
     const safeBody =
       validated.body && typeof validated.body === "object" && !Array.isArray(validated.body)
         ? { ...validated.body }
         : {};
     delete safeBody.is_admin;
     delete safeBody.isAdmin;
-    delete safeBody.role;
-    delete safeBody.permissions;
     delete safeBody.is_super;
     delete safeBody.isSuper;
     delete safeBody.adminRole;
@@ -432,13 +477,17 @@ export function createRpcEndpointHandler(options = {}) {
     delete safeBody.channel_joined;
     delete safeBody.joined;
     delete safeBody.simulate_join;
-    delete safeBody.is_premium;
-    delete safeBody.reward_amount;
-    delete safeBody.amount;
     delete safeBody.claim_date;
     delete safeBody.day_date;
-    if (platformInitData?.user?.id !== undefined && platformInitData?.user?.id !== null) {
-      safeBody.user_id = String(platformInitData.user.id);
+    if (!isAdminRoute) {
+      delete safeBody.role;
+      delete safeBody.permissions;
+      delete safeBody.is_premium;
+      delete safeBody.reward_amount;
+      delete safeBody.amount;
+      if (platformInitData?.user?.id !== undefined && platformInitData?.user?.id !== null) {
+        safeBody.user_id = String(platformInitData.user.id);
+      }
     }
 
     const requestInput = {

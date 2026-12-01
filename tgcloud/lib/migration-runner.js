@@ -6,8 +6,8 @@
 
 import { computeSha256Hex } from "./cascades.js";
 
-export const SCHEMA_VERSION = "1.3.0-phase5h-2i-hardened";
-export const SCHEMA_CHECKSUM = "c47f78edd91c704a";
+export const SCHEMA_VERSION = "1.4.0-batch2a-admin-core";
+export const SCHEMA_CHECKSUM = "673b2dd6b43f5a45";
 
 export const INCREMENTAL_COLUMNS = Object.freeze([
   {
@@ -250,6 +250,18 @@ export const TABLE_DEFINITIONS = Object.freeze([
   {
     "table": "telegram_updates",
     "sql": "CREATE TABLE telegram_updates (\n  update_id INTEGER PRIMARY KEY,\n  update_type TEXT NOT NULL DEFAULT 'message',\n  user_id TEXT,\n  status TEXT NOT NULL DEFAULT 'pending',\n  claim_token TEXT,\n  claimed_at INTEGER,\n  attempts INTEGER NOT NULL DEFAULT 0,\n  payload TEXT NOT NULL,\n  error TEXT,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch())\n)"
+  },
+  {
+    "table": "admin_logs",
+    "sql": "CREATE TABLE admin_logs (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  admin_id TEXT NOT NULL,\n  action TEXT NOT NULL,\n  target_type TEXT,\n  target_id TEXT,\n  details TEXT,\n  ip TEXT,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch())\n)"
+  },
+  {
+    "table": "broadcasts",
+    "sql": "CREATE TABLE broadcasts (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  sender_id TEXT NOT NULL,\n  target_type TEXT NOT NULL DEFAULT 'all',\n  target_value TEXT,\n  message_type TEXT NOT NULL DEFAULT 'text',\n  content TEXT NOT NULL DEFAULT '',\n  status TEXT NOT NULL DEFAULT 'pending',\n  sent_count INTEGER NOT NULL DEFAULT 0,\n  failed_count INTEGER NOT NULL DEFAULT 0,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch())\n)"
+  },
+  {
+    "table": "rewards",
+    "sql": "CREATE TABLE rewards (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  prize_type TEXT,\n  prize_value TEXT,\n  status TEXT NOT NULL DEFAULT 'pending',\n  claimed_at INTEGER,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  CHECK (status IN ('pending', 'approved', 'rejected', 'delivered', 'claimed'))\n)"
   }
 ]);
 
@@ -1492,6 +1504,77 @@ export const INDEX_DEFINITIONS = Object.freeze([
     ],
     "whereClause": null,
     "sql": "CREATE INDEX IF NOT EXISTS idx_telegram_updates_status_claimed ON telegram_updates (status, claimed_at)"
+  },
+  {
+    "table": "admin_logs",
+    "name": "idx_admin_logs_created_at",
+    "unique": false,
+    "cols": [
+      "created_at"
+    ],
+    "whereClause": null,
+    "sql": "CREATE INDEX IF NOT EXISTS idx_admin_logs_created_at ON admin_logs (created_at)"
+  },
+  {
+    "table": "admin_logs",
+    "name": "idx_admin_logs_action",
+    "unique": false,
+    "cols": [
+      "action"
+    ],
+    "whereClause": null,
+    "sql": "CREATE INDEX IF NOT EXISTS idx_admin_logs_action ON admin_logs (action)"
+  },
+  {
+    "table": "admin_logs",
+    "name": "idx_admin_logs_admin_id",
+    "unique": false,
+    "cols": [
+      "admin_id"
+    ],
+    "whereClause": null,
+    "sql": "CREATE INDEX IF NOT EXISTS idx_admin_logs_admin_id ON admin_logs (admin_id)"
+  },
+  {
+    "table": "broadcasts",
+    "name": "idx_broadcasts_created_at",
+    "unique": false,
+    "cols": [
+      "created_at"
+    ],
+    "whereClause": null,
+    "sql": "CREATE INDEX IF NOT EXISTS idx_broadcasts_created_at ON broadcasts (created_at)"
+  },
+  {
+    "table": "broadcasts",
+    "name": "idx_broadcasts_status",
+    "unique": false,
+    "cols": [
+      "status"
+    ],
+    "whereClause": null,
+    "sql": "CREATE INDEX IF NOT EXISTS idx_broadcasts_status ON broadcasts (status)"
+  },
+  {
+    "table": "rewards",
+    "name": "idx_rewards_status_created",
+    "unique": false,
+    "cols": [
+      "status",
+      "created_at"
+    ],
+    "whereClause": null,
+    "sql": "CREATE INDEX IF NOT EXISTS idx_rewards_status_created ON rewards (status, created_at)"
+  },
+  {
+    "table": "rewards",
+    "name": "idx_rewards_user_id",
+    "unique": false,
+    "cols": [
+      "user_id"
+    ],
+    "whereClause": null,
+    "sql": "CREATE INDEX IF NOT EXISTS idx_rewards_user_id ON rewards (user_id)"
   }
 ]);
 

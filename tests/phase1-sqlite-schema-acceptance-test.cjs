@@ -844,10 +844,10 @@ async function main() {
   const dryRunJson = await dryRunRes.json();
   assert.strictEqual(dryRunRes.status, 200, "Schema dry_run HTTP status must be 200");
   const createTables = dryRunJson.result.db_changes.filter((c) => c.kind === "create_table" && c.status === "good");
-  assert.strictEqual(createTables.length, 57, "tgcloud/schema.js must compile all 57 tables with status='good'");
+  assert.strictEqual(createTables.length, 60, "tgcloud/schema.js must compile all 60 tables with status='good'");
   const tgUpdatesTableChange = createTables.find((c) => c.table === "telegram_updates");
   assert.ok(tgUpdatesTableChange, "dry_run must include create_table for telegram_updates");
-  console.log("[PASS] Step 0: tgcloud/schema.js dry-run compiler validation (57/57 tables 'good', including telegram_updates)");
+  console.log("[PASS] Step 0: tgcloud/schema.js dry-run compiler validation (60/60 tables 'good', including telegram_updates)");
 
   // Run Part 1 (Tests 1-5 + Migration Interruption Recovery + Adversarial Idempotency & Mission/Check-in Recovery)
   const part1 = await runCloudStep(token, sources, "setup_and_test_1_to_5");
@@ -857,8 +857,8 @@ async function main() {
   assert.strictEqual(r1.statusDuringInterrupt, "applying");
   assert.strictEqual(r1.statusAfterRecovery, "applied");
   assert.strictEqual(r1.verifyRes.ok, true, "verifySchema must pass with 0 missing objects");
-  assert.strictEqual(r1.verifyRes.actualCounts.tables, 57, "Must create 57 tables");
-  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 118, "Must create 118 explicit indexes");
+  assert.strictEqual(r1.verifyRes.actualCounts.tables, 60, "Must create 60 tables");
+  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 125, "Must create 125 explicit indexes");
   assert.strictEqual(r1.verifyRes.actualCounts.triggers, 18, "Must create 18 triggers");
   assert.strictEqual(r1.upIdempotentRes.ok, true, "Second migrateUp call must succeed idempotently");
   assert.strictEqual(r1.verifyIdempotentRes.ok, true, "verifySchema after second migrateUp must pass");

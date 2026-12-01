@@ -368,6 +368,19 @@ export function parseAdminPermissions(rawPermissions, normalizedRole) {
   return Object.freeze(out);
 }
 
+// Exact Worker legacy-to-granular RBAC mapping (mirrors src/controllers/admin.js LEGACY_PERM_MAP).
+// Never widens access beyond the Worker contract and never promotes wildcards for non-super_admin roles.
+export const LEGACY_ADMIN_PERMISSION_MAP = Object.freeze({
+  manage_admins: Object.freeze(["admins.view", "admins.add", "admins.edit", "admins.delete"]),
+  manage_tickets: Object.freeze(["tickets.view", "tickets.reply", "tickets.close"]),
+  manage_rewards: Object.freeze(["wallet.reward", "referral.reward"]),
+  view_users: Object.freeze(["users.view"]),
+  view_tickets: Object.freeze(["tickets.view"]),
+  view_transactions: Object.freeze(["wallet.view", "wallet.manage"]),
+  view_referrals: Object.freeze(["referral.manage", "referral.reward"]),
+  broadcast: Object.freeze(["notifications.send", "notifications.manage"]),
+});
+
 export function hasAdminPermission(adminCtx, requiredPermission) {
   if (!adminCtx || adminCtx.isAdmin !== true) return false;
   if (adminCtx.isSuperAdmin === true && adminCtx.role === "super_admin") return true;
@@ -376,7 +389,26 @@ export function hasAdminPermission(adminCtx, requiredPermission) {
   if (!reqPerm || reqPerm === "*" || reqPerm === "all" || reqPerm.includes("*")) {
     return false;
   }
-  return Array.isArray(adminCtx.permissions) && adminCtx.permissions.includes(reqPerm);
+  const adminPerms = Array.isArray(adminCtx.permissions) ? adminCtx.permissions : [];
+  if (adminPerms.length === 0) return false;
+
+  // 1. Direct exact permission match
+  if (adminPerms.includes(reqPerm)) return true;
+
+  // 2. Forward mapping: route requires a legacy key -> admin has any mapped granular key
+  const mappedGranular = LEGACY_ADMIN_PERMISSION_MAP[reqPerm];
+  if (mappedGranular && mappedGranular.some((p) => adminPerms.includes(p))) {
+    return true;
+  }
+
+  // 3. Reverse mapping: route requires a granular key -> admin has a legacy shorthand covering it
+  for (const [legacyKey, granularKeys] of Object.entries(LEGACY_ADMIN_PERMISSION_MAP)) {
+    if (granularKeys.includes(reqPerm) && adminPerms.includes(legacyKey)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function evaluateAdminAuthorization(adminRow, requiredPermission = null) {

@@ -268,7 +268,7 @@ describe("P3-B.12 — Audit Endpoint Removal & Library Read-Only Verification", 
     assert.equal(result.readOnly, true);
     assert.equal(result.queryMode, "SELECT_ONLY");
     assert.equal(result.bootstrapState, "already_bootstrapped");
-    assert.equal(result.schema.actualCounts.tables, 57);
+    assert.equal(result.schema.actualCounts.tables, 60);
     assert.equal(result.triggers.matchedSqlCount, 18);
     assert.equal(result.seeds.verifiedCount, 10);
     assert.ok(spyDb.executedQueries.length > 0);

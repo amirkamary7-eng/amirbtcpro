@@ -1,9 +1,9 @@
 -- scripts/sqlite-schema.sql
--- AmirBTC Phase 5H-2I Hardened SQLite Schema (1.3.0-phase5h-2i-hardened, checksum: c47f78edd91c704a)
--- 57 Tables | 118 Explicit Indexes | 18 Triggers | Baseline Seed Data
+-- AmirBTC Batch 2A Admin Core Hardened SQLite Schema (1.4.0-batch2a-admin-core, checksum: 673b2dd6b43f5a45)
+-- 60 Tables | 125 Explicit Indexes | 18 Triggers | Baseline Seed Data
 
 -- ============================================================================
--- 1. TABLES (57)
+-- 1. TABLES (60)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS _immutable_guard (
   id INTEGER PRIMARY KEY DEFAULT 1,
@@ -841,8 +841,43 @@ CREATE TABLE IF NOT EXISTS telegram_updates (
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
+CREATE TABLE IF NOT EXISTS admin_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  admin_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT,
+  target_id TEXT,
+  details TEXT,
+  ip TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS broadcasts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sender_id TEXT NOT NULL,
+  target_type TEXT NOT NULL DEFAULT 'all',
+  target_value TEXT,
+  message_type TEXT NOT NULL DEFAULT 'text',
+  content TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  sent_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS rewards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  prize_type TEXT,
+  prize_value TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  claimed_at INTEGER,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  CHECK (status IN ('pending', 'approved', 'rejected', 'delivered', 'claimed'))
+);
+
 -- ============================================================================
--- 2. EXPLICIT INDEXES (118)
+-- 2. EXPLICIT INDEXES (125)
 -- ============================================================================
 CREATE INDEX IF NOT EXISTS idx_s2s_nonces_expires ON _s2s_nonces (expires_at);
 CREATE INDEX IF NOT EXISTS idx_users_last_active ON users (last_active_at);
@@ -962,6 +997,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_cosmetic_ownership_user_cosmetic ON user_co
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cosmetic_active_per_user ON user_cosmetic_ownership (user_id) WHERE is_active = 1;
 CREATE INDEX IF NOT EXISTS idx_cosmetic_ownership_user ON user_cosmetic_ownership (user_id);
 CREATE INDEX IF NOT EXISTS idx_telegram_updates_status_claimed ON telegram_updates (status, claimed_at);
+CREATE INDEX IF NOT EXISTS idx_admin_logs_created_at ON admin_logs (created_at);
+CREATE INDEX IF NOT EXISTS idx_admin_logs_action ON admin_logs (action);
+CREATE INDEX IF NOT EXISTS idx_admin_logs_admin_id ON admin_logs (admin_id);
+CREATE INDEX IF NOT EXISTS idx_broadcasts_created_at ON broadcasts (created_at);
+CREATE INDEX IF NOT EXISTS idx_broadcasts_status ON broadcasts (status);
+CREATE INDEX IF NOT EXISTS idx_rewards_status_created ON rewards (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_rewards_user_id ON rewards (user_id);
 
 -- ============================================================================
 -- 3. TRIGGERS (18)
@@ -1129,4 +1171,4 @@ INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_
 INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active) SELECT 'tokens', 100, '100 AB Jackpot', 10, 1 WHERE (SELECT COUNT(*) FROM wheel_rewards) = 3;
 INSERT OR IGNORE INTO notification_templates (key, category, title_fa, title_en, body_fa, body_en, priority, channel, is_active) VALUES ('welcome', 'system', 'خوش آمدید', 'Welcome to AmirBTC', 'به دستیار هوشمند AmirBTC خوش آمدید.', 'Welcome to AmirBTC Assistant.', 'medium', 'mini_app', 1), ('price_alert', 'market', 'هشدار قیمت', 'Price Alert Triggered', 'قیمت به هدف تعیین‌شده رسید.', 'Target price reached.', 'high', 'telegram', 1);
 INSERT OR IGNORE INTO referral_reward_tiers (invite_count, token_amount, bonus_spins, is_enabled, sort_order) VALUES (1, 50, 0, 1, 1), (3, 150, 1, 1, 2), (5, 300, 2, 1, 3), (10, 750, 5, 1, 4);
-INSERT INTO _schema_migrations (version, name, checksum, status, applied_at, rolled_back_at) VALUES ('1.1.0-phase1.1-hardened', 'phase1_complete_sqlite_schema', 'fd1b082b5029de4c', 'applied', unixepoch(), NULL) ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum, status = 'applied', applied_at = unixepoch(), rolled_back_at = NULL;
+INSERT INTO _schema_migrations (version, name, checksum, status, applied_at, rolled_back_at) VALUES ('1.4.0-batch2a-admin-core', 'batch2a_admin_core_sqlite_schema', '673b2dd6b43f5a45', 'applied', unixepoch(), NULL) ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum, status = 'applied', applied_at = unixepoch(), rolled_back_at = NULL;

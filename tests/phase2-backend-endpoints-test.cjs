@@ -41,6 +41,7 @@ function loadSources() {
     "sql-adapter.js",
     "cloudflare-bridge.js",
     "core-endpoints.js",
+    "admin-core.js",
     "router.js",
   ];
 
@@ -911,8 +912,8 @@ async function main() {
   const dryRunJson = await dryRunRes.json();
   assert.strictEqual(dryRunRes.status, 200, "Schema dry_run HTTP status must be 200");
   const createTables = dryRunJson.result.db_changes.filter((c) => c.kind === "create_table" && c.status === "good");
-  assert.strictEqual(createTables.length, 57, "tgcloud/schema.js must compile all 57 tables with status='good'");
-  console.log("[PASS] Stage 0: Schema Parity Confirmed (57/57 tables successfully compiled by Telegram Serverless)\n");
+  assert.strictEqual(createTables.length, 60, "tgcloud/schema.js must compile all 60 tables with status='good'");
+  console.log("[PASS] Stage 0: Schema Parity Confirmed (60/60 tables successfully compiled by Telegram Serverless)\n");
 
   // ── Step 1: Schema Setup, Security Boundary & Telegram Auth ─────────────────
   console.log(">>> Step 1: Running Cloud Step 1 (Schema, Security Boundary, InitData HMAC & Webhook)...");
@@ -920,8 +921,8 @@ async function main() {
 
   // Schema verification
   assert.strictEqual(r1.verifyRes.ok, true, "verifySchema must pass");
-  assert.strictEqual(r1.verifyRes.actualCounts.tables, 57, "Must create 57 tables");
-  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 118, "Must create 118 explicit indexes");
+  assert.strictEqual(r1.verifyRes.actualCounts.tables, 60, "Must create 60 tables");
+  assert.strictEqual(r1.verifyRes.actualCounts.indexes, 125, "Must create 125 explicit indexes");
   assert.strictEqual(r1.verifyRes.actualCounts.triggers, 18, "Must create 18 triggers");
   for (const [tbl, cnt] of Object.entries(r1.seedCounts)) {
     assert.ok(cnt >= 1, `Seed table ${tbl} must have >= 1 row (got ${cnt})`);

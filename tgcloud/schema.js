@@ -1080,3 +1080,52 @@ export const telegramUpdates = table("telegram_updates", {
   statusClaimedIdx: index("idx_telegram_updates_status_claimed").on(t.status, t.claimedAt),
 }));
 
+// 54. admin_logs (Batch 2A — Admin Audit Trail)
+export const adminLogs = table("admin_logs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  adminId: text("admin_id").notNull(),
+  action: text("action").notNull(),
+  targetType: text("target_type"),
+  targetId: text("target_id"),
+  details: json("details"),
+  ip: text("ip"),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  createdAtIdx: index("idx_admin_logs_created_at").on(t.createdAt),
+  actionIdx: index("idx_admin_logs_action").on(t.action),
+  adminIdIdx: index("idx_admin_logs_admin_id").on(t.adminId),
+}));
+
+// 55. broadcasts (Batch 2A — Admin Broadcast Persistence)
+export const broadcasts = table("broadcasts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  senderId: text("sender_id").notNull(),
+  targetType: text("target_type").notNull().default("all"),
+  targetValue: text("target_value"),
+  messageType: text("message_type").notNull().default("text"),
+  content: text("content").notNull().default(""),
+  status: text("status").notNull().default("pending"),
+  sentCount: integer("sent_count").notNull().default(0),
+  failedCount: integer("failed_count").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  createdAtIdx: index("idx_broadcasts_created_at").on(t.createdAt),
+  statusIdx: index("idx_broadcasts_status").on(t.status),
+}));
+
+// 56. rewards (Batch 2A — Admin Rewards Fulfillment Queue)
+export const rewards = table("rewards", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: text("user_id").notNull(),
+  prizeType: text("prize_type"),
+  prizeValue: text("prize_value"),
+  status: text("status").notNull().default("pending"),
+  claimedAt: integer("claimed_at", { mode: "timestamp" }),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => ({
+  statusChk: check("chk_rewards_status", sql`${t.status} IN ('pending', 'approved', 'rejected', 'delivered', 'claimed')`),
+  statusCreatedIdx: index("idx_rewards_status_created").on(t.status, t.createdAt),
+  userIdIdx: index("idx_rewards_user_id").on(t.userId),
+}));
+
+

@@ -22,6 +22,7 @@ import {
 import { createSqliteQueryBridge } from "./sql-adapter.js";
 import { createCloudflareBridge } from "./cloudflare-bridge.js";
 import { createCoreEndpointHandlers } from "./core-endpoints.js";
+import { createAdminCoreHandlers } from "./admin-core.js";
 import { resolveStagingConfig } from "./staging-config.js";
 
 const CORS_HEADERS = Object.freeze({
@@ -273,6 +274,13 @@ export function createTelegramServerlessApp({
     botUsername: stagingConfig.botUsername,
     webAppUrl: stagingConfig.webAppUrl,
     telegramAppId: stagingConfig.telegramAppId,
+    nowMs,
+  });
+
+  const adminCoreHandlers = createAdminCoreHandlers({
+    privilegedGateway,
+    apiClient,
+    prefix: p,
     nowMs,
   });
 
@@ -924,6 +932,110 @@ export function createTelegramServerlessApp({
         return await handlers.handleAdminIsAdmin(authedCtx);
       }
 
+      // ── Sub-batch 2A: Core Admin Routes (19 routes)
+      if (method === "GET" && pathname === "/api/admin/dashboard") {
+        const adminCheck = requirePermissionGate(null);
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminDashboard(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/admin/admins") {
+        const adminCheck = requirePermissionGate("admins.view");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminListAdmins(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/admin/admins") {
+        const adminCheck = requirePermissionGate("admins.add");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminAddAdmin(authedCtx);
+      }
+      if (method === "PUT" && /^\/api\/admin\/admins\/\d+$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("admins.edit");
+        if (adminCheck) return adminCheck;
+        const adminId = pathname.split("/")[4];
+        return await adminCoreHandlers.handleAdminUpdateAdmin(authedCtx, adminId);
+      }
+      if (method === "DELETE" && /^\/api\/admin\/admins\/\d+$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("admins.delete");
+        if (adminCheck) return adminCheck;
+        const adminId = pathname.split("/")[4];
+        return await adminCoreHandlers.handleAdminDeleteAdmin(authedCtx, adminId);
+      }
+      if (method === "GET" && pathname === "/api/admin/users") {
+        const adminCheck = requirePermissionGate("view_users");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminListUsers(authedCtx);
+      }
+      if (method === "GET" && /^\/api\/admin\/users\/[A-Za-z0-9_-]+\/stats$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("view_users");
+        if (adminCheck) return adminCheck;
+        const targetUserId = pathname.split("/")[4];
+        return await adminCoreHandlers.handleAdminUserStats(authedCtx, targetUserId);
+      }
+      if (method === "GET" && pathname === "/api/admin/tickets") {
+        const adminCheck = requirePermissionGate("tickets.view");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminListTickets(authedCtx);
+      }
+      if (method === "GET" && /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+\/replies$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("tickets.view");
+        if (adminCheck) return adminCheck;
+        const ticketId = pathname.split("/")[4];
+        return await adminCoreHandlers.handleAdminListTicketReplies(authedCtx, ticketId);
+      }
+      if (method === "PUT" && /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+\/status$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("tickets.close");
+        if (adminCheck) return adminCheck;
+        const ticketId = pathname.split("/")[4];
+        return await adminCoreHandlers.handleAdminUpdateTicketStatus(authedCtx, ticketId);
+      }
+      if (method === "DELETE" && /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("tickets.close");
+        if (adminCheck) return adminCheck;
+        const ticketId = pathname.split("/")[4];
+        return await adminCoreHandlers.handleAdminDeleteTicket(authedCtx, ticketId);
+      }
+      if (method === "GET" && pathname === "/api/admin/transactions") {
+        const adminCheck = requirePermissionGate("view_transactions");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminListTransactions(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/admin/referrals") {
+        const adminCheck = requirePermissionGate("view_referrals");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminListReferrals(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/admin/system-health") {
+        const adminCheck = requirePermissionGate("system.settings");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminSystemHealth(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/admin/broadcasts") {
+        const adminCheck = requirePermissionGate("broadcast");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminListBroadcasts(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/admin/broadcasts") {
+        const adminCheck = requirePermissionGate("broadcast");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminCreateBroadcast(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/admin/rewards") {
+        const adminCheck = requirePermissionGate("manage_rewards");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminListRewards(authedCtx);
+      }
+      if (method === "PUT" && /^\/api\/admin\/rewards\/[A-Za-z0-9_-]+\/status$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("manage_rewards");
+        if (adminCheck) return adminCheck;
+        const rewardId = pathname.split("/")[4];
+        return await adminCoreHandlers.handleAdminUpdateRewardStatus(authedCtx, rewardId);
+      }
+      if (method === "GET" && pathname === "/api/admin/logs") {
+        const adminCheck = requirePermissionGate("system.logs");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminLogs(authedCtx);
+      }
+
       return jsonResponse({ status: "error", code: "NOT_FOUND", message: `Route ${method} ${pathname} not found` }, 404);
     } catch (unhandledErr) {
       const errMsg = String(unhandledErr?.message || unhandledErr);
@@ -946,6 +1058,7 @@ export function createTelegramServerlessApp({
     sqlBridge,
     cloudflareBridge,
     handlers,
+    adminCoreHandlers,
     handleRequest,
   });
 }
