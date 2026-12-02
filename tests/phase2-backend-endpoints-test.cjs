@@ -576,6 +576,7 @@ export default async function (input) {
         title_en: "Crypto Cup 2026",
         summary_fa: "مسابقه ترید",
         summary_en: "Trading competition",
+        starts_at: "2026-01-01T00:00:00Z",
         status: "PUBLISHED",
       },
     });

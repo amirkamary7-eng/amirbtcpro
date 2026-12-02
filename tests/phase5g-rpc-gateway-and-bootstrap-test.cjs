@@ -377,7 +377,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
       {
         method: "POST",
         path: "/api/admin/campaigns",
-        body: { title_fa: "کمپین تست", title_en: "Test Campaign", status: "PUBLISHED" },
+        body: { title_fa: "کمپین تست", title_en: "Test Campaign", starts_at: "2026-08-01T00:00:00Z", status: "PUBLISHED" },
       },
       { initData: userInitData }
     );

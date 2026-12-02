@@ -523,7 +523,7 @@ describe("P3-H.5 Security Remediation — Phase 1 Suite", () => {
     // Campaign view vs manage split
     assert.equal((await reqAs("3006", "GET", "/api/admin/campaigns/camp_1/registrations/export")).status, 200);
     assert.equal((await reqAs("3006", "POST", "/api/admin/campaigns", { title_fa: "ا", title_en: "A" })).status, 403);
-    assert.equal((await reqAs("3007", "POST", "/api/admin/campaigns", { title_fa: "ب", title_en: "B" })).status, 200);
+    assert.equal((await reqAs("3007", "POST", "/api/admin/campaigns", { title_fa: "ب", title_en: "B", starts_at: "2026-08-01T00:00:00Z" })).status, 200);
     assert.equal((await reqAs("3007", "GET", "/api/admin/campaigns/camp_1/registrations/export")).status, 403);
     assert.equal((await reqAs("3001", "GET", "/api/admin/campaigns/camp_1/registrations/export")).status, 200);
 

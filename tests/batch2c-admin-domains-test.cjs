@@ -676,8 +676,21 @@ describe("Batch 2C Phase 1 — Promo Campaigns Admin Parity & Security Suite", (
     const env = await setupEnvironment();
     const superCtx = env.makePlatformCtx(SUPER_ADMIN_ID, "superadmin_2c");
 
-    // Reject missing timezone, invalid date format, ends_at <= starts_at, oversized title/summary/body, STOPPED on create
+    // Reject omitted starts_at (fail-closed, no silent nowSec fallback), empty starts_at, missing timezone, invalid date format, ends_at <= starts_at, oversized title/summary/body, STOPPED/DELETED on create
+    const rMissingStarts = await env.rpcHandler(
+      { method: "POST", path: "/api/admin/campaigns", body: { title_fa: "تست", title_en: "Test", status: "PUBLISHED" } },
+      superCtx
+    );
+    assert.equal(rMissingStarts.status, 400, "POST without starts_at must fail closed with 400");
+    assert.equal(rMissingStarts.body.code, "VALIDATION_ERROR");
+    assert.ok(
+      Array.isArray(rMissingStarts.body.errors) && rMissingStarts.body.errors.some((e) => e.field === "starts_at"),
+      "POST without starts_at must report validation error on field starts_at"
+    );
+
     const badPayloads = [
+      { title_fa: "تست", title_en: "Test" }, // omitted starts_at
+      { title_fa: "تست", title_en: "Test", starts_at: "" }, // empty starts_at
       { title_fa: "تست", title_en: "Test", starts_at: "2026-08-01T10:00:00" }, // no TZ
       { title_fa: "تست", title_en: "Test", starts_at: "08/01/2026" },
       { title_fa: "تست", title_en: "Test", starts_at: null },

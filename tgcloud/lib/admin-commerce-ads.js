@@ -466,7 +466,7 @@ export function createAdminCommerceAdsHandlers({
       }
     }
 
-    if (Object.prototype.hasOwnProperty.call(body, "starts_at")) {
+    if (Object.prototype.hasOwnProperty.call(body, "starts_at") || !partial) {
       const raw = body.starts_at;
       if (raw === null || raw === undefined || raw === "") {
         errors.push({ field: "starts_at", message: "starts_at is required (ISO 8601 with timezone)" });
@@ -475,9 +475,6 @@ export function createAdminCommerceAdsHandlers({
       } else {
         fields.starts_at = Math.floor(Date.parse(raw) / 1000);
       }
-    } else if (!partial) {
-      // Backward compatibility for existing Mini App / RPC integration callers that omit starts_at
-      fields.starts_at = nowSec;
     }
 
     if (Object.prototype.hasOwnProperty.call(body, "ends_at")) {
