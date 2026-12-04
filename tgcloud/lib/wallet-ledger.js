@@ -1041,7 +1041,9 @@ export async function refundTransaction(
   }
 
   const refundAmount = Math.abs(Number(origTx.amount));
-  const deterministicRefId = refId ? String(refId).trim() : `refund:tx:${origTx.id}`;
+  const explicitRefId = refId != null ? String(refId).trim() : "";
+  const deterministicRefId = explicitRefId || `refund:tx:${origTx.id}`;
+  const origRefId = origTx.ref_id != null ? String(origTx.ref_id).trim() : "";
 
   const creditRes = await creditTokens(
     db,
@@ -1063,14 +1065,72 @@ export async function refundTransaction(
     { ...options, nowSec }
   );
 
-  // Idempotently settle any matching pending_refunds row (fenced against maintenance lock and deletion claim)
-  await db.run(
+  // Priority 1: settle ONLY the exact matching pending_refunds row by unique refund_ref_id
+  // (guaranteed <= 1 pending row by idx_pending_refunds_ref_id), rejecting any row whose
+  // non-empty original_ref_id conflicts with origTx.ref_id.
+  const origCompatClause = origRefId
+    ? "AND (original_ref_id IS NULL OR TRIM(original_ref_id) = '' OR original_ref_id = :origRefId)"
+    : "";
+  const primaryParams = {
+    ":uid": origTx.user_id,
+    ":amt": refundAmount,
+    ":refundRefId": deterministicRefId,
+    ":nowSec": nowSec,
+  };
+  if (origRefId) {
+    primaryParams[":origRefId"] = origRefId;
+  }
+
+  const primarySettle = await db.run(
     `UPDATE ${p}pending_refunds
      SET status = 'completed', updated_at = :nowSec
-     WHERE user_id = :uid AND status = 'pending' AND amount = :amt
+     WHERE user_id = :uid
+       AND status = 'pending'
+       AND amount = :amt
+       AND refund_ref_id = :refundRefId
+       ${origCompatClause}
        AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
-    { ":uid": origTx.user_id, ":amt": refundAmount, ":nowSec": nowSec }
+    primaryParams
   );
+  const primaryAffected = Number(primarySettle?.rowsAffected ?? primarySettle?.changes ?? 0);
+
+  // Priority 2 (Fail-Closed fallback): only if Priority 1 affected 0 rows, caller did NOT pass
+  // an explicit custom refund refId, origTx.ref_id is non-empty, AND there is EXACTLY ONE
+  // pending row matching original_ref_id. Zero or >1 ambiguous rows settle 0 rows.
+  if (primaryAffected === 0 && !explicitRefId && origRefId) {
+    const candidates = await db.all(
+      `SELECT id FROM ${p}pending_refunds
+       WHERE user_id = :uid
+         AND status = 'pending'
+         AND amount = :amt
+         AND original_ref_id = :origRefId
+       LIMIT 2`,
+      {
+        ":uid": origTx.user_id,
+        ":amt": refundAmount,
+        ":origRefId": origRefId,
+      }
+    );
+    if (Array.isArray(candidates) && candidates.length === 1 && candidates[0]?.id != null) {
+      await db.run(
+        `UPDATE ${p}pending_refunds
+         SET status = 'completed', updated_at = :nowSec
+         WHERE id = :targetId
+           AND user_id = :uid
+           AND status = 'pending'
+           AND amount = :amt
+           AND original_ref_id = :origRefId
+           AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+        {
+          ":targetId": candidates[0].id,
+          ":uid": origTx.user_id,
+          ":amt": refundAmount,
+          ":origRefId": origRefId,
+          ":nowSec": nowSec,
+        }
+      );
+    }
+  }
 
   return {
     ...creditRes,

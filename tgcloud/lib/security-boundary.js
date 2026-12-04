@@ -368,7 +368,9 @@ export function parseAdminPermissions(rawPermissions, normalizedRole) {
   return Object.freeze(out);
 }
 
-// Exact Worker legacy-to-granular RBAC mapping (mirrors src/controllers/admin.js LEGACY_PERM_MAP).
+// Exact Worker legacy-to-granular RBAC forward mapping (mirrors src/controllers/admin.js LEGACY_PERM_MAP).
+// Forward lookup: when a route requires a legacy key, an admin holding any mapped granular key passes
+// (e.g., `wallet.manage` satisfies read-only `view_transactions`).
 // Never widens access beyond the Worker contract and never promotes wildcards for non-super_admin roles.
 export const LEGACY_ADMIN_PERMISSION_MAP = Object.freeze({
   manage_admins: Object.freeze(["admins.view", "admins.add", "admins.edit", "admins.delete"]),
@@ -377,6 +379,20 @@ export const LEGACY_ADMIN_PERMISSION_MAP = Object.freeze({
   view_users: Object.freeze(["users.view"]),
   view_tickets: Object.freeze(["tickets.view"]),
   view_transactions: Object.freeze(["wallet.view", "wallet.manage"]),
+  view_referrals: Object.freeze(["referral.manage", "referral.reward"]),
+  broadcast: Object.freeze(["notifications.send", "notifications.manage"]),
+});
+
+// Explicit reverse-grant mapping: when a route requires a granular key, which legacy shorthand keys
+// may satisfy it. Read-only `view_transactions` maps strictly to `wallet.view` and NEVER escalates
+// to write permission `wallet.manage`.
+export const LEGACY_ADMIN_REVERSE_PERMISSION_MAP = Object.freeze({
+  manage_admins: Object.freeze(["admins.view", "admins.add", "admins.edit", "admins.delete"]),
+  manage_tickets: Object.freeze(["tickets.view", "tickets.reply", "tickets.close"]),
+  manage_rewards: Object.freeze(["wallet.reward", "referral.reward"]),
+  view_users: Object.freeze(["users.view"]),
+  view_tickets: Object.freeze(["tickets.view"]),
+  view_transactions: Object.freeze(["wallet.view"]),
   view_referrals: Object.freeze(["referral.manage", "referral.reward"]),
   broadcast: Object.freeze(["notifications.send", "notifications.manage"]),
 });
@@ -401,8 +417,10 @@ export function hasAdminPermission(adminCtx, requiredPermission) {
     return true;
   }
 
-  // 3. Reverse mapping: route requires a granular key -> admin has a legacy shorthand covering it
-  for (const [legacyKey, granularKeys] of Object.entries(LEGACY_ADMIN_PERMISSION_MAP)) {
+  // 3. Reverse mapping: route requires a granular key -> admin has a legacy shorthand authorized for it.
+  // Uses LEGACY_ADMIN_REVERSE_PERMISSION_MAP so read-only legacy permissions (e.g. view_transactions)
+  // never escalate to write permissions (e.g. wallet.manage).
+  for (const [legacyKey, granularKeys] of Object.entries(LEGACY_ADMIN_REVERSE_PERMISSION_MAP)) {
     if (granularKeys.includes(reqPerm) && adminPerms.includes(legacyKey)) {
       return true;
     }
