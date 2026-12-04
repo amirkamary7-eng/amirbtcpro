@@ -297,6 +297,7 @@ export function createTelegramServerlessApp({
     privilegedGateway,
     apiClient,
     prefix: p,
+    webAppUrl: stagingConfig.webAppUrl,
     nowMs,
   });
 
@@ -908,6 +909,77 @@ export function createTelegramServerlessApp({
       if (method === "POST" && /^\/api\/advertisements\/popups\/[^/]+\/shown$/.test(pathname)) {
         const popupId = pathname.split("/")[4];
         return await handlers.handleMarkPopupShown(authedCtx, popupId);
+      }
+
+      // ── Batch 2C / Phase 2C: Admin Advertisements Routes (17 routes, RBAC: ads.manage)
+      if (pathname === "/api/admin/advertisements" || pathname.startsWith("/api/admin/advertisements/")) {
+        const adminCheck = requirePermissionGate("ads.manage");
+        if (adminCheck) return adminCheck;
+
+        if (method === "GET" && pathname === "/api/admin/advertisements/channels") {
+          return await adminCommerceAdsHandlers.handleAdminListAdChannels(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/advertisements/channels") {
+          return await adminCommerceAdsHandlers.handleAdminCreateAdChannel(authedCtx);
+        }
+        if (method === "POST" && /^\/api\/admin\/advertisements\/channels\/[^/]+\/status$/.test(pathname)) {
+          const channelId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminSetAdChannelStatus(authedCtx, channelId);
+        }
+        if (method === "PUT" && /^\/api\/admin\/advertisements\/channels\/[^/]+$/.test(pathname)) {
+          const channelId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminUpdateAdChannel(authedCtx, channelId);
+        }
+        if (method === "DELETE" && /^\/api\/admin\/advertisements\/channels\/[^/]+$/.test(pathname)) {
+          const channelId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminDeleteAdChannel(authedCtx, channelId);
+        }
+
+        if (method === "GET" && pathname === "/api/admin/advertisements/popups") {
+          return await adminCommerceAdsHandlers.handleAdminListAdPopups(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/advertisements/popups") {
+          return await adminCommerceAdsHandlers.handleAdminCreateAdPopup(authedCtx);
+        }
+        if (method === "POST" && /^\/api\/admin\/advertisements\/popups\/[^/]+\/status$/.test(pathname)) {
+          const popupId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminSetAdPopupStatus(authedCtx, popupId);
+        }
+        if (method === "PUT" && /^\/api\/admin\/advertisements\/popups\/[^/]+$/.test(pathname)) {
+          const popupId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminUpdateAdPopup(authedCtx, popupId);
+        }
+        if (method === "DELETE" && /^\/api\/admin\/advertisements\/popups\/[^/]+$/.test(pathname)) {
+          const popupId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminDeleteAdPopup(authedCtx, popupId);
+        }
+
+        if (method === "GET" && pathname === "/api/admin/advertisements/messages") {
+          return await adminCommerceAdsHandlers.handleAdminListAdMessages(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/advertisements/messages") {
+          return await adminCommerceAdsHandlers.handleAdminCreateAdMessage(authedCtx);
+        }
+        if (method === "POST" && /^\/api\/admin\/advertisements\/messages\/[^/]+\/status$/.test(pathname)) {
+          const messageId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminSetAdMessageStatus(authedCtx, messageId);
+        }
+        if (method === "POST" && /^\/api\/admin\/advertisements\/messages\/[^/]+\/send$/.test(pathname)) {
+          const messageId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminSendAdMessage(authedCtx, messageId);
+        }
+        if (method === "PUT" && /^\/api\/admin\/advertisements\/messages\/[^/]+$/.test(pathname)) {
+          const messageId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminUpdateAdMessage(authedCtx, messageId);
+        }
+        if (method === "DELETE" && /^\/api\/admin\/advertisements\/messages\/[^/]+$/.test(pathname)) {
+          const messageId = pathname.split("/")[5];
+          return await adminCommerceAdsHandlers.handleAdminDeleteAdMessage(authedCtx, messageId);
+        }
+
+        if (method === "POST" && pathname === "/api/admin/advertisements/upload-image") {
+          return await adminCommerceAdsHandlers.handleAdminUploadAdImage(authedCtx);
+        }
       }
 
       // ── Notifications & Settings

@@ -87,6 +87,17 @@ export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
   Object.freeze({ pattern: /^\/api\/admin\/membership\/requirements\/[A-Za-z0-9_-]+\/activate$/, methods: Object.freeze(new Set(["POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/membership\/logs$/, methods: Object.freeze(new Set(["GET"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/membership\/logs\/export$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/channels$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/channels\/[A-Za-z0-9_-]{1,64}$/, methods: Object.freeze(new Set(["PUT", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/channels\/[A-Za-z0-9_-]{1,64}\/status$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/popups$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/popups\/[A-Za-z0-9_-]{1,64}$/, methods: Object.freeze(new Set(["PUT", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/popups\/[A-Za-z0-9_-]{1,64}\/status$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/messages$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/messages\/[A-Za-z0-9_-]{1,64}$/, methods: Object.freeze(new Set(["PUT", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/messages\/[A-Za-z0-9_-]{1,64}\/status$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/messages\/[A-Za-z0-9_-]{1,64}\/send$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/advertisements\/upload-image$/, methods: Object.freeze(new Set(["POST"])) }),
 ]);
 
 export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
@@ -347,9 +358,11 @@ export function validateRpcInputEnvelope(input) {
   }
   const fullUrl = queryParts.length > 0 ? `${pathname}?${queryParts.join("&")}` : pathname;
 
-  // Validate and bound request body size (256 KB default; 1 MB exclusively for campaign upload-image)
+  // Validate and bound request body size (256 KB default; 1 MB exclusively for campaign/advertisement upload-image)
   const effectiveMaxBodyBytes =
-    method === "POST" && pathname === "/api/admin/campaigns/upload-image"
+    method === "POST" &&
+    (pathname === "/api/admin/campaigns/upload-image" ||
+      pathname === "/api/admin/advertisements/upload-image")
       ? MAX_UPLOAD_IMAGE_RPC_BODY_BYTES
       : MAX_RPC_BODY_BYTES;
   let bodyRaw = "";

@@ -48,6 +48,52 @@ export const VALID_REWARD_PURCHASE_STATUSES = Object.freeze([
   "failed",
 ]);
 
+export const AD_ENTITY_ID_RE = /^[A-Za-z0-9_-]{3,64}$/;
+export function isValidAdEntityId(rawId) {
+  if (typeof rawId !== "string") return false;
+  const s = rawId.trim();
+  return AD_ENTITY_ID_RE.test(s);
+}
+
+export const VALID_AD_CAMPAIGN_STATUSES = Object.freeze(
+  new Set(["draft", "active", "paused", "archived"])
+);
+export const VALID_AD_DESTINATIONS = Object.freeze(
+  new Set(["mini_app", "miniapp", "telegram", "both"])
+);
+export const VALID_AD_AUDIENCES = Object.freeze(
+  new Set(["free", "premium", "all"])
+);
+export const ALLOWED_AD_UPLOAD_MIME_TYPES = Object.freeze(
+  new Set(["image/webp", "image/png", "image/jpeg", "image/gif", "image/avif"])
+);
+
+const AD_CHANNEL_USERNAME_RE = /^[A-Za-z0-9_]{5,64}$/;
+const AD_TELEGRAM_JOIN_URL_RE =
+  /^https:\/\/(?:t|telegram)\.me\/(?:joinchat\/[A-Za-z0-9_-]{3,128}|\+[A-Za-z0-9_-]{3,128}|[A-Za-z0-9_]{5,64}(?:\/\d+)?)$/i;
+const AD_ALLOWED_EXTERNAL_IMAGE_EXTS = Object.freeze([
+  ".webp",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".avif",
+]);
+const AD_DANGEROUS_TEXT_PATTERNS = Object.freeze([
+  /<\s*script/i,
+  /<\s*iframe/i,
+  /<\s*object/i,
+  /<\s*embed/i,
+  /javascript\s*:/i,
+  /vbscript\s*:/i,
+  /data\s*:\s*text\/html/i,
+  /\bon\w+\s*=/i,
+  /<\s*img[^>]+onerror/i,
+  /<\s*svg/i,
+  /<\s*a[^>]+href\s*=\s*["']?\s*javascript/i,
+]);
+const AD_MESSAGE_DELIVERY_COOLDOWN_SEC = 300; // 5 minutes
+
 const MIN_VPN_LINK_LENGTH = 10;
 const MAX_VPN_LINK_LENGTH = 2048;
 
@@ -74,6 +120,7 @@ const MAX_SEARCH = 100;
 const MAX_IMAGE_URL = 1024;
 const MAX_REGISTRATION_URL = 2048;
 const MAX_WEBP_IMAGE_BYTES = 500 * 1024; // 512,000 bytes (500 KB)
+const MAX_IMAGE_BINARY_BYTES = MAX_WEBP_IMAGE_BYTES;
 
 // Strict ISO-8601 with mandatory timezone (Z or ±HH:MM)
 const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -175,13 +222,16 @@ function isBlockedPrivateOrInternalHost(rawHost) {
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
     host.endsWith(".localdomain") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".test") ||
+    host.endsWith(".example") ||
     host === "metadata.google.internal" ||
     host === "host.docker.internal"
   ) {
     return true;
   }
   if (isIpv4OrNumericHost(host)) return true;
-  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(host)) {
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,}$/i.test(host)) {
     return true;
   }
   return false;
@@ -211,7 +261,12 @@ function parseHttpUrlParts(rawUrl, allowedSchemes) {
   }
   if (!host || isBlockedPrivateOrInternalHost(host)) return null;
 
-  return { normalized: s, scheme, host: host.toLowerCase() };
+  return {
+    normalized: s,
+    scheme,
+    host: host.toLowerCase(),
+    tail: match[3] || "",
+  };
 }
 
 export function isValidCampaignImageUrl(rawUrl) {
@@ -230,6 +285,56 @@ export function isValidCampaignRegistrationUrl(rawUrl) {
   return parseHttpUrlParts(s, new Set(["https", "http"])) !== null;
 }
 
+export function sanitizeAdPlainText(raw, maxLen = 500, { allowNewlines = false } = {}) {
+  if (raw === null || raw === undefined || typeof raw !== "string") return "";
+  let s = raw;
+  // Strip executable tag blocks and all remaining HTML tags
+  s = s.replace(/<(script|iframe|object|embed|style|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+  s = s.replace(/<[^>]*>/g, "");
+  for (const pat of AD_DANGEROUS_TEXT_PATTERNS) {
+    if (pat.test(s)) return "";
+  }
+  s = sanitizeSec08Text(s, { allowNewlines, maxLength: maxLen });
+  for (const pat of AD_DANGEROUS_TEXT_PATTERNS) {
+    if (pat.test(s)) return "";
+  }
+  return s;
+}
+
+export function isValidTelegramJoinUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  const s = rawUrl.trim();
+  if (!s || s.length > 500) return false;
+  if (/[\u0000-\u001F\u007F\s\\]/.test(s)) return false;
+  if (s.includes("..")) return false;
+  return AD_TELEGRAM_JOIN_URL_RE.test(s);
+}
+
+export function isValidAdButtonUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  const s = rawUrl.trim();
+  if (!s || s.length > 500) return false;
+  return parseHttpUrlParts(s, new Set(["https", "http"])) !== null;
+}
+
+export function isValidAdImageUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  const s = rawUrl.trim();
+  if (!s || s.length > MAX_IMAGE_URL) return false;
+  if (/[\u0000-\u001F\u007F\s\\]/.test(s)) return false;
+  if (INTERNAL_AD_IMAGE_URL_RE.test(s)) return true;
+  const parsed = parseHttpUrlParts(s, new Set(["https"]));
+  if (!parsed) return false;
+  const pathOnly = parsed.tail.split(/[?#]/)[0].toLowerCase();
+  if (!pathOnly) return false;
+  const lastSlash = pathOnly.lastIndexOf("/");
+  const lastSegment = lastSlash >= 0 ? pathOnly.slice(lastSlash + 1) : pathOnly;
+  const lastDot = lastSegment.lastIndexOf(".");
+  if (lastDot === -1) return false;
+  const ext = lastSegment.slice(lastDot);
+  return AD_ALLOWED_EXTERNAL_IMAGE_EXTS.includes(ext);
+}
+
 function verifyWebpMagicBytes(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 12) return false;
   // "RIFF" (0..3) and "WEBP" (8..11)
@@ -243,6 +348,54 @@ function verifyWebpMagicBytes(bytes) {
     bytes[10] === 0x42 &&
     bytes[11] === 0x50
   );
+}
+
+export function verifyAdImageMagicBytes(mime, bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 12) return false;
+  const ct = String(mime || "").trim().toLowerCase();
+  if (ct === "image/webp") {
+    return verifyWebpMagicBytes(bytes);
+  }
+  if (ct === "image/png") {
+    return (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (ct === "image/jpeg") {
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (ct === "image/gif") {
+    return (
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61
+    );
+  }
+  if (ct === "image/avif") {
+    const isFtyp =
+      bytes[4] === 0x66 &&
+      bytes[5] === 0x74 &&
+      bytes[6] === 0x79 &&
+      bytes[7] === 0x70;
+    if (!isFtyp) return false;
+    const majorBrand =
+      String.fromCharCode(bytes[8]) +
+      String.fromCharCode(bytes[9]) +
+      String.fromCharCode(bytes[10]) +
+      String.fromCharCode(bytes[11]);
+    return majorBrand === "avif" || majorBrand === "avis" || majorBrand === "mif1";
+  }
+  return false;
 }
 
 function generateSafeRandomId(prefixStr, nowSec) {
@@ -309,6 +462,7 @@ export function createAdminCommerceAdsHandlers({
   privilegedGateway,
   apiClient = null,
   prefix = "",
+  webAppUrl = "https://app8755978320.tgcloud.ai",
   nowMs = null,
 }) {
   void privilegedGateway;
@@ -321,6 +475,22 @@ export function createAdminCommerceAdsHandlers({
 
   function invalidIdResponse(ctx) {
     return ctx.json({ status: "error", code: "INVALID_CAMPAIGN_ID", message: "Invalid campaign id" }, 400);
+  }
+
+  function safeParseBody(ctx) {
+    if (!ctx) return null;
+    if (ctx.body && typeof ctx.body === "object" && !Array.isArray(ctx.body)) {
+      return ctx.body;
+    }
+    if (typeof ctx.bodyRaw === "string" && ctx.bodyRaw.trim()) {
+      try {
+        const parsed = JSON.parse(ctx.bodyRaw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 
   async function recordCampaignAuditLog(ctx, { action, targetId, details, nowSec }) {
@@ -2005,6 +2175,2177 @@ export function createAdminCommerceAdsHandlers({
           balance: refundRes.balance,
         },
       });
+    },
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Batch 2C / Phase 2C — Admin Advertisements (17 Endpoints)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    // 1. GET /api/admin/advertisements/channels
+    async handleAdminListAdChannels(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminListAdChannels");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const rows = await ctx.db.all(
+        `SELECT ch.id, ch.campaign_id, ch.channel_username, ch.channel_title,
+                ch.join_url, ch.display_order, ch.is_active,
+                ch.created_at, ch.updated_at,
+                c.status AS campaign_status, c.title AS campaign_title,
+                c.sort_order AS campaign_sort_order
+         FROM ${p}ad_channels ch
+         LEFT JOIN ${p}ad_campaigns c ON c.id = ch.campaign_id
+         ORDER BY ch.display_order ASC, ch.created_at DESC`
+      );
+
+      const channels = (rows || []).map((row) => ({
+        id: String(row.id),
+        campaign_id: String(row.campaign_id),
+        channel_username: row.channel_username || "",
+        channel_title: row.channel_title || "",
+        join_url: row.join_url || "",
+        display_order: Number(row.display_order || 0),
+        is_required: true,
+        is_active: Boolean(row.is_active),
+        status: row.campaign_status || "draft",
+        campaign_status: row.campaign_status || "draft",
+        campaign_title: row.campaign_title || row.channel_title || "",
+        created_at: Number(row.created_at || 0),
+        updated_at: Number(row.updated_at || 0),
+      }));
+
+      return ctx.json({ status: "success", channels });
+    },
+
+    // 2. POST /api/admin/advertisements/channels
+    async handleAdminCreateAdChannel(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminCreateAdChannel");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const rawUsername = String(body.channel_username || "").trim().replace(/^@/, "");
+      const channelTitle = sanitizeAdPlainText(body.channel_title, 200);
+      const joinUrl = String(body.join_url || "").trim();
+      const displayOrder = Math.max(0, Math.min(9999, parseInt(body.display_order, 10) || 0));
+      const isRequired = body.is_required !== false;
+      const isActive = body.is_active !== false;
+      const status = VALID_AD_CAMPAIGN_STATUSES.has(body.status) ? body.status : "active";
+
+      if (!rawUsername || !AD_CHANNEL_USERNAME_RE.test(rawUsername)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_CHANNEL_USERNAME",
+            message: "Invalid channel username (5-64 alphanumeric characters or underscores)",
+          },
+          422
+        );
+      }
+      if (!channelTitle) {
+        return ctx.json(
+          { status: "error", code: "CHANNEL_TITLE_REQUIRED", message: "Channel title is required" },
+          422
+        );
+      }
+      if (!joinUrl || !isValidTelegramJoinUrl(joinUrl)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_JOIN_URL",
+            message: "Valid Telegram join URL required (https://t.me/...)",
+          },
+          422
+        );
+      }
+
+      if (isActive) {
+        const dup = await ctx.db.get(
+          `SELECT id FROM ${p}ad_channels
+           WHERE lower(channel_username) = lower(:username) AND is_active = 1
+           LIMIT 1`,
+          { ":username": rawUsername }
+        );
+        if (dup) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "CHANNEL_ALREADY_EXISTS",
+              message: "An active channel with this username already exists",
+            },
+            409
+          );
+        }
+      }
+
+      const nowSec = resolveNowSec(ctx);
+      const campaignId = generateSafeRandomId("adc_", nowSec);
+      const channelId = generateSafeRandomId("adch_", nowSec);
+      const createdBy = sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown";
+
+      await ctx.db.run(
+        `INSERT INTO ${p}ad_campaigns (id, type, title, status, sort_order, created_at, updated_at)
+         VALUES (:id, 'channel_join', :title, :status, :sort_order, :now, :now)`,
+        {
+          ":id": campaignId,
+          ":title": channelTitle,
+          ":status": status,
+          ":sort_order": displayOrder,
+          ":now": nowSec,
+        }
+      );
+
+      try {
+        await ctx.db.run(
+          `INSERT INTO ${p}ad_channels (id, campaign_id, channel_username, channel_title, join_url, display_order, is_active, created_at, updated_at)
+           VALUES (:id, :campaign_id, :channel_username, :channel_title, :join_url, :display_order, :is_active, :now, :now)`,
+          {
+            ":id": channelId,
+            ":campaign_id": campaignId,
+            ":channel_username": rawUsername,
+            ":channel_title": channelTitle,
+            ":join_url": joinUrl,
+            ":display_order": displayOrder,
+            ":is_active": isActive ? 1 : 0,
+            ":now": nowSec,
+          }
+        );
+      } catch (err) {
+        await ctx.db.run(`DELETE FROM ${p}ad_campaigns WHERE id = :id`, { ":id": campaignId }).catch(() => {});
+        const msg = String(err?.message || "");
+        if (msg.includes("UNIQUE") || msg.includes("uq_ad_channels_username")) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "CHANNEL_ALREADY_EXISTS",
+              message: "An active channel with this username already exists",
+            },
+            409
+          );
+        }
+        throw err;
+      }
+
+      const row = await ctx.db.get(
+        `SELECT ch.id, ch.campaign_id, ch.channel_username, ch.channel_title,
+                ch.join_url, ch.display_order, ch.is_active,
+                ch.created_at, ch.updated_at,
+                c.status AS campaign_status, c.title AS campaign_title
+         FROM ${p}ad_channels ch
+         LEFT JOIN ${p}ad_campaigns c ON c.id = ch.campaign_id
+         WHERE ch.id = :id
+         LIMIT 1`,
+        { ":id": channelId }
+      );
+
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": createdBy,
+          ":action": "ad_channel.create",
+          ":target_type": "ad_channel",
+          ":target_id": channelId,
+          ":details": JSON.stringify({
+            channel_id: channelId,
+            campaign_id: campaignId,
+            channel_username: rawUsername,
+            status,
+            is_active: isActive,
+          }),
+          ":ip": extractClientIp(ctx?.headers),
+          ":created_at": nowSec,
+        }
+      );
+
+      return ctx.json(
+        {
+          status: "success",
+          channel: row
+            ? {
+                id: String(row.id),
+                campaign_id: String(row.campaign_id),
+                channel_username: row.channel_username || "",
+                channel_title: row.channel_title || "",
+                join_url: row.join_url || "",
+                display_order: Number(row.display_order || 0),
+                is_required: Boolean(isRequired),
+                is_active: Boolean(row.is_active),
+                status: row.campaign_status || status,
+                campaign_status: row.campaign_status || status,
+                campaign_title: row.campaign_title || channelTitle,
+                created_at: Number(row.created_at || nowSec),
+                updated_at: Number(row.updated_at || nowSec),
+              }
+            : null,
+        },
+        201
+      );
+    },
+
+    // 3. PUT /api/admin/advertisements/channels/:id
+    async handleAdminUpdateAdChannel(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminUpdateAdChannel");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid channel ID" }, 400);
+      }
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT ch.id, ch.campaign_id, ch.channel_username, ch.channel_title,
+                ch.join_url, ch.display_order, ch.is_active,
+                c.status AS campaign_status
+         FROM ${p}ad_channels ch
+         LEFT JOIN ${p}ad_campaigns c ON c.id = ch.campaign_id
+         WHERE ch.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad channel not found" }, 404);
+      }
+
+      let nextUsername = existing.channel_username;
+      if (body.channel_username !== undefined) {
+        const rawUsername = String(body.channel_username || "").trim().replace(/^@/, "");
+        if (!rawUsername || !AD_CHANNEL_USERNAME_RE.test(rawUsername)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_CHANNEL_USERNAME",
+              message: "Invalid channel username",
+            },
+            422
+          );
+        }
+        nextUsername = rawUsername;
+      }
+
+      let nextTitle = existing.channel_title;
+      if (body.channel_title !== undefined) {
+        const sanitizedTitle = sanitizeAdPlainText(body.channel_title, 200);
+        if (!sanitizedTitle) {
+          return ctx.json(
+            { status: "error", code: "CHANNEL_TITLE_REQUIRED", message: "Channel title cannot be empty" },
+            422
+          );
+        }
+        nextTitle = sanitizedTitle;
+      }
+
+      let nextJoinUrl = existing.join_url;
+      if (body.join_url !== undefined) {
+        const joinUrl = String(body.join_url || "").trim();
+        if (!joinUrl || !isValidTelegramJoinUrl(joinUrl)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_JOIN_URL",
+              message: "Valid Telegram join URL required (https://t.me/...)",
+            },
+            422
+          );
+        }
+        nextJoinUrl = joinUrl;
+      }
+
+      const nextDisplayOrder =
+        body.display_order !== undefined
+          ? Math.max(0, Math.min(9999, parseInt(body.display_order, 10) || 0))
+          : Number(existing.display_order || 0);
+      const nextIsRequired =
+        body.is_required !== undefined ? Boolean(body.is_required) : true;
+      const nextIsActive =
+        body.is_active !== undefined ? Boolean(body.is_active) : Boolean(existing.is_active);
+
+      let nextStatus = existing.campaign_status || "active";
+      if (body.status !== undefined) {
+        if (!VALID_AD_CAMPAIGN_STATUSES.has(body.status)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_STATUS",
+              message: "Status must be one of: draft, active, paused, archived",
+            },
+            422
+          );
+        }
+        nextStatus = body.status;
+      }
+
+      if (nextIsActive) {
+        const dup = await ctx.db.get(
+          `SELECT id FROM ${p}ad_channels
+           WHERE lower(channel_username) = lower(:username)
+             AND is_active = 1
+             AND id != :id
+           LIMIT 1`,
+          { ":username": nextUsername, ":id": id }
+        );
+        if (dup) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "CHANNEL_ALREADY_EXISTS",
+              message: "An active channel with this username already exists",
+            },
+            409
+          );
+        }
+      }
+
+      const nowSec = resolveNowSec(ctx);
+
+      try {
+        await ctx.db.run(
+          `UPDATE ${p}ad_channels
+           SET channel_username = :channel_username,
+               channel_title = :channel_title,
+               join_url = :join_url,
+               display_order = :display_order,
+               is_active = :is_active,
+               updated_at = :now
+           WHERE id = :id`,
+          {
+            ":channel_username": nextUsername,
+            ":channel_title": nextTitle,
+            ":join_url": nextJoinUrl,
+            ":display_order": nextDisplayOrder,
+            ":is_active": nextIsActive ? 1 : 0,
+            ":now": nowSec,
+            ":id": id,
+          }
+        );
+      } catch (err) {
+        const msg = String(err?.message || "");
+        if (msg.includes("UNIQUE") || msg.includes("uq_ad_channels_username")) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "CHANNEL_ALREADY_EXISTS",
+              message: "An active channel with this username already exists",
+            },
+            409
+          );
+        }
+        throw err;
+      }
+
+      await ctx.db.run(
+        `UPDATE ${p}ad_campaigns
+         SET title = :title, status = :status, sort_order = :sort_order, updated_at = :now
+         WHERE id = :campaign_id`,
+        {
+          ":title": nextTitle,
+          ":status": nextStatus,
+          ":sort_order": nextDisplayOrder,
+          ":now": nowSec,
+          ":campaign_id": existing.campaign_id,
+        }
+      );
+
+      const updated = await ctx.db.get(
+        `SELECT ch.id, ch.campaign_id, ch.channel_username, ch.channel_title,
+                ch.join_url, ch.display_order, ch.is_active,
+                ch.created_at, ch.updated_at,
+                c.status AS campaign_status, c.title AS campaign_title
+         FROM ${p}ad_channels ch
+         LEFT JOIN ${p}ad_campaigns c ON c.id = ch.campaign_id
+         WHERE ch.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+
+      return ctx.json({
+        status: "success",
+        channel: updated
+          ? {
+              id: String(updated.id),
+              campaign_id: String(updated.campaign_id),
+              channel_username: updated.channel_username || "",
+              channel_title: updated.channel_title || "",
+              join_url: updated.join_url || "",
+              display_order: Number(updated.display_order || 0),
+              is_required: nextIsRequired,
+              is_active: Boolean(updated.is_active),
+              status: updated.campaign_status || nextStatus,
+              campaign_status: updated.campaign_status || nextStatus,
+              campaign_title: updated.campaign_title || nextTitle,
+              created_at: Number(updated.created_at || 0),
+              updated_at: Number(updated.updated_at || nowSec),
+            }
+          : null,
+      });
+    },
+
+    // 4. DELETE /api/admin/advertisements/channels/:id
+    async handleAdminDeleteAdChannel(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminDeleteAdChannel");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid channel ID" }, 400);
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT id, campaign_id, channel_username FROM ${p}ad_channels WHERE id = :id LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad channel not found" }, 404);
+      }
+
+      await ctx.db.run(`DELETE FROM ${p}ad_channels WHERE id = :id`, { ":id": id });
+      await ctx.db.run(`DELETE FROM ${p}ad_campaigns WHERE id = :campaign_id`, {
+        ":campaign_id": existing.campaign_id,
+      });
+
+      const nowSec = resolveNowSec(ctx);
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown",
+          ":action": "ad_channel.delete",
+          ":target_type": "ad_channel",
+          ":target_id": id,
+          ":details": JSON.stringify({
+            channel_id: id,
+            campaign_id: existing.campaign_id,
+            channel_username: existing.channel_username,
+          }),
+          ":ip": extractClientIp(ctx?.headers),
+          ":created_at": nowSec,
+        }
+      );
+
+      return ctx.json({ status: "success", deleted: true });
+    },
+
+    // 5. POST /api/admin/advertisements/channels/:id/status
+    async handleAdminSetAdChannelStatus(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminSetAdChannelStatus");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid channel ID" }, 400);
+      }
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const status = body.status;
+      if (!VALID_AD_CAMPAIGN_STATUSES.has(status)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_STATUS",
+            message: "Status must be one of: draft, active, paused, archived",
+          },
+          422
+        );
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT id, campaign_id, channel_username, is_active FROM ${p}ad_channels WHERE id = :id LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad channel not found" }, 404);
+      }
+
+      const nowSec = resolveNowSec(ctx);
+
+      if (status === "active") {
+        const dup = await ctx.db.get(
+          `SELECT id FROM ${p}ad_channels
+           WHERE lower(channel_username) = lower(:username)
+             AND is_active = 1
+             AND id != :id
+           LIMIT 1`,
+          { ":username": existing.channel_username, ":id": id }
+        );
+        if (dup) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "CHANNEL_ALREADY_EXISTS",
+              message: "An active channel with this username already exists",
+            },
+            409
+          );
+        }
+        await ctx.db.run(
+          `UPDATE ${p}ad_channels SET is_active = 1, updated_at = :now WHERE id = :id`,
+          { ":now": nowSec, ":id": id }
+        );
+      }
+
+      await ctx.db.run(
+        `UPDATE ${p}ad_campaigns SET status = :status, updated_at = :now WHERE id = :campaign_id`,
+        { ":status": status, ":now": nowSec, ":campaign_id": existing.campaign_id }
+      );
+
+      const updated = await ctx.db.get(
+        `SELECT ch.id, ch.campaign_id, ch.channel_username, ch.channel_title,
+                ch.join_url, ch.display_order, ch.is_active,
+                ch.created_at, ch.updated_at,
+                c.status AS campaign_status, c.title AS campaign_title
+         FROM ${p}ad_channels ch
+         LEFT JOIN ${p}ad_campaigns c ON c.id = ch.campaign_id
+         WHERE ch.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+
+      return ctx.json({
+        status: "success",
+        channel: updated
+          ? {
+              id: String(updated.id),
+              campaign_id: String(updated.campaign_id),
+              channel_username: updated.channel_username || "",
+              channel_title: updated.channel_title || "",
+              join_url: updated.join_url || "",
+              display_order: Number(updated.display_order || 0),
+              is_required: true,
+              is_active: Boolean(updated.is_active),
+              status: updated.campaign_status || status,
+              campaign_status: updated.campaign_status || status,
+              campaign_title: updated.campaign_title || "",
+              created_at: Number(updated.created_at || 0),
+              updated_at: Number(updated.updated_at || nowSec),
+            }
+          : null,
+      });
+    },
+
+    // 6. GET /api/admin/advertisements/popups
+    async handleAdminListAdPopups(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminListAdPopups");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const rows = await ctx.db.all(
+        `SELECT p.id, p.campaign_id, p.title, p.body_text, p.image_url,
+                p.button_label, p.button_url, p.display_order, p.cooldown_seconds, p.is_active,
+                p.created_at, p.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_popups p
+         LEFT JOIN ${p}ad_campaigns c ON c.id = p.campaign_id
+         ORDER BY p.display_order ASC, p.created_at DESC`
+      );
+
+      const popups = (rows || []).map((row) => ({
+        id: String(row.id),
+        campaign_id: String(row.campaign_id),
+        title: row.title || "",
+        body_text: row.body_text || "",
+        description: row.body_text || "",
+        image_url: row.image_url || null,
+        button_label: row.button_label || "",
+        button_text: row.button_label || null,
+        button_url: row.button_url || null,
+        display_order: Number(row.display_order || 0),
+        cooldown_seconds: Number(row.cooldown_seconds ?? 86400),
+        target_audience: "all",
+        show_once: Number(row.cooldown_seconds ?? 86400) > 0,
+        is_active: Boolean(row.is_active),
+        status: row.campaign_status || "draft",
+        campaign_status: row.campaign_status || "draft",
+        created_at: Number(row.created_at || 0),
+        updated_at: Number(row.updated_at || 0),
+      }));
+
+      return ctx.json({ status: "success", popups });
+    },
+
+    // 7. POST /api/admin/advertisements/popups
+    async handleAdminCreateAdPopup(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminCreateAdPopup");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const title = sanitizeAdPlainText(body.title, 200);
+      const rawBodyText = body.body_text !== undefined ? body.body_text : body.description;
+      const bodyText = sanitizeAdPlainText(rawBodyText, 2000, { allowNewlines: true });
+      const imageUrl = body.image_url ? String(body.image_url).trim() : "";
+      const rawButtonLabel = body.button_label !== undefined ? body.button_label : body.button_text;
+      const buttonLabel =
+        rawButtonLabel !== undefined && rawButtonLabel !== null
+          ? sanitizeAdPlainText(rawButtonLabel, 100)
+          : "";
+      const buttonUrl = body.button_url ? String(body.button_url).trim() : "";
+      const displayOrder = Math.max(0, Math.min(9999, parseInt(body.display_order, 10) || 0));
+      const cooldownSeconds =
+        body.cooldown_seconds !== undefined
+          ? Math.max(0, Math.min(2592000, parseInt(body.cooldown_seconds, 10) || 0))
+          : body.show_once === false
+          ? 0
+          : 86400;
+      const isActive = body.is_active !== false;
+      const status = VALID_AD_CAMPAIGN_STATUSES.has(body.status) ? body.status : "draft";
+      const targetAudience = VALID_AD_AUDIENCES.has(body.target_audience) ? body.target_audience : "all";
+
+      if (!title) {
+        return ctx.json({ status: "error", code: "TITLE_REQUIRED", message: "Popup title is required" }, 422);
+      }
+      if (!bodyText) {
+        return ctx.json(
+          { status: "error", code: "DESCRIPTION_REQUIRED", message: "Popup body/description is required" },
+          422
+        );
+      }
+      if (imageUrl && !isValidAdImageUrl(imageUrl)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_IMAGE_URL",
+            message:
+              "Image URL must be an uploaded ad image path (/api/advertisements/image/<id>) or an HTTPS URL ending with .png, .jpg, .jpeg, .webp, .gif, or .avif",
+          },
+          422
+        );
+      }
+      if (buttonUrl && !isValidAdButtonUrl(buttonUrl)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_BUTTON_URL", message: "Button URL must use HTTP/HTTPS" },
+          422
+        );
+      }
+
+      const nowSec = resolveNowSec(ctx);
+      const campaignId = generateSafeRandomId("adc_", nowSec);
+      const popupId = generateSafeRandomId("adp_", nowSec);
+      const createdBy = sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown";
+
+      await ctx.db.run(
+        `INSERT INTO ${p}ad_campaigns (id, type, title, status, sort_order, created_at, updated_at)
+         VALUES (:id, 'popup', :title, :status, :sort_order, :now, :now)`,
+        {
+          ":id": campaignId,
+          ":title": title,
+          ":status": status,
+          ":sort_order": displayOrder,
+          ":now": nowSec,
+        }
+      );
+
+      await ctx.db.run(
+        `INSERT INTO ${p}ad_popups (id, campaign_id, title, body_text, button_label, button_url, image_url, display_order, is_active, cooldown_seconds, created_at, updated_at)
+         VALUES (:id, :campaign_id, :title, :body_text, :button_label, :button_url, :image_url, :display_order, :is_active, :cooldown_seconds, :now, :now)`,
+        {
+          ":id": popupId,
+          ":campaign_id": campaignId,
+          ":title": title,
+          ":body_text": bodyText,
+          ":button_label": buttonLabel,
+          ":button_url": buttonUrl,
+          ":image_url": imageUrl,
+          ":display_order": displayOrder,
+          ":is_active": isActive ? 1 : 0,
+          ":cooldown_seconds": cooldownSeconds,
+          ":now": nowSec,
+        }
+      );
+
+      const row = await ctx.db.get(
+        `SELECT p.id, p.campaign_id, p.title, p.body_text, p.image_url,
+                p.button_label, p.button_url, p.display_order, p.cooldown_seconds, p.is_active,
+                p.created_at, p.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_popups p
+         LEFT JOIN ${p}ad_campaigns c ON c.id = p.campaign_id
+         WHERE p.id = :id
+         LIMIT 1`,
+        { ":id": popupId }
+      );
+
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": createdBy,
+          ":action": "ad_popup.create",
+          ":target_type": "ad_popup",
+          ":target_id": popupId,
+          ":details": JSON.stringify({
+            popup_id: popupId,
+            campaign_id: campaignId,
+            status,
+            cooldown_seconds: cooldownSeconds,
+          }),
+          ":ip": extractClientIp(ctx?.headers),
+          ":created_at": nowSec,
+        }
+      );
+
+      return ctx.json(
+        {
+          status: "success",
+          popup: row
+            ? {
+                id: String(row.id),
+                campaign_id: String(row.campaign_id),
+                title: row.title || "",
+                body_text: row.body_text || "",
+                description: row.body_text || "",
+                image_url: row.image_url || null,
+                button_label: row.button_label || "",
+                button_text: row.button_label || null,
+                button_url: row.button_url || null,
+                display_order: Number(row.display_order || 0),
+                cooldown_seconds: Number(row.cooldown_seconds ?? cooldownSeconds),
+                target_audience: targetAudience,
+                show_once: Number(row.cooldown_seconds ?? cooldownSeconds) > 0,
+                is_active: Boolean(row.is_active),
+                status: row.campaign_status || status,
+                campaign_status: row.campaign_status || status,
+                created_at: Number(row.created_at || nowSec),
+                updated_at: Number(row.updated_at || nowSec),
+              }
+            : null,
+        },
+        201
+      );
+    },
+
+    // 8. PUT /api/admin/advertisements/popups/:id
+    async handleAdminUpdateAdPopup(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminUpdateAdPopup");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid popup ID" }, 400);
+      }
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT p.id, p.campaign_id, p.title, p.body_text, p.image_url,
+                p.button_label, p.button_url, p.display_order, p.cooldown_seconds, p.is_active,
+                c.status AS campaign_status
+         FROM ${p}ad_popups p
+         LEFT JOIN ${p}ad_campaigns c ON c.id = p.campaign_id
+         WHERE p.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad popup not found" }, 404);
+      }
+
+      let nextTitle = existing.title;
+      if (body.title !== undefined) {
+        const sanitized = sanitizeAdPlainText(body.title, 200);
+        if (!sanitized) {
+          return ctx.json({ status: "error", code: "TITLE_REQUIRED", message: "Popup title cannot be empty" }, 422);
+        }
+        nextTitle = sanitized;
+      }
+
+      let nextBodyText = existing.body_text;
+      const incomingBody = body.body_text !== undefined ? body.body_text : body.description;
+      if (incomingBody !== undefined) {
+        const sanitized = sanitizeAdPlainText(incomingBody, 2000, { allowNewlines: true });
+        if (!sanitized) {
+          return ctx.json(
+            { status: "error", code: "DESCRIPTION_REQUIRED", message: "Popup description cannot be empty" },
+            422
+          );
+        }
+        nextBodyText = sanitized;
+      }
+
+      let nextImageUrl = existing.image_url || "";
+      if (body.image_url !== undefined) {
+        const imageUrl = body.image_url ? String(body.image_url).trim() : "";
+        if (imageUrl && !isValidAdImageUrl(imageUrl)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_IMAGE_URL",
+              message:
+                "Image URL must be an uploaded ad image path (/api/advertisements/image/<id>) or an HTTPS URL ending with .png, .jpg, .jpeg, .webp, .gif, or .avif",
+            },
+            422
+          );
+        }
+        nextImageUrl = imageUrl;
+      }
+
+      let nextButtonLabel = existing.button_label || "";
+      const incomingBtnLabel = body.button_label !== undefined ? body.button_label : body.button_text;
+      if (incomingBtnLabel !== undefined) {
+        nextButtonLabel = incomingBtnLabel ? sanitizeAdPlainText(incomingBtnLabel, 100) : "";
+      }
+
+      let nextButtonUrl = existing.button_url || "";
+      if (body.button_url !== undefined) {
+        const buttonUrl = body.button_url ? String(body.button_url).trim() : "";
+        if (buttonUrl && !isValidAdButtonUrl(buttonUrl)) {
+          return ctx.json(
+            { status: "error", code: "INVALID_BUTTON_URL", message: "Button URL must use HTTP/HTTPS" },
+            422
+          );
+        }
+        nextButtonUrl = buttonUrl;
+      }
+
+      let nextTargetAudience = "all";
+      if (body.target_audience !== undefined) {
+        if (!VALID_AD_AUDIENCES.has(body.target_audience)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_AUDIENCE",
+              message: "Target audience must be one of: all, free, premium",
+            },
+            422
+          );
+        }
+        nextTargetAudience = body.target_audience;
+      }
+
+      const nextDisplayOrder =
+        body.display_order !== undefined
+          ? Math.max(0, Math.min(9999, parseInt(body.display_order, 10) || 0))
+          : Number(existing.display_order || 0);
+      const nextCooldownSeconds =
+        body.cooldown_seconds !== undefined
+          ? Math.max(0, Math.min(2592000, parseInt(body.cooldown_seconds, 10) || 0))
+          : body.show_once !== undefined
+          ? body.show_once
+            ? 86400
+            : 0
+          : Number(existing.cooldown_seconds ?? 86400);
+      const nextIsActive =
+        body.is_active !== undefined ? Boolean(body.is_active) : Boolean(existing.is_active);
+
+      let nextStatus = existing.campaign_status || "draft";
+      if (body.status !== undefined) {
+        if (!VALID_AD_CAMPAIGN_STATUSES.has(body.status)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_STATUS",
+              message: "Status must be one of: draft, active, paused, archived",
+            },
+            422
+          );
+        }
+        nextStatus = body.status;
+      }
+
+      const nowSec = resolveNowSec(ctx);
+
+      await ctx.db.run(
+        `UPDATE ${p}ad_popups
+         SET title = :title,
+             body_text = :body_text,
+             image_url = :image_url,
+             button_label = :button_label,
+             button_url = :button_url,
+             display_order = :display_order,
+             cooldown_seconds = :cooldown_seconds,
+             is_active = :is_active,
+             updated_at = :now
+         WHERE id = :id`,
+        {
+          ":title": nextTitle,
+          ":body_text": nextBodyText,
+          ":image_url": nextImageUrl,
+          ":button_label": nextButtonLabel,
+          ":button_url": nextButtonUrl,
+          ":display_order": nextDisplayOrder,
+          ":cooldown_seconds": nextCooldownSeconds,
+          ":is_active": nextIsActive ? 1 : 0,
+          ":now": nowSec,
+          ":id": id,
+        }
+      );
+
+      await ctx.db.run(
+        `UPDATE ${p}ad_campaigns
+         SET title = :title, status = :status, sort_order = :sort_order, updated_at = :now
+         WHERE id = :campaign_id`,
+        {
+          ":title": nextTitle,
+          ":status": nextStatus,
+          ":sort_order": nextDisplayOrder,
+          ":now": nowSec,
+          ":campaign_id": existing.campaign_id,
+        }
+      );
+
+      const updated = await ctx.db.get(
+        `SELECT p.id, p.campaign_id, p.title, p.body_text, p.image_url,
+                p.button_label, p.button_url, p.display_order, p.cooldown_seconds, p.is_active,
+                p.created_at, p.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_popups p
+         LEFT JOIN ${p}ad_campaigns c ON c.id = p.campaign_id
+         WHERE p.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+
+      return ctx.json({
+        status: "success",
+        popup: updated
+          ? {
+              id: String(updated.id),
+              campaign_id: String(updated.campaign_id),
+              title: updated.title || "",
+              body_text: updated.body_text || "",
+              description: updated.body_text || "",
+              image_url: updated.image_url || null,
+              button_label: updated.button_label || "",
+              button_text: updated.button_label || null,
+              button_url: updated.button_url || null,
+              display_order: Number(updated.display_order || 0),
+              cooldown_seconds: Number(updated.cooldown_seconds ?? nextCooldownSeconds),
+              target_audience: nextTargetAudience,
+              show_once: Number(updated.cooldown_seconds ?? nextCooldownSeconds) > 0,
+              is_active: Boolean(updated.is_active),
+              status: updated.campaign_status || nextStatus,
+              campaign_status: updated.campaign_status || nextStatus,
+              created_at: Number(updated.created_at || 0),
+              updated_at: Number(updated.updated_at || nowSec),
+            }
+          : null,
+      });
+    },
+
+    // 9. DELETE /api/admin/advertisements/popups/:id
+    async handleAdminDeleteAdPopup(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminDeleteAdPopup");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid popup ID" }, 400);
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT id, campaign_id, title FROM ${p}ad_popups WHERE id = :id LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad popup not found" }, 404);
+      }
+
+      await ctx.db.run(`DELETE FROM ${p}ad_popups WHERE id = :id`, { ":id": id });
+      await ctx.db.run(`DELETE FROM ${p}ad_campaigns WHERE id = :campaign_id`, {
+        ":campaign_id": existing.campaign_id,
+      });
+      await ctx.db.run(
+        `DELETE FROM ${p}app_content WHERE id LIKE :pattern`,
+        { ":pattern": `adp_shown:%:${id}` }
+      );
+
+      const nowSec = resolveNowSec(ctx);
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown",
+          ":action": "ad_popup.delete",
+          ":target_type": "ad_popup",
+          ":target_id": id,
+          ":details": JSON.stringify({
+            popup_id: id,
+            campaign_id: existing.campaign_id,
+            title: existing.title,
+          }),
+          ":ip": extractClientIp(ctx?.headers),
+          ":created_at": nowSec,
+        }
+      );
+
+      return ctx.json({ status: "success", deleted: true });
+    },
+
+    // 10. POST /api/admin/advertisements/popups/:id/status
+    async handleAdminSetAdPopupStatus(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminSetAdPopupStatus");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid popup ID" }, 400);
+      }
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const status = body.status;
+      if (!VALID_AD_CAMPAIGN_STATUSES.has(status)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_STATUS",
+            message: "Status must be one of: draft, active, paused, archived",
+          },
+          422
+        );
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT id, campaign_id FROM ${p}ad_popups WHERE id = :id LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad popup not found" }, 404);
+      }
+
+      const nowSec = resolveNowSec(ctx);
+
+      if (status === "active") {
+        await ctx.db.run(
+          `UPDATE ${p}ad_popups SET is_active = 1, updated_at = :now WHERE id = :id`,
+          { ":now": nowSec, ":id": id }
+        );
+      }
+
+      await ctx.db.run(
+        `UPDATE ${p}ad_campaigns SET status = :status, updated_at = :now WHERE id = :campaign_id`,
+        { ":status": status, ":now": nowSec, ":campaign_id": existing.campaign_id }
+      );
+
+      const updated = await ctx.db.get(
+        `SELECT p.id, p.campaign_id, p.title, p.body_text, p.image_url,
+                p.button_label, p.button_url, p.display_order, p.cooldown_seconds, p.is_active,
+                p.created_at, p.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_popups p
+         LEFT JOIN ${p}ad_campaigns c ON c.id = p.campaign_id
+         WHERE p.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+
+      return ctx.json({
+        status: "success",
+        popup: updated
+          ? {
+              id: String(updated.id),
+              campaign_id: String(updated.campaign_id),
+              title: updated.title || "",
+              body_text: updated.body_text || "",
+              description: updated.body_text || "",
+              image_url: updated.image_url || null,
+              button_label: updated.button_label || "",
+              button_text: updated.button_label || null,
+              button_url: updated.button_url || null,
+              display_order: Number(updated.display_order || 0),
+              cooldown_seconds: Number(updated.cooldown_seconds ?? 86400),
+              target_audience: "all",
+              show_once: Number(updated.cooldown_seconds ?? 86400) > 0,
+              is_active: Boolean(updated.is_active),
+              status: updated.campaign_status || status,
+              campaign_status: updated.campaign_status || status,
+              created_at: Number(updated.created_at || 0),
+              updated_at: Number(updated.updated_at || nowSec),
+            }
+          : null,
+      });
+    },
+
+    // 11. GET /api/admin/advertisements/messages
+    async handleAdminListAdMessages(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminListAdMessages");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const rows = await ctx.db.all(
+        `SELECT m.id, m.campaign_id, m.title, m.body_text, m.image_url,
+                m.button_label, m.button_url, m.destinations, m.target_audience, m.is_active,
+                m.last_processed_at, m.broadcast_id, m.created_at, m.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_messages m
+         LEFT JOIN ${p}ad_campaigns c ON c.id = m.campaign_id
+         ORDER BY m.created_at DESC`
+      );
+
+      const messages = (rows || []).map((row) => ({
+        id: String(row.id),
+        campaign_id: String(row.campaign_id),
+        title: row.title || "",
+        body_text: row.body_text || "",
+        image_url: row.image_url || null,
+        button_label: row.button_label || "",
+        button_text: row.button_label || null,
+        button_url: row.button_url || null,
+        destinations: row.destinations || "both",
+        target_audience: row.target_audience || "all",
+        is_active: Boolean(row.is_active),
+        last_processed_at: row.last_processed_at ?? null,
+        broadcast_id: row.broadcast_id ?? null,
+        status: row.campaign_status || "draft",
+        campaign_status: row.campaign_status || "draft",
+        created_at: Number(row.created_at || 0),
+        updated_at: Number(row.updated_at || 0),
+      }));
+
+      return ctx.json({ status: "success", messages });
+    },
+
+    // 12. POST /api/admin/advertisements/messages
+    async handleAdminCreateAdMessage(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminCreateAdMessage");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const title = sanitizeAdPlainText(body.title, 200);
+      const bodyText = sanitizeAdPlainText(body.body_text, 4000, { allowNewlines: true });
+      const imageUrl = body.image_url ? String(body.image_url).trim() : "";
+      const rawButtonLabel = body.button_label !== undefined ? body.button_label : body.button_text;
+      const buttonLabel =
+        rawButtonLabel !== undefined && rawButtonLabel !== null
+          ? sanitizeAdPlainText(rawButtonLabel, 100)
+          : "";
+      const buttonUrl = body.button_url ? String(body.button_url).trim() : "";
+      const rawDest = body.destinations === "miniapp" ? "mini_app" : body.destinations;
+      const destinations = VALID_AD_DESTINATIONS.has(rawDest) ? rawDest : "both";
+      const targetAudience = VALID_AD_AUDIENCES.has(body.target_audience) ? body.target_audience : "all";
+      const isActive = body.is_active !== false;
+      const status = VALID_AD_CAMPAIGN_STATUSES.has(body.status) ? body.status : "draft";
+
+      if (!title) {
+        return ctx.json({ status: "error", code: "TITLE_REQUIRED", message: "Message title is required" }, 422);
+      }
+      if (!bodyText) {
+        return ctx.json({ status: "error", code: "BODY_REQUIRED", message: "Message body is required" }, 422);
+      }
+      if (imageUrl && !isValidAdImageUrl(imageUrl)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_IMAGE_URL",
+            message:
+              "Image URL must be an uploaded ad image path (/api/advertisements/image/<id>) or an HTTPS URL ending with .png, .jpg, .jpeg, .webp, .gif, or .avif",
+          },
+          422
+        );
+      }
+      if (buttonUrl && !isValidAdButtonUrl(buttonUrl)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_BUTTON_URL", message: "Button URL must use HTTP/HTTPS" },
+          422
+        );
+      }
+
+      const nowSec = resolveNowSec(ctx);
+      const campaignId = generateSafeRandomId("adc_", nowSec);
+      const messageId = generateSafeRandomId("adm_", nowSec);
+      const createdBy = sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown";
+
+      await ctx.db.run(
+        `INSERT INTO ${p}ad_campaigns (id, type, title, status, sort_order, created_at, updated_at)
+         VALUES (:id, 'message', :title, :status, 0, :now, :now)`,
+        {
+          ":id": campaignId,
+          ":title": title,
+          ":status": status,
+          ":now": nowSec,
+        }
+      );
+
+      await ctx.db.run(
+        `INSERT INTO ${p}ad_messages (id, campaign_id, title, body_text, button_label, button_url, image_url, destinations, target_audience, is_active, created_at, updated_at)
+         VALUES (:id, :campaign_id, :title, :body_text, :button_label, :button_url, :image_url, :destinations, :target_audience, :is_active, :now, :now)`,
+        {
+          ":id": messageId,
+          ":campaign_id": campaignId,
+          ":title": title,
+          ":body_text": bodyText,
+          ":button_label": buttonLabel,
+          ":button_url": buttonUrl,
+          ":image_url": imageUrl,
+          ":destinations": destinations,
+          ":target_audience": targetAudience,
+          ":is_active": isActive ? 1 : 0,
+          ":now": nowSec,
+        }
+      );
+
+      const row = await ctx.db.get(
+        `SELECT m.id, m.campaign_id, m.title, m.body_text, m.image_url,
+                m.button_label, m.button_url, m.destinations, m.target_audience, m.is_active,
+                m.last_processed_at, m.broadcast_id, m.created_at, m.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_messages m
+         LEFT JOIN ${p}ad_campaigns c ON c.id = m.campaign_id
+         WHERE m.id = :id
+         LIMIT 1`,
+        { ":id": messageId }
+      );
+
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": createdBy,
+          ":action": "ad_message.create",
+          ":target_type": "ad_message",
+          ":target_id": messageId,
+          ":details": JSON.stringify({
+            message_id: messageId,
+            campaign_id: campaignId,
+            status,
+            destinations,
+            target_audience: targetAudience,
+          }),
+          ":ip": extractClientIp(ctx?.headers),
+          ":created_at": nowSec,
+        }
+      );
+
+      return ctx.json(
+        {
+          status: "success",
+          message: row
+            ? {
+                id: String(row.id),
+                campaign_id: String(row.campaign_id),
+                title: row.title || "",
+                body_text: row.body_text || "",
+                image_url: row.image_url || null,
+                button_label: row.button_label || "",
+                button_text: row.button_label || null,
+                button_url: row.button_url || null,
+                destinations: row.destinations || destinations,
+                target_audience: row.target_audience || targetAudience,
+                is_active: Boolean(row.is_active),
+                last_processed_at: row.last_processed_at ?? null,
+                broadcast_id: row.broadcast_id ?? null,
+                status: row.campaign_status || status,
+                campaign_status: row.campaign_status || status,
+                created_at: Number(row.created_at || nowSec),
+                updated_at: Number(row.updated_at || nowSec),
+              }
+            : null,
+        },
+        201
+      );
+    },
+
+    // 13. PUT /api/admin/advertisements/messages/:id
+    async handleAdminUpdateAdMessage(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminUpdateAdMessage");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid message ID" }, 400);
+      }
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT m.id, m.campaign_id, m.title, m.body_text, m.image_url,
+                m.button_label, m.button_url, m.destinations, m.target_audience, m.is_active,
+                c.status AS campaign_status
+         FROM ${p}ad_messages m
+         LEFT JOIN ${p}ad_campaigns c ON c.id = m.campaign_id
+         WHERE m.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad message not found" }, 404);
+      }
+
+      let nextTitle = existing.title;
+      if (body.title !== undefined) {
+        const sanitized = sanitizeAdPlainText(body.title, 200);
+        if (!sanitized) {
+          return ctx.json(
+            { status: "error", code: "TITLE_REQUIRED", message: "Message title cannot be empty" },
+            422
+          );
+        }
+        nextTitle = sanitized;
+      }
+
+      let nextBodyText = existing.body_text;
+      if (body.body_text !== undefined) {
+        const sanitized = sanitizeAdPlainText(body.body_text, 4000, { allowNewlines: true });
+        if (!sanitized) {
+          return ctx.json(
+            { status: "error", code: "BODY_REQUIRED", message: "Message body cannot be empty" },
+            422
+          );
+        }
+        nextBodyText = sanitized;
+      }
+
+      let nextImageUrl = existing.image_url || "";
+      if (body.image_url !== undefined) {
+        const imageUrl = body.image_url ? String(body.image_url).trim() : "";
+        if (imageUrl && !isValidAdImageUrl(imageUrl)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_IMAGE_URL",
+              message:
+                "Image URL must be an uploaded ad image path (/api/advertisements/image/<id>) or an HTTPS URL ending with .png, .jpg, .jpeg, .webp, .gif, or .avif",
+            },
+            422
+          );
+        }
+        nextImageUrl = imageUrl;
+      }
+
+      let nextButtonLabel = existing.button_label || "";
+      const incomingBtnLabel = body.button_label !== undefined ? body.button_label : body.button_text;
+      if (incomingBtnLabel !== undefined) {
+        nextButtonLabel = incomingBtnLabel ? sanitizeAdPlainText(incomingBtnLabel, 100) : "";
+      }
+
+      let nextButtonUrl = existing.button_url || "";
+      if (body.button_url !== undefined) {
+        const buttonUrl = body.button_url ? String(body.button_url).trim() : "";
+        if (buttonUrl && !isValidAdButtonUrl(buttonUrl)) {
+          return ctx.json(
+            { status: "error", code: "INVALID_BUTTON_URL", message: "Button URL must use HTTP/HTTPS" },
+            422
+          );
+        }
+        nextButtonUrl = buttonUrl;
+      }
+
+      let nextDestinations = existing.destinations || "both";
+      if (body.destinations !== undefined) {
+        const mappedDest = body.destinations === "miniapp" ? "mini_app" : body.destinations;
+        if (!VALID_AD_DESTINATIONS.has(mappedDest)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_DESTINATIONS",
+              message: "Destinations must be one of: telegram, mini_app, both",
+            },
+            422
+          );
+        }
+        nextDestinations = mappedDest;
+      }
+
+      let nextTargetAudience = existing.target_audience || "all";
+      if (body.target_audience !== undefined) {
+        if (!VALID_AD_AUDIENCES.has(body.target_audience)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_AUDIENCE",
+              message: "Target audience must be one of: all, free, premium",
+            },
+            422
+          );
+        }
+        nextTargetAudience = body.target_audience;
+      }
+
+      const nextIsActive =
+        body.is_active !== undefined ? Boolean(body.is_active) : Boolean(existing.is_active);
+
+      let nextStatus = existing.campaign_status || "draft";
+      if (body.status !== undefined) {
+        if (!VALID_AD_CAMPAIGN_STATUSES.has(body.status)) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "INVALID_STATUS",
+              message: "Status must be one of: draft, active, paused, archived",
+            },
+            422
+          );
+        }
+        nextStatus = body.status;
+      }
+
+      const nowSec = resolveNowSec(ctx);
+
+      await ctx.db.run(
+        `UPDATE ${p}ad_messages
+         SET title = :title,
+             body_text = :body_text,
+             image_url = :image_url,
+             button_label = :button_label,
+             button_url = :button_url,
+             destinations = :destinations,
+             target_audience = :target_audience,
+             is_active = :is_active,
+             updated_at = :now
+         WHERE id = :id`,
+        {
+          ":title": nextTitle,
+          ":body_text": nextBodyText,
+          ":image_url": nextImageUrl,
+          ":button_label": nextButtonLabel,
+          ":button_url": nextButtonUrl,
+          ":destinations": nextDestinations,
+          ":target_audience": nextTargetAudience,
+          ":is_active": nextIsActive ? 1 : 0,
+          ":now": nowSec,
+          ":id": id,
+        }
+      );
+
+      await ctx.db.run(
+        `UPDATE ${p}ad_campaigns
+         SET title = :title, status = :status, updated_at = :now
+         WHERE id = :campaign_id`,
+        {
+          ":title": nextTitle,
+          ":status": nextStatus,
+          ":now": nowSec,
+          ":campaign_id": existing.campaign_id,
+        }
+      );
+
+      const updated = await ctx.db.get(
+        `SELECT m.id, m.campaign_id, m.title, m.body_text, m.image_url,
+                m.button_label, m.button_url, m.destinations, m.target_audience, m.is_active,
+                m.last_processed_at, m.broadcast_id, m.created_at, m.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_messages m
+         LEFT JOIN ${p}ad_campaigns c ON c.id = m.campaign_id
+         WHERE m.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+
+      return ctx.json({
+        status: "success",
+        message: updated
+          ? {
+              id: String(updated.id),
+              campaign_id: String(updated.campaign_id),
+              title: updated.title || "",
+              body_text: updated.body_text || "",
+              image_url: updated.image_url || null,
+              button_label: updated.button_label || "",
+              button_text: updated.button_label || null,
+              button_url: updated.button_url || null,
+              destinations: updated.destinations || nextDestinations,
+              target_audience: updated.target_audience || nextTargetAudience,
+              is_active: Boolean(updated.is_active),
+              last_processed_at: updated.last_processed_at ?? null,
+              broadcast_id: updated.broadcast_id ?? null,
+              status: updated.campaign_status || nextStatus,
+              campaign_status: updated.campaign_status || nextStatus,
+              created_at: Number(updated.created_at || 0),
+              updated_at: Number(updated.updated_at || nowSec),
+            }
+          : null,
+      });
+    },
+
+    // 14. DELETE /api/admin/advertisements/messages/:id
+    async handleAdminDeleteAdMessage(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminDeleteAdMessage");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid message ID" }, 400);
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT id, campaign_id, title FROM ${p}ad_messages WHERE id = :id LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad message not found" }, 404);
+      }
+
+      await ctx.db.run(`DELETE FROM ${p}ad_messages WHERE id = :id`, { ":id": id });
+      await ctx.db.run(`DELETE FROM ${p}ad_campaigns WHERE id = :campaign_id`, {
+        ":campaign_id": existing.campaign_id,
+      });
+
+      const nowSec = resolveNowSec(ctx);
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown",
+          ":action": "ad_message.delete",
+          ":target_type": "ad_message",
+          ":target_id": id,
+          ":details": JSON.stringify({
+            message_id: id,
+            campaign_id: existing.campaign_id,
+            title: existing.title,
+          }),
+          ":ip": extractClientIp(ctx?.headers),
+          ":created_at": nowSec,
+        }
+      );
+
+      return ctx.json({ status: "success", deleted: true });
+    },
+
+    // 15. POST /api/admin/advertisements/messages/:id/status
+    async handleAdminSetAdMessageStatus(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminSetAdMessageStatus");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid message ID" }, 400);
+      }
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const status = body.status;
+      if (!VALID_AD_CAMPAIGN_STATUSES.has(status)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_STATUS",
+            message: "Status must be one of: draft, active, paused, archived",
+          },
+          422
+        );
+      }
+
+      const existing = await ctx.db.get(
+        `SELECT id, campaign_id FROM ${p}ad_messages WHERE id = :id LIMIT 1`,
+        { ":id": id }
+      );
+      if (!existing) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad message not found" }, 404);
+      }
+
+      const nowSec = resolveNowSec(ctx);
+
+      if (status === "active") {
+        await ctx.db.run(
+          `UPDATE ${p}ad_messages SET is_active = 1, updated_at = :now WHERE id = :id`,
+          { ":now": nowSec, ":id": id }
+        );
+      }
+
+      await ctx.db.run(
+        `UPDATE ${p}ad_campaigns SET status = :status, updated_at = :now WHERE id = :campaign_id`,
+        { ":status": status, ":now": nowSec, ":campaign_id": existing.campaign_id }
+      );
+
+      const updated = await ctx.db.get(
+        `SELECT m.id, m.campaign_id, m.title, m.body_text, m.image_url,
+                m.button_label, m.button_url, m.destinations, m.target_audience, m.is_active,
+                m.last_processed_at, m.broadcast_id, m.created_at, m.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_messages m
+         LEFT JOIN ${p}ad_campaigns c ON c.id = m.campaign_id
+         WHERE m.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+
+      return ctx.json({
+        status: "success",
+        message: updated
+          ? {
+              id: String(updated.id),
+              campaign_id: String(updated.campaign_id),
+              title: updated.title || "",
+              body_text: updated.body_text || "",
+              image_url: updated.image_url || null,
+              button_label: updated.button_label || "",
+              button_text: updated.button_label || null,
+              button_url: updated.button_url || null,
+              destinations: updated.destinations || "both",
+              target_audience: updated.target_audience || "all",
+              is_active: Boolean(updated.is_active),
+              last_processed_at: updated.last_processed_at ?? null,
+              broadcast_id: updated.broadcast_id ?? null,
+              status: updated.campaign_status || status,
+              campaign_status: updated.campaign_status || status,
+              created_at: Number(updated.created_at || 0),
+              updated_at: Number(updated.updated_at || nowSec),
+            }
+          : null,
+      });
+    },
+
+    // 16. POST /api/admin/advertisements/messages/:id/send
+    async handleAdminSendAdMessage(ctx, rawId) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminSendAdMessage");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const id = String(rawId || "").trim();
+      if (!isValidAdEntityId(id)) {
+        return ctx.json({ status: "error", code: "INVALID_ID", message: "Invalid message ID" }, 400);
+      }
+
+      const row = await ctx.db.get(
+        `SELECT m.id, m.campaign_id, m.title, m.body_text, m.image_url,
+                m.button_label, m.button_url, m.destinations, m.target_audience, m.is_active,
+                m.last_processed_at, m.created_at, m.updated_at,
+                c.status AS campaign_status
+         FROM ${p}ad_messages m
+         LEFT JOIN ${p}ad_campaigns c ON c.id = m.campaign_id
+         WHERE m.id = :id
+         LIMIT 1`,
+        { ":id": id }
+      );
+
+      if (!row) {
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Ad message not found" }, 404);
+      }
+
+      if (row.campaign_status !== "active" || !Boolean(row.is_active)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "CAMPAIGN_NOT_ACTIVE",
+            message: "Campaign must be active before sending",
+          },
+          422
+        );
+      }
+
+      const nowSec = resolveNowSec(ctx);
+      const cutoffSec = nowSec - AD_MESSAGE_DELIVERY_COOLDOWN_SEC;
+      const prevLastProcessedAt =
+        row.last_processed_at !== null && row.last_processed_at !== undefined
+          ? Number(row.last_processed_at)
+          : null;
+
+      const claimRes = await ctx.db.run(
+        `UPDATE ${p}ad_messages
+         SET last_processed_at = :now, updated_at = :now
+         WHERE id = :id
+           AND (last_processed_at IS NULL OR last_processed_at <= :cutoff)`,
+        {
+          ":now": nowSec,
+          ":id": id,
+          ":cutoff": cutoffSec,
+        }
+      );
+
+      if (Number(claimRes?.rowsAffected ?? claimRes?.changes ?? 0) === 0) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "CAMPAIGN_RECENTLY_SENT",
+            message: `This message campaign was already sent or is currently being processed. Please wait ${Math.ceil(AD_MESSAGE_DELIVERY_COOLDOWN_SEC / 60)} minutes before resending.`,
+            retry_after_seconds: AD_MESSAGE_DELIVERY_COOLDOWN_SEC,
+          },
+          409
+        );
+      }
+
+      const releaseDeliveryClaim = async () => {
+        await ctx.db.run(
+          `UPDATE ${p}ad_messages
+           SET last_processed_at = :prev, updated_at = :now
+           WHERE id = :id AND last_processed_at = :claimed`,
+          {
+            ":prev": prevLastProcessedAt,
+            ":now": resolveNowSec(ctx),
+            ":id": id,
+            ":claimed": nowSec,
+          }
+        );
+      };
+
+      const destinations = row.destinations || "both";
+      const wantTelegram = destinations === "telegram" || destinations === "both";
+      const wantMiniApp =
+        destinations === "mini_app" || destinations === "miniapp" || destinations === "both";
+      const audience = VALID_AD_AUDIENCES.has(row.target_audience) ? row.target_audience : "all";
+
+      let delivered = 0;
+      let skipped = 0;
+      let failed = 0;
+      let totalEligible = 0;
+      let skippedNotPremium = 0;
+      let skippedPromotionsNone = 0;
+      let skippedChannelMismatch = 0;
+      let deliveredTelegram = 0;
+      let deliveredMiniapp = 0;
+
+      const originBase = String(webAppUrl || "https://app8755978320.tgcloud.ai").replace(/\/$/, "");
+      let resolvedImageUrl = row.image_url || null;
+      if (resolvedImageUrl && resolvedImageUrl.startsWith("/")) {
+        resolvedImageUrl = `${originBase}${resolvedImageUrl}`;
+      }
+
+      const btnLabel = row.button_label || null;
+      const btnUrl = row.button_url || null;
+
+      const adMetadata = {
+        ad_message_id: String(row.id),
+        campaign_id: String(row.campaign_id),
+        image_url: row.image_url || null,
+        button_label: btnLabel,
+        button_text: btnLabel,
+        button_url: btnUrl,
+      };
+      const metadataStr = JSON.stringify(adMetadata);
+
+      const telegramExtra = { parse_mode: "HTML" };
+      if (resolvedImageUrl) {
+        telegramExtra.photoUrl = resolvedImageUrl;
+        telegramExtra.photo = resolvedImageUrl;
+      }
+      if (btnLabel && btnUrl) {
+        telegramExtra.buttonText = btnLabel;
+        telegramExtra.buttonUrl = btnUrl;
+        telegramExtra.reply_markup = {
+          inline_keyboard: [[{ text: btnLabel, url: btnUrl }]],
+        };
+      }
+
+      const BATCH_SIZE = 500;
+      let offset = 0;
+
+      try {
+        while (true) {
+          const users = await ctx.db.all(
+            `SELECT u.telegram_id,
+                    mu.membership_status AS m_status,
+                    mu.membership_level AS m_level,
+                    mu.expire_at AS m_expire_at
+             FROM ${p}users u
+             LEFT JOIN ${p}membership_users mu ON mu.telegram_id = u.telegram_id
+             WHERE u.channel_joined = 1
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${p}deleted_users d WHERE d.telegram_id = u.telegram_id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM ${p}app_content ac
+                 WHERE ac.id = ('claim:acct_del:' || u.telegram_id)
+                   AND (
+                     UPPER(ac.title) IN ('IN_PROGRESS', 'LOCKED')
+                     OR (
+                       json_valid(ac.sections) = 1
+                       AND json_extract(ac.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+                     )
+                   )
+               )
+             ORDER BY u.telegram_id ASC
+             LIMIT :limit OFFSET :offset`,
+            { ":limit": BATCH_SIZE, ":offset": offset }
+          );
+
+          if (!users || users.length === 0) break;
+
+          const audienceFiltered = [];
+          for (const u of users) {
+            const uid = String(u.telegram_id || "").trim();
+            if (!uid) continue;
+            const statusUpper = String(u.m_status || "").toUpperCase();
+            const levelUpper = String(u.m_level || "").toUpperCase();
+            const isApproved = statusUpper === "APPROVED" || statusUpper === "ACTIVE";
+            const isPremiumLevel =
+              levelUpper === "VIP" || levelUpper === "PREMIUM" || levelUpper === "ELITE";
+            const expireAtNum =
+              u.m_expire_at !== null && u.m_expire_at !== undefined && u.m_expire_at !== ""
+                ? Number(u.m_expire_at)
+                : null;
+            const notExpired =
+              expireAtNum === null || (Number.isFinite(expireAtNum) && expireAtNum > nowSec);
+            const isPrem = Boolean(isApproved && isPremiumLevel && notExpired);
+
+            if (audience === "premium" && !isPrem) continue;
+            if (audience === "free" && isPrem) continue;
+            audienceFiltered.push({ uid, isPrem });
+          }
+
+          totalEligible += audienceFiltered.length;
+
+          const prefMap = new Map();
+          if (audienceFiltered.length > 0) {
+            const bindParams = {};
+            const placeholders = audienceFiltered.map((item, idx) => {
+              const key = `:u${idx}`;
+              bindParams[key] = item.uid;
+              return key;
+            });
+            const prefRows = await ctx.db.all(
+              `SELECT user_id, ch_promotions
+               FROM ${p}notification_settings
+               WHERE user_id IN (${placeholders.join(",")})`,
+              bindParams
+            );
+            for (const pr of prefRows || []) {
+              prefMap.set(String(pr.user_id), pr.ch_promotions);
+            }
+          }
+
+          for (const { uid, isPrem } of audienceFiltered) {
+            try {
+              const storedPref = isPrem ? prefMap.get(uid) || "none" : "none";
+              const effectivePref =
+                !isPrem && (audience === "free" || audience === "all")
+                  ? destinations
+                  : storedPref;
+
+              if (effectivePref === "none") {
+                skipped++;
+                if (!isPrem) {
+                  skippedNotPremium++;
+                } else {
+                  skippedPromotionsNone++;
+                }
+                continue;
+              }
+
+              const deliverTelegram =
+                wantTelegram && (effectivePref === "telegram" || effectivePref === "both");
+              const deliverMiniApp =
+                wantMiniApp &&
+                (effectivePref === "mini_app" ||
+                  effectivePref === "miniapp" ||
+                  effectivePref === "both");
+
+              if (!deliverTelegram && !deliverMiniApp) {
+                skipped++;
+                skippedChannelMismatch++;
+                continue;
+              }
+
+              let userDeliveredAny = false;
+
+              if (deliverMiniApp) {
+                const notifId = generateSafeRandomId("ntf_ad_", nowSec);
+                const insNotif = await ctx.db.run(
+                  `INSERT INTO ${p}notifications (id, user_id, category, type, priority, title, message, metadata, read_status, created_at)
+                   SELECT :id, :uid, 'promotions', 'promotion', 'high', :title, :msg, :meta, 0, :now
+                   WHERE NOT EXISTS (SELECT 1 FROM ${p}deleted_users WHERE telegram_id = :uid)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM ${p}app_content ac
+                       WHERE ac.id = ('claim:acct_del:' || :uid)
+                         AND (
+                           UPPER(ac.title) IN ('IN_PROGRESS', 'LOCKED')
+                           OR (
+                             json_valid(ac.sections) = 1
+                             AND json_extract(ac.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+                           )
+                         )
+                     )`,
+                  {
+                    ":id": notifId,
+                    ":uid": uid,
+                    ":title": row.title,
+                    ":msg": row.body_text,
+                    ":meta": metadataStr,
+                    ":now": nowSec,
+                  }
+                );
+                if (Number(insNotif?.rowsAffected ?? insNotif?.changes ?? 0) > 0) {
+                  deliveredMiniapp++;
+                  userDeliveredAny = true;
+                }
+              }
+
+              if (deliverTelegram) {
+                const payloadStr = JSON.stringify({
+                  type: "promotion",
+                  category: "promotions",
+                  title: row.title,
+                  message: row.body_text,
+                  metadata: adMetadata,
+                  telegramExtra,
+                });
+                const insQueue = await ctx.db.run(
+                  `INSERT OR IGNORE INTO ${p}notification_queue (notification_id, user_id, channel, priority, payload, status, attempts, max_attempts, created_at)
+                   SELECT :notif_id, :uid, 'telegram', 'high', :payload, 'pending', 0, 3, :now
+                   WHERE NOT EXISTS (SELECT 1 FROM ${p}deleted_users WHERE telegram_id = :uid)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM ${p}app_content ac
+                       WHERE ac.id = ('claim:acct_del:' || :uid)
+                         AND (
+                           UPPER(ac.title) IN ('IN_PROGRESS', 'LOCKED')
+                           OR (
+                             json_valid(ac.sections) = 1
+                             AND json_extract(ac.sections, '$.state') IN ('PENDING', 'BURNED', 'ARCHIVED')
+                           )
+                         )
+                     )`,
+                  {
+                    ":uid": uid,
+                    ":notif_id": `ad_msg_${row.id}_${nowSec}_${uid}`,
+                    ":payload": payloadStr,
+                    ":now": nowSec,
+                  }
+                );
+                if (Number(insQueue?.rowsAffected ?? insQueue?.changes ?? 0) > 0) {
+                  deliveredTelegram++;
+                  userDeliveredAny = true;
+                }
+              }
+
+              if (userDeliveredAny) {
+                delivered++;
+              } else {
+                skipped++;
+              }
+            } catch {
+              failed++;
+            }
+          }
+
+          if (users.length < BATCH_SIZE) break;
+          offset += BATCH_SIZE;
+        }
+      } catch (err) {
+        await releaseDeliveryClaim().catch(() => {});
+        throw err;
+      }
+
+      let claimReleased = false;
+      if (delivered === 0) {
+        await releaseDeliveryClaim().catch(() => {});
+        claimReleased = true;
+      }
+
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown",
+          ":action": "ad_message.send",
+          ":target_type": "ad_message",
+          ":target_id": id,
+          ":details": JSON.stringify({
+            message_id: id,
+            campaign_id: row.campaign_id,
+            delivered,
+            skipped,
+            failed,
+            total_eligible: totalEligible,
+            claim_released: claimReleased,
+          }),
+          ":ip": extractClientIp(ctx?.headers),
+          ":created_at": nowSec,
+        }
+      );
+
+      return ctx.json({
+        status: "success",
+        delivered,
+        skipped,
+        failed,
+        total_eligible: totalEligible,
+        skipped_not_premium: skippedNotPremium,
+        skipped_promotions_none: skippedPromotionsNone,
+        skipped_channel_mismatch: skippedChannelMismatch,
+        skipped_no_channel: skippedChannelMismatch,
+        delivered_telegram: deliveredTelegram,
+        delivered_miniapp: deliveredMiniapp,
+        claim_released: claimReleased,
+      });
+    },
+
+    // 17. POST /api/admin/advertisements/upload-image
+    async handleAdminUploadAdImage(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "handleAdminUploadAdImage");
+      const permErr = await enforceRewardPurchasePermission(ctx, "ads.manage");
+      if (permErr) return permErr;
+
+      const body = safeParseBody(ctx);
+      if (!body) {
+        return ctx.json({ status: "error", code: "INVALID_JSON_BODY", message: "Invalid JSON body" }, 400);
+      }
+
+      const rawDataUri = typeof body.data_uri === "string"
+        ? body.data_uri.trim()
+        : typeof body.image === "string"
+        ? body.image.trim()
+        : "";
+      const explicitContentType =
+        typeof body.content_type === "string" ? body.content_type.trim().toLowerCase() : "";
+
+      if (!rawDataUri) {
+        return ctx.json(
+          { status: "error", code: "IMAGE_REQUIRED", message: "Image data_uri is required" },
+          422
+        );
+      }
+
+      const match = /^data:([^;,]+);base64,([A-Za-z0-9+/=\r\n]+)$/.exec(rawDataUri);
+      if (!match) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_IMAGE_FORMAT",
+            message: "Image must be a valid base64 data URI",
+          },
+          422
+        );
+      }
+
+      const mimeType = match[1].trim().toLowerCase();
+      const base64Payload = match[2].replace(/[\r\n]/g, "");
+
+      if (explicitContentType && explicitContentType !== mimeType) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "CONTENT_TYPE_MISMATCH",
+            message: "content_type does not match data_uri MIME type",
+          },
+          422
+        );
+      }
+
+      if (!ALLOWED_AD_UPLOAD_MIME_TYPES.has(mimeType)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "UNSUPPORTED_IMAGE_TYPE",
+            message: "Allowed image types: PNG, JPEG, WebP, GIF, AVIF",
+          },
+          422
+        );
+      }
+
+      if (!base64Payload || base64Payload.length % 4 !== 0) {
+        return ctx.json(
+          { status: "error", code: "INVALID_IMAGE_CONTENT", message: "Invalid base64 encoding" },
+          422
+        );
+      }
+
+      const approxBytes = Math.floor((base64Payload.length * 3) / 4);
+      if (approxBytes > MAX_IMAGE_BINARY_BYTES) {
+        return ctx.json(
+          { status: "error", code: "IMAGE_TOO_LARGE", message: "Image size must not exceed 500 KB" },
+          422
+        );
+      }
+
+      let bytes;
+      try {
+        const binStr = atob(base64Payload);
+        bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) {
+          bytes[i] = binStr.charCodeAt(i);
+        }
+      } catch {
+        return ctx.json(
+          { status: "error", code: "INVALID_IMAGE_CONTENT", message: "Invalid base64 image content" },
+          422
+        );
+      }
+
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BINARY_BYTES) {
+        return ctx.json(
+          { status: "error", code: "IMAGE_TOO_LARGE", message: "Image size must not exceed 500 KB" },
+          422
+        );
+      }
+
+      if (!verifyAdImageMagicBytes(mimeType, bytes)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_IMAGE_CONTENT",
+            message: "Image binary signature does not match declared MIME type",
+          },
+          422
+        );
+      }
+
+      const nowSec = resolveNowSec(ctx);
+      const imgId = generateSafeRandomId("img_", nowSec);
+
+      await ctx.db.run(
+        `INSERT INTO ${p}app_content (id, title, sections, updated_at)
+         VALUES (:id, :title, :sections, :now)`,
+        {
+          ":id": `adimg:${imgId}`,
+          ":title": mimeType,
+          ":sections": base64Payload,
+          ":now": nowSec,
+        }
+      );
+
+      const imageUrl = `/api/advertisements/image/${imgId}`;
+
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown",
+          ":action": "ad_image.upload",
+          ":target_type": "ad_image",
+          ":target_id": imgId,
+          ":details": JSON.stringify({
+            image_id: imgId,
+            content_type: mimeType,
+            size_bytes: bytes.byteLength,
+          }),
+          ":ip": extractClientIp(ctx?.headers),
+          ":created_at": nowSec,
+        }
+      );
+
+      return ctx.json(
+        {
+          status: "success",
+          image_id: imgId,
+          image_url: imageUrl,
+          url: imageUrl,
+          content_type: mimeType,
+          size_bytes: bytes.byteLength,
+        },
+        201
+      );
     },
   };
 }
