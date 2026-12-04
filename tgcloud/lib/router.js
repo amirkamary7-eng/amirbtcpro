@@ -295,6 +295,7 @@ export function createTelegramServerlessApp({
 
   const adminCommerceAdsHandlers = createAdminCommerceAdsHandlers({
     privilegedGateway,
+    apiClient,
     prefix: p,
     nowMs,
   });
@@ -860,6 +861,29 @@ export function createTelegramServerlessApp({
       }
       if (method === "GET" && pathname === "/api/rewards/purchases") {
         return await handlers.handleGetRewardPurchases(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/admin/reward-purchases") {
+        const adminCheck = requirePermissionGate("wallet.view");
+        if (adminCheck) return adminCheck;
+        return await adminCommerceAdsHandlers.handleAdminListRewardPurchases(authedCtx);
+      }
+      if (method === "POST" && /^\/api\/admin\/reward-purchases\/[^/]+\/fulfill$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("wallet.manage");
+        if (adminCheck) return adminCheck;
+        const purchaseId = pathname.split("/")[4];
+        return await adminCommerceAdsHandlers.handleAdminFulfillRewardPurchase(authedCtx, purchaseId);
+      }
+      if (method === "POST" && /^\/api\/admin\/reward-purchases\/[^/]+\/cancel$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("wallet.manage");
+        if (adminCheck) return adminCheck;
+        const purchaseId = pathname.split("/")[4];
+        return await adminCommerceAdsHandlers.handleAdminCancelRewardPurchase(authedCtx, purchaseId);
+      }
+      if (method === "GET" && /^\/api\/admin\/reward-purchases\/[^/]+$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("wallet.view");
+        if (adminCheck) return adminCheck;
+        const purchaseId = pathname.split("/")[4];
+        return await adminCommerceAdsHandlers.handleAdminGetRewardPurchase(authedCtx, purchaseId);
       }
 
       // ── Calendar Reminders
