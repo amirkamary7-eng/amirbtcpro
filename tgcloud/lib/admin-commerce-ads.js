@@ -223,8 +223,6 @@ function isBlockedPrivateOrInternalHost(rawHost) {
     host.endsWith(".internal") ||
     host.endsWith(".localdomain") ||
     host.endsWith(".lan") ||
-    host.endsWith(".test") ||
-    host.endsWith(".example") ||
     host === "metadata.google.internal" ||
     host === "host.docker.internal"
   ) {
@@ -382,6 +380,15 @@ export function verifyAdImageMagicBytes(mime, bytes) {
     );
   }
   if (ct === "image/avif") {
+    // ISOBMFF ftyp box: bytes 0-3 big-endian box size (must be >= 16, 4-byte aligned, reasonable header size),
+    // bytes 4-7 must be 'ftyp', and bytes 8-11 major brand must be 'avif' or 'avis'.
+    // Generic 'mif1' is rejected fail-closed (aligned with src/repositories/advertisements.js UP-2)
+    // because HEIF/HEIC containers also use major_brand='mif1' and cannot be safely distinguished by magic bytes alone.
+    const ftypBoxSize =
+      ((bytes[0] << 24) >>> 0) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+    if (ftypBoxSize < 16 || ftypBoxSize > 4096 || ftypBoxSize % 4 !== 0) {
+      return false;
+    }
     const isFtyp =
       bytes[4] === 0x66 &&
       bytes[5] === 0x74 &&
@@ -393,7 +400,7 @@ export function verifyAdImageMagicBytes(mime, bytes) {
       String.fromCharCode(bytes[9]) +
       String.fromCharCode(bytes[10]) +
       String.fromCharCode(bytes[11]);
-    return majorBrand === "avif" || majorBrand === "avis" || majorBrand === "mif1";
+    return majorBrand === "avif" || majorBrand === "avis";
   }
   return false;
 }
@@ -593,6 +600,34 @@ export function createAdminCommerceAdsHandlers({
         ":created_at": nowSec,
       }
     );
+  }
+
+  async function recordAdAdminAuditLog(ctx, { action, targetType, targetId, details, nowSec }) {
+    const adminId = sanitizeSec08Text(ctx?.user?.id, { maxLength: 64 }) || "unknown";
+    const safeAction = sanitizeSec08Text(action, { maxLength: 64 }) || "ad_admin.action";
+    const safeTargetType = sanitizeSec08Text(targetType, { maxLength: 64 }) || "ad_entity";
+    const safeTargetId =
+      targetId !== undefined && targetId !== null
+        ? sanitizeSec08Text(String(targetId), { maxLength: 128 })
+        : null;
+    const ip = extractClientIp(ctx?.headers);
+    try {
+      await ctx.db.run(
+        `INSERT INTO ${p}admin_logs (admin_id, action, target_type, target_id, details, ip, created_at)
+         VALUES (:admin_id, :action, :target_type, :target_id, :details, :ip, :created_at)`,
+        {
+          ":admin_id": adminId,
+          ":action": safeAction,
+          ":target_type": safeTargetType,
+          ":target_id": safeTargetId,
+          ":details": details ? JSON.stringify(details) : null,
+          ":ip": ip,
+          ":created_at": nowSec,
+        }
+      );
+    } catch {
+      // Non-fatal best-effort audit logging: never fail an already-committed primary ad mutation.
+    }
   }
 
   function isRowUserTombstoned(row, nowSec) {
@@ -2568,6 +2603,20 @@ export function createAdminCommerceAdsHandlers({
         { ":id": id }
       );
 
+      await recordAdAdminAuditLog(ctx, {
+        action: "ad_channel.update",
+        targetType: "ad_channel",
+        targetId: id,
+        details: {
+          channel_id: id,
+          campaign_id: existing.campaign_id,
+          channel_username: nextUsername,
+          status: nextStatus,
+          is_active: nextIsActive,
+        },
+        nowSec,
+      });
+
       return ctx.json({
         status: "success",
         channel: updated
@@ -2715,6 +2764,19 @@ export function createAdminCommerceAdsHandlers({
          LIMIT 1`,
         { ":id": id }
       );
+
+      await recordAdAdminAuditLog(ctx, {
+        action: "ad_channel.status",
+        targetType: "ad_channel",
+        targetId: id,
+        details: {
+          channel_id: id,
+          campaign_id: existing.campaign_id,
+          status,
+          is_active: updated ? Boolean(updated.is_active) : Boolean(status === "active" ? true : existing.is_active),
+        },
+        nowSec,
+      });
 
       return ctx.json({
         status: "success",
@@ -3118,6 +3180,20 @@ export function createAdminCommerceAdsHandlers({
         { ":id": id }
       );
 
+      await recordAdAdminAuditLog(ctx, {
+        action: "ad_popup.update",
+        targetType: "ad_popup",
+        targetId: id,
+        details: {
+          popup_id: id,
+          campaign_id: existing.campaign_id,
+          status: nextStatus,
+          cooldown_seconds: nextCooldownSeconds,
+          is_active: nextIsActive,
+        },
+        nowSec,
+      });
+
       return ctx.json({
         status: "success",
         popup: updated
@@ -3256,6 +3332,19 @@ export function createAdminCommerceAdsHandlers({
          LIMIT 1`,
         { ":id": id }
       );
+
+      await recordAdAdminAuditLog(ctx, {
+        action: "ad_popup.status",
+        targetType: "ad_popup",
+        targetId: id,
+        details: {
+          popup_id: id,
+          campaign_id: existing.campaign_id,
+          status,
+          is_active: updated ? Boolean(updated.is_active) : status === "active",
+        },
+        nowSec,
+      });
 
       return ctx.json({
         status: "success",
@@ -3658,6 +3747,21 @@ export function createAdminCommerceAdsHandlers({
         { ":id": id }
       );
 
+      await recordAdAdminAuditLog(ctx, {
+        action: "ad_message.update",
+        targetType: "ad_message",
+        targetId: id,
+        details: {
+          message_id: id,
+          campaign_id: existing.campaign_id,
+          status: nextStatus,
+          destinations: nextDestinations,
+          target_audience: nextTargetAudience,
+          is_active: nextIsActive,
+        },
+        nowSec,
+      });
+
       return ctx.json({
         status: "success",
         message: updated
@@ -3791,6 +3895,19 @@ export function createAdminCommerceAdsHandlers({
          LIMIT 1`,
         { ":id": id }
       );
+
+      await recordAdAdminAuditLog(ctx, {
+        action: "ad_message.status",
+        targetType: "ad_message",
+        targetId: id,
+        details: {
+          message_id: id,
+          campaign_id: existing.campaign_id,
+          status,
+          is_active: updated ? Boolean(updated.is_active) : status === "active",
+        },
+        nowSec,
+      });
 
       return ctx.json({
         status: "success",
@@ -4254,15 +4371,26 @@ export function createAdminCommerceAdsHandlers({
         );
       }
 
-      if (!base64Payload || base64Payload.length % 4 !== 0) {
+      if (
+        !base64Payload ||
+        base64Payload.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(base64Payload)
+      ) {
         return ctx.json(
           { status: "error", code: "INVALID_IMAGE_CONTENT", message: "Invalid base64 encoding" },
           422
         );
       }
 
-      const approxBytes = Math.floor((base64Payload.length * 3) / 4);
-      if (approxBytes > MAX_IMAGE_BINARY_BYTES) {
+      const paddingLen = base64Payload.endsWith("==") ? 2 : base64Payload.endsWith("=") ? 1 : 0;
+      const decodedByteLen = Math.floor((base64Payload.length * 3) / 4) - paddingLen;
+      if (decodedByteLen <= 0) {
+        return ctx.json(
+          { status: "error", code: "INVALID_IMAGE_CONTENT", message: "Invalid base64 image content" },
+          422
+        );
+      }
+      if (decodedByteLen > MAX_IMAGE_BINARY_BYTES) {
         return ctx.json(
           { status: "error", code: "IMAGE_TOO_LARGE", message: "Image size must not exceed 500 KB" },
           422

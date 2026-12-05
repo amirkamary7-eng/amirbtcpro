@@ -249,12 +249,12 @@ function makeSampleImageDataUri(type) {
       Buffer.from([0x00, 0x00, 0x00, 0x00]),
       Buffer.from("avifmif1", "ascii"),
     ]);
-  } else if (type === "image/avif-mif1") {
+  } else if (type === "image/avif-avis") {
     bytes = Buffer.concat([
       Buffer.from([0x00, 0x00, 0x00, 0x14]),
-      Buffer.from("ftypmif1", "ascii"),
+      Buffer.from("ftypavis", "ascii"),
       Buffer.from([0x00, 0x00, 0x00, 0x00]),
-      Buffer.from("mif1avif", "ascii"),
+      Buffer.from("avifmsf1", "ascii"),
     ]);
     return `data:image/avif;base64,${bytes.toString("base64")}`;
   } else {
@@ -831,11 +831,11 @@ describe("Batch 2C / Phase 2C — Telegram-First Admin Advertisements", () => {
     assert.equal(logRow?.target_id, chId);
   });
 
-  it("4. Image Upload & Serving: supports WebP/PNG/JPEG/GIF/AVIF (avif & mif1), rejects SVG/spoofed magic/oversize, serves cleanly", async () => {
+  it("4. Image Upload & Serving: supports WebP/PNG/JPEG/GIF/AVIF (avif & avis), rejects mif1/SVG/spoofed magic/oversize, serves cleanly", async () => {
     const env = await setupEnvironment();
 
-    for (const kind of ["image/webp", "image/png", "image/jpeg", "image/gif", "image/avif", "image/avif-mif1"]) {
-      const expectedMime = kind === "image/avif-mif1" ? "image/avif" : kind;
+    for (const kind of ["image/webp", "image/png", "image/jpeg", "image/gif", "image/avif", "image/avif-avis"]) {
+      const expectedMime = kind === "image/avif-avis" ? "image/avif" : kind;
       const uploadRes = await env.rpcHandler(
         {
           method: "POST",
@@ -1379,4 +1379,351 @@ describe("Batch 2C / Phase 2C — Telegram-First Admin Advertisements", () => {
       }
     }
   });
+
+  it("9. URL Security & Phase 1 Campaign Regression Guard: permits .test test domains while blocking private/internal/SSRF URLs", async () => {
+    const env = await setupEnvironment();
+
+    // Phase 1 Campaign POST with .test domain must succeed (regression fix check)
+    const campRes = await env.rpcHandler(
+      {
+        method: "POST",
+        path: "/api/admin/campaigns",
+        body: {
+          title_fa: "کمپین تست",
+          title_en: "Test Domain Campaign",
+          image_url: "https://cdn.amirbtc.test/summer.webp",
+          registration_url: "https://exchange.amirbtc.test/ref/amirbtc?src=camp1",
+          starts_at: "2026-07-01T10:00:00Z",
+          status: "DRAFT",
+        },
+      },
+      env.makePlatformCtx(SUPER_ADMIN_ID)
+    );
+    assert.equal(campRes.status, 200);
+    assert.equal(parseRpcBody(campRes.body).campaign.image_url, "https://cdn.amirbtc.test/summer.webp");
+
+    // Phase 2C Popup & Message also permit HTTPS .test domain URLs
+    const popupOk = await env.rpcHandler(
+      {
+        method: "POST",
+        path: "/api/admin/advertisements/popups",
+        body: {
+          title: "Test Domain Popup",
+          description: "Valid .test image & button",
+          image_url: "https://cdn.amirbtc.test/banner.webp",
+          button_url: "https://app.amirbtc.test/offer",
+        },
+      },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    assert.equal(popupOk.status, 201);
+
+    const msgOk = await env.rpcHandler(
+      {
+        method: "POST",
+        path: "/api/admin/advertisements/messages",
+        body: {
+          title: "Test Domain Msg",
+          body_text: "Valid .test image & button",
+          image_url: "https://cdn.amirbtc.test/msg.png",
+          button_url: "https://app.amirbtc.test/promo",
+        },
+      },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    assert.equal(msgOk.status, 201);
+
+    // Private, internal, numeric-IP, IPv6, userinfo, and dangerous scheme URLs remain strictly blocked
+    const dangerousHosts = [
+      "https://localhost/a.webp",
+      "https://sub.localhost/a.webp",
+      "https://printer.local/a.webp",
+      "https://service.internal/a.webp",
+      "https://host.localdomain/a.webp",
+      "https://router.lan/a.webp",
+      "https://metadata.google.internal/a.webp",
+      "https://host.docker.internal/a.webp",
+      "https://127.0.0.1/a.webp",
+      "https://10.0.0.1/a.webp",
+      "https://169.254.169.254/a.webp",
+      "https://192.168.1.1/a.webp",
+      "https://2130706433/a.webp",
+      "https://0177.0.0.1/a.webp",
+      "https://0x7f.0.0.1/a.webp",
+      "https://[::1]/a.webp",
+      "https://user:pass@cdn.amirbtc.com/a.webp",
+      "http://cdn.amirbtc.com/a.webp",
+    ];
+    for (const badImgUrl of dangerousHosts) {
+      assert.equal(
+        env.adminCommerceMod.isValidCampaignImageUrl(badImgUrl),
+        false,
+        `Campaign image_url must block ${badImgUrl}`
+      );
+      assert.equal(
+        env.adminCommerceMod.isValidAdImageUrl(badImgUrl),
+        false,
+        `Ad image_url must block ${badImgUrl}`
+      );
+    }
+
+    const dangerousButtons = [
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "http://localhost:3000/admin",
+      "http://127.0.0.1/admin",
+      "http://169.254.169.254/latest/meta-data",
+      "https://metadata.google.internal/computeMetadata/v1/",
+      "https://intranet.lan/login",
+      "https://service.internal/hook",
+    ];
+    for (const badBtnUrl of dangerousButtons) {
+      assert.equal(
+        env.adminCommerceMod.isValidAdButtonUrl(badBtnUrl),
+        false,
+        `Ad button_url must block ${badBtnUrl}`
+      );
+      assert.equal(
+        env.adminCommerceMod.isValidCampaignRegistrationUrl(badBtnUrl),
+        false,
+        `Campaign registration_url must block ${badBtnUrl}`
+      );
+    }
+  });
+
+  it("10. Audit Logs (admin_logs) on All 6 Update & Status Routes + Non-Fatal Error Resilience", async () => {
+    const env = await setupEnvironment();
+
+    // Create channel, popup, and message
+    const chRes = await env.rpcHandler(
+      {
+        method: "POST",
+        path: "/api/admin/advertisements/channels",
+        body: { channel_username: "audit_chan_1", channel_title: "Audit Chan", join_url: "https://t.me/audit_chan_1" },
+      },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    const chId = parseRpcBody(chRes.body).channel.id;
+
+    const popRes = await env.rpcHandler(
+      {
+        method: "POST",
+        path: "/api/admin/advertisements/popups",
+        body: { title: "Audit Popup", description: "Popup Body" },
+      },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    const popId = parseRpcBody(popRes.body).popup.id;
+
+    const msgRes = await env.rpcHandler(
+      {
+        method: "POST",
+        path: "/api/admin/advertisements/messages",
+        body: { title: "Audit Msg", body_text: "Msg Body" },
+      },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    const msgId = parseRpcBody(msgRes.body).message.id;
+
+    // Exercise all 6 Update and Status endpoints
+    assert.equal(
+      (
+        await env.rpcHandler(
+          { method: "PUT", path: `/api/admin/advertisements/channels/${chId}`, body: { channel_title: "Audit Chan 2" } },
+          env.makePlatformCtx(ADS_MANAGER_ID)
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await env.rpcHandler(
+          { method: "POST", path: `/api/admin/advertisements/channels/${chId}/status`, body: { status: "paused" } },
+          env.makePlatformCtx(ADS_MANAGER_ID)
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await env.rpcHandler(
+          { method: "PUT", path: `/api/admin/advertisements/popups/${popId}`, body: { title: "Audit Popup 2" } },
+          env.makePlatformCtx(ADS_MANAGER_ID)
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await env.rpcHandler(
+          { method: "POST", path: `/api/admin/advertisements/popups/${popId}/status`, body: { status: "active" } },
+          env.makePlatformCtx(ADS_MANAGER_ID)
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await env.rpcHandler(
+          { method: "PUT", path: `/api/admin/advertisements/messages/${msgId}`, body: { title: "Audit Msg 2" } },
+          env.makePlatformCtx(ADS_MANAGER_ID)
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await env.rpcHandler(
+          { method: "POST", path: `/api/admin/advertisements/messages/${msgId}/status`, body: { status: "active" } },
+          env.makePlatformCtx(ADS_MANAGER_ID)
+        )
+      ).status,
+      200
+    );
+
+    const expectedLogs = [
+      ["ad_channel.update", "ad_channel", chId],
+      ["ad_channel.status", "ad_channel", chId],
+      ["ad_popup.update", "ad_popup", popId],
+      ["ad_popup.status", "ad_popup", popId],
+      ["ad_message.update", "ad_message", msgId],
+      ["ad_message.status", "ad_message", msgId],
+    ];
+    for (const [action, targetType, targetId] of expectedLogs) {
+      const row = await env.rawDb.get(
+        `SELECT admin_id, action, target_type, target_id, details FROM admin_logs
+         WHERE action = :action AND target_type = :targetType AND target_id = :targetId
+         ORDER BY id DESC LIMIT 1`,
+        { ":action": action, ":targetType": targetType, ":targetId": targetId }
+      );
+      assert.ok(row, `Expected admin_logs entry for ${action} (${targetId})`);
+      assert.equal(row.admin_id, ADS_MANAGER_ID);
+      const parsedDetails = JSON.parse(row.details);
+      assert.equal(Object.prototype.hasOwnProperty.call(parsedDetails, "body_text"), false);
+    }
+
+    // Non-fatal resilience: if INSERT INTO admin_logs fails, primary Update & Status must still succeed cleanly
+    const flakyAuditProxy = env.createPublicDbProxy({
+      async get(sql, params) {
+        return await env.rawDb.get(sql, params);
+      },
+      async all(sql, params) {
+        return await env.rawDb.all(sql, params);
+      },
+      async run(sql, params) {
+        if (String(sql).includes("INSERT INTO admin_logs")) {
+          throw new Error("Simulated admin_logs write failure");
+        }
+        return await env.rawDb.run(sql, params);
+      },
+    });
+
+    const resilientUpdate = await env.directHandlers.handleAdminUpdateAdChannel(
+      {
+        db: flakyAuditProxy,
+        user: { id: ADS_MANAGER_ID },
+        body: { channel_title: "Audit Resilient" },
+        headers: {},
+        nowMs: env.getNowMs(),
+        json: (payload, status = 200) => ({ status, body: payload }),
+      },
+      chId
+    );
+    assert.equal(resilientUpdate.status, 200);
+    assert.equal(resilientUpdate.body.channel.channel_title, "Audit Resilient");
+
+    const resilientStatus = await env.directHandlers.handleAdminSetAdMessageStatus(
+      {
+        db: flakyAuditProxy,
+        user: { id: ADS_MANAGER_ID },
+        body: { status: "paused" },
+        headers: {},
+        nowMs: env.getNowMs(),
+        json: (payload, status = 200) => ({ status, body: payload }),
+      },
+      msgId
+    );
+    assert.equal(resilientStatus.status, 200);
+    assert.equal(resilientStatus.body.message.status, "paused");
+  });
+
+  it("11. Exact 500 KB Base64 Padding Boundaries (=, ==, none) & Fail-Closed AVIF (rejects mif1/HEIC/MP4/HTML-ftyp)", async () => {
+    const env = await setupEnvironment();
+    const MAX = 500 * 1024; // 512,000 bytes
+
+    function makeSizedPngBuffer(totalBytes) {
+      const header = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+      return Buffer.concat([header, Buffer.alloc(totalBytes - header.length, 0x2a)]);
+    }
+
+    // Exact 512,000 bytes (512000 % 3 === 2 -> single '=' padding): MUST SUCCEED
+    const buf512000 = makeSizedPngBuffer(MAX);
+    const b64_512000 = buf512000.toString("base64");
+    assert.equal(b64_512000.endsWith("=") && !b64_512000.endsWith("=="), true);
+    const res512000 = await env.rpcHandler(
+      { method: "POST", path: "/api/admin/advertisements/upload-image", body: { data_uri: `data:image/png;base64,${b64_512000}` } },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    assert.equal(res512000.status, 201, "Exact 500 KB (512000 bytes, '=' padding) must succeed");
+    assert.equal(parseRpcBody(res512000.body).size_bytes, MAX);
+
+    // 511,999 bytes (511999 % 3 === 1 -> '==' padding): MUST SUCCEED
+    const buf511999 = makeSizedPngBuffer(MAX - 1);
+    const b64_511999 = buf511999.toString("base64");
+    assert.equal(b64_511999.endsWith("=="), true);
+    const res511999 = await env.rpcHandler(
+      { method: "POST", path: "/api/admin/advertisements/upload-image", body: { data_uri: `data:image/png;base64,${b64_511999}` } },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    assert.equal(res511999.status, 201, "511,999 bytes ('==' padding) must succeed");
+    assert.equal(parseRpcBody(res511999.body).size_bytes, MAX - 1);
+
+    // 511,998 bytes (511998 % 3 === 0 -> no '=' padding): MUST SUCCEED
+    const buf511998 = makeSizedPngBuffer(MAX - 2);
+    const b64_511998 = buf511998.toString("base64");
+    assert.equal(b64_511998.endsWith("="), false);
+    const res511998 = await env.rpcHandler(
+      { method: "POST", path: "/api/admin/advertisements/upload-image", body: { data_uri: `data:image/png;base64,${b64_511998}` } },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    assert.equal(res511998.status, 201, "511,998 bytes (no padding) must succeed");
+    assert.equal(parseRpcBody(res511998.body).size_bytes, MAX - 2);
+
+    // 512,001 bytes (over limit by 1 byte) and 512,002 bytes -> MUST FAIL with 422 IMAGE_TOO_LARGE
+    for (const overSize of [MAX + 1, MAX + 2]) {
+      const overBuf = makeSizedPngBuffer(overSize);
+      const overRes = await env.rpcHandler(
+        { method: "POST", path: "/api/admin/advertisements/upload-image", body: { data_uri: `data:image/png;base64,${overBuf.toString("base64")}` } },
+        env.makePlatformCtx(ADS_MANAGER_ID)
+      );
+      assert.equal(overRes.status, 422, `${overSize} bytes must be rejected`);
+      assert.equal(parseRpcBody(overRes.body).code, "IMAGE_TOO_LARGE");
+    }
+
+    // Malformed base64 padding characters mid-payload -> 422 INVALID_IMAGE_CONTENT
+    const badPadRes = await env.rpcHandler(
+      { method: "POST", path: "/api/admin/advertisements/upload-image", body: { data_uri: "data:image/png;base64,iVB=ORw==" } },
+      env.makePlatformCtx(ADS_MANAGER_ID)
+    );
+    assert.equal(badPadRes.status, 422);
+    assert.equal(parseRpcBody(badPadRes.body).code, "INVALID_IMAGE_CONTENT");
+
+    // Fail-closed AVIF checks: reject mif1 (HEIF/HEIC ambiguity), isom (MP4), heic, and HTML-prefixed ftypavif
+    const invalidAvifBuffers = [
+      Buffer.concat([Buffer.from([0, 0, 0, 0x14]), Buffer.from("ftypmif1", "ascii"), Buffer.from([0, 0, 0, 0]), Buffer.from("mif1heic", "ascii")]),
+      Buffer.concat([Buffer.from([0, 0, 0, 0x14]), Buffer.from("ftypmif1", "ascii"), Buffer.from([0, 0, 0, 0]), Buffer.from("mif1avif", "ascii")]),
+      Buffer.concat([Buffer.from([0, 0, 0, 0x14]), Buffer.from("ftypisom", "ascii"), Buffer.from([0, 0, 0, 0]), Buffer.from("isommp41", "ascii")]),
+      Buffer.concat([Buffer.from([0, 0, 0, 0x14]), Buffer.from("ftypheic", "ascii"), Buffer.from([0, 0, 0, 0]), Buffer.from("mif1heic", "ascii")]),
+      Buffer.concat([Buffer.from("<svg", "ascii"), Buffer.from("ftypavif", "ascii"), Buffer.from("><script>alert(1)</script>", "ascii")]),
+    ];
+    for (const buf of invalidAvifBuffers) {
+      const res = await env.rpcHandler(
+        { method: "POST", path: "/api/admin/advertisements/upload-image", body: { data_uri: `data:image/avif;base64,${buf.toString("base64")}` } },
+        env.makePlatformCtx(ADS_MANAGER_ID)
+      );
+      assert.equal(res.status, 422);
+      assert.equal(parseRpcBody(res.body).code, "INVALID_IMAGE_CONTENT");
+    }
+  });
 });
+
