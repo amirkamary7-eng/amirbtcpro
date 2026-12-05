@@ -101,6 +101,20 @@ export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
   Object.freeze({ pattern: /^\/api\/admin\/alert-economy\/configs$/, methods: Object.freeze(new Set(["GET"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/alert-economy\/configs\/[^/]+$/, methods: Object.freeze(new Set(["PUT"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/alert-economy\/dashboard$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/overview$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/analytics$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/wheel\/config$/, methods: Object.freeze(new Set(["GET", "PUT", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/wheel\/rewards$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/wheel\/rewards\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT", "PATCH", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/library$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/library\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT", "PATCH", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/referral-tiers$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/referral-tiers\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT", "PATCH", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/mission-rewards$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/mission-rewards\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT", "PATCH", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/campaigns$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/campaigns\/[^/]+$/, methods: Object.freeze(new Set(["PUT", "PATCH", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/reward-center\/emergency$/, methods: Object.freeze(new Set(["GET", "PUT", "POST"])) }),
 ]);
 
 export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([

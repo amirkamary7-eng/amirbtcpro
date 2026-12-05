@@ -26,6 +26,7 @@ import { createAdminCoreHandlers } from "./admin-core.js";
 import { createAdminMembershipHandlers } from "./admin-membership.js";
 import { createAdminCommerceAdsHandlers } from "./admin-commerce-ads.js";
 import { createAdminAlertEconomyHandlers } from "./admin-alert-economy.js";
+import { createAdminRewardCenterHandlers } from "./admin-reward-center.js";
 import { resolveStagingConfig } from "./staging-config.js";
 
 const CORS_HEADERS = Object.freeze({
@@ -303,6 +304,11 @@ export function createTelegramServerlessApp({
   });
 
   const adminAlertEconomyHandlers = createAdminAlertEconomyHandlers({
+    prefix: p,
+    nowMs,
+  });
+
+  const adminRewardCenterHandlers = createAdminRewardCenterHandlers({
     prefix: p,
     nowMs,
   });
@@ -1334,6 +1340,106 @@ export function createTelegramServerlessApp({
         return await adminAlertEconomyHandlers.handleAdminAlertEconomyDashboard(authedCtx);
       }
 
+      // ── Batch 2D-2: Admin Reward Center Routes (14 patterns / 26 actions, RBAC: manage_rewards)
+      if (pathname.startsWith("/api/admin/reward-center/")) {
+        const adminCheck = requirePermissionGate("manage_rewards");
+        if (adminCheck) return adminCheck;
+
+        if (method === "GET" && pathname === "/api/admin/reward-center/overview") {
+          return await adminRewardCenterHandlers.handleOverview(authedCtx);
+        }
+        if (method === "GET" && pathname === "/api/admin/reward-center/analytics") {
+          return await adminRewardCenterHandlers.handleAnalytics(authedCtx);
+        }
+        if (method === "GET" && pathname === "/api/admin/reward-center/wheel/config") {
+          return await adminRewardCenterHandlers.handleGetWheelConfig(authedCtx);
+        }
+        if ((method === "PUT" || method === "POST") && pathname === "/api/admin/reward-center/wheel/config") {
+          return await adminRewardCenterHandlers.handleUpdateWheelConfig(authedCtx);
+        }
+        if (method === "GET" && pathname === "/api/admin/reward-center/wheel/rewards") {
+          return await adminRewardCenterHandlers.handleListWheelRewards(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/reward-center/wheel/rewards") {
+          return await adminRewardCenterHandlers.handleCreateWheelReward(authedCtx);
+        }
+        if (/^\/api\/admin\/reward-center\/wheel\/rewards\/[A-Za-z0-9_-]+$/.test(pathname)) {
+          const rewardId = pathname.split("/")[6];
+          if (method === "PUT" || method === "PATCH") {
+            return await adminRewardCenterHandlers.handleUpdateWheelReward(authedCtx, rewardId);
+          }
+          if (method === "DELETE") {
+            return await adminRewardCenterHandlers.handleDeleteWheelReward(authedCtx, rewardId);
+          }
+        }
+        if (method === "GET" && pathname === "/api/admin/reward-center/library") {
+          return await adminRewardCenterHandlers.handleListLibrary(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/reward-center/library") {
+          return await adminRewardCenterHandlers.handleCreateLibraryItem(authedCtx);
+        }
+        if (/^\/api\/admin\/reward-center\/library\/[A-Za-z0-9_-]+$/.test(pathname)) {
+          const itemId = pathname.split("/")[5];
+          if (method === "PUT" || method === "PATCH") {
+            return await adminRewardCenterHandlers.handleUpdateLibraryItem(authedCtx, itemId);
+          }
+          if (method === "DELETE") {
+            return await adminRewardCenterHandlers.handleDeleteLibraryItem(authedCtx, itemId);
+          }
+        }
+        if (method === "GET" && pathname === "/api/admin/reward-center/referral-tiers") {
+          return await adminRewardCenterHandlers.handleListReferralTiers(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/reward-center/referral-tiers") {
+          return await adminRewardCenterHandlers.handleCreateReferralTier(authedCtx);
+        }
+        if (/^\/api\/admin\/reward-center\/referral-tiers\/[A-Za-z0-9_-]+$/.test(pathname)) {
+          const tierId = pathname.split("/")[5];
+          if (method === "PUT" || method === "PATCH") {
+            return await adminRewardCenterHandlers.handleUpdateReferralTier(authedCtx, tierId);
+          }
+          if (method === "DELETE") {
+            return await adminRewardCenterHandlers.handleDeleteReferralTier(authedCtx, tierId);
+          }
+        }
+        if (method === "GET" && pathname === "/api/admin/reward-center/mission-rewards") {
+          return await adminRewardCenterHandlers.handleListMissionRewards(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/reward-center/mission-rewards") {
+          return await adminRewardCenterHandlers.handleCreateMissionReward(authedCtx);
+        }
+        if (/^\/api\/admin\/reward-center\/mission-rewards\/[A-Za-z0-9_-]+$/.test(pathname)) {
+          const missionRecordId = pathname.split("/")[5];
+          if (method === "PUT" || method === "PATCH") {
+            return await adminRewardCenterHandlers.handleUpdateMissionReward(authedCtx, missionRecordId);
+          }
+          if (method === "DELETE") {
+            return await adminRewardCenterHandlers.handleDeleteMissionReward(authedCtx, missionRecordId);
+          }
+        }
+        if (method === "GET" && pathname === "/api/admin/reward-center/campaigns") {
+          return await adminRewardCenterHandlers.handleListCampaigns(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/reward-center/campaigns") {
+          return await adminRewardCenterHandlers.handleCreateCampaign(authedCtx);
+        }
+        if (/^\/api\/admin\/reward-center\/campaigns\/[^/]+$/.test(pathname)) {
+          const campaignId = pathname.slice("/api/admin/reward-center/campaigns/".length);
+          if (method === "PUT" || method === "PATCH") {
+            return await adminRewardCenterHandlers.handleUpdateCampaign(authedCtx, campaignId);
+          }
+          if (method === "DELETE") {
+            return await adminRewardCenterHandlers.handleDeleteCampaign(authedCtx, campaignId);
+          }
+        }
+        if (method === "GET" && pathname === "/api/admin/reward-center/emergency") {
+          return await adminRewardCenterHandlers.handleGetEmergencyControls(authedCtx);
+        }
+        if ((method === "PUT" || method === "POST") && pathname === "/api/admin/reward-center/emergency") {
+          return await adminRewardCenterHandlers.handleUpdateEmergencyControls(authedCtx);
+        }
+      }
+
       return jsonResponse({ status: "error", code: "NOT_FOUND", message: `Route ${method} ${pathname} not found` }, 404);
     } catch (unhandledErr) {
       const errMsg = String(unhandledErr?.message || unhandledErr);
@@ -1359,6 +1465,7 @@ export function createTelegramServerlessApp({
     adminCoreHandlers,
     adminCommerceAdsHandlers,
     adminAlertEconomyHandlers,
+    adminRewardCenterHandlers,
     handleRequest,
   });
 }
