@@ -27,6 +27,7 @@ import { createAdminMembershipHandlers } from "./admin-membership.js";
 import { createAdminCommerceAdsHandlers } from "./admin-commerce-ads.js";
 import { createAdminAlertEconomyHandlers } from "./admin-alert-economy.js";
 import { createAdminRewardCenterHandlers } from "./admin-reward-center.js";
+import { createAdminNotificationPlatformHandlers } from "./admin-notification-platform.js";
 import { resolveStagingConfig } from "./staging-config.js";
 
 const CORS_HEADERS = Object.freeze({
@@ -309,6 +310,11 @@ export function createTelegramServerlessApp({
   });
 
   const adminRewardCenterHandlers = createAdminRewardCenterHandlers({
+    prefix: p,
+    nowMs,
+  });
+
+  const adminNotificationPlatformHandlers = createAdminNotificationPlatformHandlers({
     prefix: p,
     nowMs,
   });
@@ -1440,6 +1446,41 @@ export function createTelegramServerlessApp({
         }
       }
 
+      // ── Batch 2D-3: Admin Notification Platform Routes (7 patterns / 8 actions, RBAC: broadcast)
+      if (pathname.startsWith("/api/admin/notifications/")) {
+        const adminCheck = requirePermissionGate("broadcast");
+        if (adminCheck) return adminCheck;
+
+        if (method === "GET" && pathname === "/api/admin/notifications/analytics") {
+          return await adminNotificationPlatformHandlers.handleAdminAnalytics(authedCtx);
+        }
+        if (method === "GET" && pathname === "/api/admin/notifications/templates") {
+          return await adminNotificationPlatformHandlers.handleListTemplates(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/notifications/templates") {
+          return await adminNotificationPlatformHandlers.handleCreateTemplate(authedCtx);
+        }
+        if (/^\/api\/admin\/notifications\/templates\/[A-Za-z0-9_-]+$/.test(pathname)) {
+          const templateId = pathname.split("/")[5];
+          if (method === "PUT" || method === "PATCH") {
+            return await adminNotificationPlatformHandlers.handleUpdateTemplate(authedCtx, templateId);
+          }
+          if (method === "DELETE") {
+            return await adminNotificationPlatformHandlers.handleDeleteTemplate(authedCtx, templateId);
+          }
+        }
+        if (method === "GET" && pathname === "/api/admin/notifications/broadcasts") {
+          return await adminNotificationPlatformHandlers.handleListBroadcasts(authedCtx);
+        }
+        if (method === "POST" && pathname === "/api/admin/notifications/broadcasts") {
+          return await adminNotificationPlatformHandlers.handleCreateBroadcast(authedCtx);
+        }
+        if (method === "POST" && /^\/api\/admin\/notifications\/broadcasts\/[A-Za-z0-9_-]+\/send$/.test(pathname)) {
+          const broadcastId = pathname.split("/")[5];
+          return await adminNotificationPlatformHandlers.handleProcessBroadcast(authedCtx, broadcastId);
+        }
+      }
+
       return jsonResponse({ status: "error", code: "NOT_FOUND", message: `Route ${method} ${pathname} not found` }, 404);
     } catch (unhandledErr) {
       const errMsg = String(unhandledErr?.message || unhandledErr);
@@ -1466,6 +1507,7 @@ export function createTelegramServerlessApp({
     adminCommerceAdsHandlers,
     adminAlertEconomyHandlers,
     adminRewardCenterHandlers,
+    adminNotificationPlatformHandlers,
     handleRequest,
   });
 }

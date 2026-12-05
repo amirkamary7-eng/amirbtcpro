@@ -115,6 +115,11 @@ export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
   Object.freeze({ pattern: /^\/api\/admin\/reward-center\/campaigns$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/reward-center\/campaigns\/[^/]+$/, methods: Object.freeze(new Set(["PUT", "PATCH", "DELETE"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/reward-center\/emergency$/, methods: Object.freeze(new Set(["GET", "PUT", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/notifications\/analytics$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/notifications\/templates$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/notifications\/templates\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["PUT", "PATCH", "DELETE"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/notifications\/broadcasts$/, methods: Object.freeze(new Set(["GET", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/notifications\/broadcasts\/[A-Za-z0-9_-]+\/send$/, methods: Object.freeze(new Set(["POST"])) }),
 ]);
 
 export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
