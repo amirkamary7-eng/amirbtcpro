@@ -307,6 +307,92 @@ function safeParseJsonObject(raw, fallback = {}) {
   }
 }
 
+function formatEpochIso(val) {
+  const sec = parseTimestampSec(val);
+  if (sec === null) return null;
+  const d = new Date(sec * 1000);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+const VALID_PLATFORM_NOTIFICATION_ID_REGEX = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function normalizePlatformNotificationId(rawId) {
+  if (rawId === null || rawId === undefined) return "";
+  let decoded = String(rawId);
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    return "";
+  }
+  const trimmed = decoded.trim();
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    !VALID_PLATFORM_NOTIFICATION_ID_REGEX.test(trimmed)
+  ) {
+    return "";
+  }
+  return trimmed;
+}
+
+function mapPlatformNotificationRow(r) {
+  return {
+    id: r.id,
+    user_id: String(r.user_id),
+    type: r.type || "system",
+    title: r.title || "",
+    message: r.message || "",
+    metadata: safeParseJsonObject(r.metadata, {}),
+    read_status: Boolean(Number(r.read_status) === 1 || r.read_status === true),
+    priority: r.priority || "medium",
+    category: r.category || "system",
+    channel: r.channel || "mini_app",
+    status: r.status || "delivered",
+    archived: Boolean(Number(r.archived) === 1 || r.archived === true),
+    action_url: r.action_url ?? null,
+    icon: r.icon ?? null,
+    created_at: formatEpochIso(r.created_at),
+    read_at: formatEpochIso(r.read_at),
+  };
+}
+
+const ALLOWED_USER_ALERT_QUOTA_TYPES = Object.freeze(
+  new Set(["price_alert", "price_target", "calendar_alert", "breaking_news"])
+);
+
+const USER_ALERT_CONFIG_DEFAULTS = Object.freeze({
+  price_alert: Object.freeze({
+    alert_type: "price_alert",
+    is_enabled: true,
+    free_per_day: 3,
+    premium_free_per_day: 10,
+    cost_per_extra: 5,
+  }),
+  price_target: Object.freeze({
+    alert_type: "price_target",
+    is_enabled: true,
+    free_per_day: 3,
+    premium_free_per_day: 10,
+    cost_per_extra: 5,
+  }),
+  calendar_alert: Object.freeze({
+    alert_type: "calendar_alert",
+    is_enabled: false,
+    free_per_day: 3,
+    premium_free_per_day: 10,
+    cost_per_extra: 5,
+  }),
+  breaking_news: Object.freeze({
+    alert_type: "breaking_news",
+    is_enabled: false,
+    free_per_day: 3,
+    premium_free_per_day: 10,
+    cost_per_extra: 5,
+  }),
+});
+
 const VPN_PLANS = Object.freeze([
   Object.freeze({ id: "vpn_1gb", gb: 1, costAb: 200, premiumOnly: false, durationDays: 7, durationFa: "۷ روز", durationEn: "7 days", planName: "VPN 1GB (7 days)" }),
   Object.freeze({ id: "vpn_2gb", gb: 2, costAb: 200, premiumOnly: true, durationDays: 7, durationFa: "۷ روز", durationEn: "7 days", planName: "VPN 2GB (7 days)" }),
@@ -2684,6 +2770,113 @@ export function createCoreEndpointHandlers({
       });
     },
 
+    async handleGetAlertQuota(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/alerts/quota");
+      const uid = String(ctx.user.id);
+      const rawTypeParam = ctx.query?.get("type");
+      let requestedType = "price_alert";
+      if (rawTypeParam !== null && rawTypeParam !== undefined && String(rawTypeParam).trim() !== "") {
+        let decoded = String(rawTypeParam);
+        try {
+          decoded = decodeURIComponent(decoded);
+        } catch {
+          return ctx.json({ status: "error", code: "INVALID_ALERT_TYPE", message: "Invalid alert type" }, 400);
+        }
+        requestedType = decoded.trim();
+        if (!ALLOWED_USER_ALERT_QUOTA_TYPES.has(requestedType)) {
+          return ctx.json({ status: "error", code: "INVALID_ALERT_TYPE", message: "Invalid alert type" }, 400);
+        }
+      }
+
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const todayStr = getTehranDateString(nowMs);
+      const isPriceType = requestedType === "price_alert" || requestedType === "price_target";
+
+      let cfgRow = null;
+      if (isPriceType) {
+        const cfgRows = await ctx.db.all(
+          `SELECT alert_type, is_enabled, free_per_day, cost_per_extra, premium_free_per_day
+           FROM ${p}alert_config
+           WHERE alert_type IN ('price_alert', 'price_target')`
+        );
+        cfgRow =
+          (cfgRows || []).find((r) => r.alert_type === "price_alert") ||
+          (cfgRows || []).find((r) => r.alert_type === "price_target") ||
+          null;
+      } else {
+        cfgRow = await ctx.db.get(
+          `SELECT alert_type, is_enabled, free_per_day, cost_per_extra, premium_free_per_day
+           FROM ${p}alert_config
+           WHERE alert_type = :atype`,
+          { ":atype": requestedType }
+        );
+      }
+
+      const fallbackCfg = USER_ALERT_CONFIG_DEFAULTS[requestedType] || USER_ALERT_CONFIG_DEFAULTS.price_alert;
+      const freePerDay = Number(
+        cfgRow?.free_per_day !== undefined && cfgRow?.free_per_day !== null
+          ? cfgRow.free_per_day
+          : fallbackCfg.free_per_day
+      );
+      const rawPremiumFree =
+        cfgRow?.premium_free_per_day !== undefined && cfgRow?.premium_free_per_day !== null
+          ? Number(cfgRow.premium_free_per_day)
+          : fallbackCfg.premium_free_per_day;
+      const premiumFreePerDay = Number.isFinite(rawPremiumFree) && rawPremiumFree > 0 ? rawPremiumFree : freePerDay;
+      const costPerExtra = Number(
+        cfgRow?.cost_per_extra !== undefined && cfgRow?.cost_per_extra !== null
+          ? cfgRow.cost_per_extra
+          : fallbackCfg.cost_per_extra
+      );
+      const isEnabled =
+        cfgRow?.is_enabled !== undefined && cfgRow?.is_enabled !== null
+          ? Boolean(Number(cfgRow.is_enabled) === 1 || cfgRow.is_enabled === true)
+          : fallbackCfg.is_enabled;
+
+      const config = {
+        alert_type: requestedType,
+        is_enabled: isEnabled,
+        free_per_day: freePerDay,
+        premium_free_per_day: premiumFreePerDay,
+        cost_per_extra: costPerExtra,
+      };
+
+      let usedToday = 0;
+      if (isPriceType) {
+        const quotaRows = await ctx.db.all(
+          `SELECT alert_type, used_count
+           FROM ${p}alert_quota
+           WHERE user_id = :uid
+             AND alert_type IN ('price_alert', 'price_target')
+             AND quota_date = :dt`,
+          { ":uid": uid, ":dt": todayStr }
+        );
+        usedToday = (quotaRows || []).reduce((acc, r) => acc + Math.max(0, Number(r?.used_count || 0)), 0);
+      } else {
+        const quotaRow = await ctx.db.get(
+          `SELECT used_count
+           FROM ${p}alert_quota
+           WHERE user_id = :uid
+             AND alert_type = :atype
+             AND quota_date = :dt`,
+          { ":uid": uid, ":atype": requestedType, ":dt": todayStr }
+        );
+        usedToday = Math.max(0, Number(quotaRow?.used_count || 0));
+      }
+
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      const effectiveFreePerDay = isPremium ? (config.premium_free_per_day || config.free_per_day) : config.free_per_day;
+      const freeRemaining = Math.max(0, effectiveFreePerDay - usedToday);
+
+      return ctx.json({
+        status: "success",
+        usedToday,
+        freeRemaining,
+        config,
+      });
+    },
+
     async handleCreateAlert(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/alerts");
       const uid = String(ctx.user.id);
@@ -2699,23 +2892,44 @@ export function createCoreEndpointHandlers({
       const nowSec = Math.floor(nowMs / 1000);
       await ensureUserRecord(ctx.db, ctx.user, { nowSec });
 
-      // Check alert quota & economy config
-      const todayStr = new Date(nowMs).toISOString().slice(0, 10);
-      const cfg = await ctx.db.get(
-        `SELECT free_per_day, cost_per_extra, premium_free_per_day, is_enabled
-         FROM ${p}alert_config WHERE alert_type = 'price_target'`
+      // Check alert quota & economy config (Tehran date + Batch 2D-1 price_alert priority with price_target fallback)
+      const todayStr = getTehranDateString(nowMs);
+      const cfgRows = await ctx.db.all(
+        `SELECT alert_type, free_per_day, cost_per_extra, premium_free_per_day, is_enabled
+         FROM ${p}alert_config
+         WHERE alert_type IN ('price_alert', 'price_target')`
       );
+      const cfg =
+        (cfgRows || []).find((r) => r.alert_type === "price_alert") ||
+        (cfgRows || []).find((r) => r.alert_type === "price_target") ||
+        null;
       if (cfg && Number(cfg.is_enabled) === 0) {
         return ctx.json({ status: "error", code: "ALERTS_DISABLED", message: "Price alerts are temporarily disabled" }, 503);
       }
 
-      const quotaRow = await ctx.db.get(
-        `SELECT used_count FROM ${p}alert_quota
-         WHERE user_id = :uid AND alert_type = 'price_target' AND quota_date = :dt`,
+      const quotaRows = await ctx.db.all(
+        `SELECT alert_type, used_count
+         FROM ${p}alert_quota
+         WHERE user_id = :uid
+           AND alert_type IN ('price_alert', 'price_target')
+           AND quota_date = :dt`,
         { ":uid": uid, ":dt": todayStr }
       );
-      const usedToday = Number(quotaRow?.used_count || 0);
-      const freeLimit = Number(cfg?.free_per_day ?? 3);
+      const usedToday = (quotaRows || []).reduce((acc, r) => acc + Math.max(0, Number(r?.used_count || 0)), 0);
+      const targetQuotaAlertType =
+        (quotaRows || []).find((r) => r.alert_type === "price_alert")?.alert_type ||
+        (quotaRows || [])[0]?.alert_type ||
+        "price_alert";
+
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      const baseFreeLimit = Number(cfg?.free_per_day ?? 3);
+      const rawPremiumLimit =
+        cfg?.premium_free_per_day !== undefined && cfg?.premium_free_per_day !== null
+          ? Number(cfg.premium_free_per_day)
+          : 10;
+      const effectivePremiumLimit =
+        Number.isFinite(rawPremiumLimit) && rawPremiumLimit > 0 ? rawPremiumLimit : baseFreeLimit;
+      const freeLimit = isPremium ? effectivePremiumLimit : baseFreeLimit;
       const extraCost = Number(cfg?.cost_per_extra ?? 5);
 
       let chargedTx = null;
@@ -2758,14 +2972,14 @@ export function createCoreEndpointHandlers({
         }
         await ctx.db.run(
           `INSERT INTO ${p}alert_quota (user_id, alert_type, used_count, quota_date)
-           SELECT :uid, 'price_target', 1, :dt
+           SELECT :uid, :atype, 1, :dt
            FROM (SELECT 1)
            WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
            ON CONFLICT(user_id, alert_type, quota_date) DO UPDATE SET
              used_count = ${p}alert_quota.used_count + 1,
              updated_at = unixepoch()
            WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
-          { ":uid": uid, ":dt": todayStr, ":nowSec": nowSec }
+          { ":uid": uid, ":atype": targetQuotaAlertType, ":dt": todayStr, ":nowSec": nowSec }
         );
         insertedAlert = await ctx.db.get(
           `SELECT id, user_id, symbol, price, direction, status, created_at FROM ${p}price_alerts WHERE id = :id`,
@@ -2907,6 +3121,59 @@ export function createCoreEndpointHandlers({
           { ":tid": t.id }
         );
         result.push({ ...t, replies: replies || [] });
+      }
+      return ctx.json({ status: "success", tickets: result });
+    },
+
+    async handleListAllTickets(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/tickets/all");
+      const canViewAsAdmin = Boolean(
+        ctx.isAdmin &&
+          (ctx.isSuperAdmin ||
+            (typeof ctx.hasPermission === "function" && ctx.hasPermission("tickets.view")))
+      );
+      if (!canViewAsAdmin) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "FORBIDDEN_ADMIN_ONLY",
+            message: "Administrator permission 'tickets.view' required",
+          },
+          403
+        );
+      }
+
+      const tickets = await ctx.db.all(
+        `SELECT * FROM ${p}tickets ORDER BY created_at DESC, id DESC`
+      );
+      const result = [];
+      for (const t of tickets || []) {
+        const rawReplies = await ctx.db.all(
+          `SELECT id, ticket_id, sender_type, sender_id, message, created_at
+           FROM ${p}ticket_replies
+           WHERE ticket_id = :tid
+           ORDER BY created_at ASC, id ASC`,
+          { ":tid": String(t.id) }
+        );
+        const replies = (rawReplies || []).map((r) => {
+          const senderType = String(r.sender_type || "user").trim().toLowerCase() === "admin" ? "admin" : "user";
+          return {
+            id: r.id,
+            ticket_id: String(r.ticket_id),
+            sender_type: senderType,
+            sender_id: r.sender_id !== undefined && r.sender_id !== null ? String(r.sender_id) : null,
+            from: senderType,
+            message: String(r.message ?? ""),
+            created_at: r.created_at,
+            at: formatEpochIso(r.created_at) ?? r.created_at,
+          };
+        });
+        result.push({
+          ...t,
+          id: String(t.id),
+          user_id: String(t.user_id),
+          replies,
+        });
       }
       return ctx.json({ status: "success", tickets: result });
     },
@@ -6054,6 +6321,48 @@ export function createCoreEndpointHandlers({
       });
     },
 
+    async handleSessionEnd(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/sessions/end");
+      const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const fenceRow = await ctx.db.get(
+        `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      if (Number(fenceRow?.allowed || 0) !== 1) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "SESSION_END_FENCED",
+            message: "Session termination blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      await ctx.db.run(
+        `UPDATE ${p}users
+         SET last_active_at = 0,
+             updated_at = :nowSec
+         WHERE telegram_id = :uid
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+
+      const cutoffSec = nowSec - 360;
+      const countRow = await ctx.db.get(
+        `SELECT COUNT(*) AS cnt
+         FROM ${p}users
+         WHERE last_active_at > 0
+           AND (last_active_at >= :cutoffSec OR last_active_at >= unixepoch() - 360)`,
+        { ":cutoffSec": cutoffSec }
+      );
+      return ctx.json({
+        status: "success",
+        online_count: Math.max(0, Number(countRow?.cnt || 0)),
+      });
+    },
+
     async handleUnreadNotificationsCount(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/notifications/unread-count");
       const uid = String(ctx.user.id);
@@ -7830,6 +8139,263 @@ export function createCoreEndpointHandlers({
         );
       }
       return ctx.json({ status: "success", settings: merged });
+    },
+
+    // ── Batch 2D-4: Notification Platform User Endpoints (6 Routes) ────────
+    async handleListPlatformNotifications(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/notifications/platform/list");
+      const uid = String(ctx.user.id);
+
+      const rawLimit = ctx.query?.get("limit");
+      let limit = 20;
+      if (rawLimit !== null && rawLimit !== undefined && String(rawLimit).trim() !== "") {
+        const parsedLimit = parseInt(String(rawLimit).trim(), 10);
+        if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+          return ctx.json({ status: "error", code: "INVALID_PAGINATION", message: "limit must be a positive integer" }, 400);
+        }
+        limit = Math.min(Math.max(1, parsedLimit), 50);
+      }
+
+      const rawOffset = ctx.query?.get("offset");
+      let offset = 0;
+      if (rawOffset !== null && rawOffset !== undefined && String(rawOffset).trim() !== "") {
+        const parsedOffset = parseInt(String(rawOffset).trim(), 10);
+        if (!Number.isFinite(parsedOffset) || parsedOffset < 0) {
+          return ctx.json({ status: "error", code: "INVALID_PAGINATION", message: "offset must be a non-negative integer" }, 400);
+        }
+        offset = Math.max(0, parsedOffset);
+      }
+
+      const rawCategory = String(ctx.query?.get("category") ?? "").trim();
+      let category = null;
+      if (rawCategory && rawCategory.toLowerCase() !== "all") {
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(rawCategory)) {
+          return ctx.json({ status: "error", code: "INVALID_CATEGORY", message: "Invalid notification category" }, 400);
+        }
+        category = rawCategory;
+      }
+
+      const rawUnread = String(ctx.query?.get("unread") ?? "").trim().toLowerCase();
+      const unreadOnly = rawUnread === "true" || rawUnread === "1";
+
+      const rawArchived = String(ctx.query?.get("archived") ?? "").trim().toLowerCase();
+      const includeArchived = rawArchived === "true" || rawArchived === "1";
+
+      const conditions = ["user_id = :uid", "deleted_at IS NULL"];
+      const params = { ":uid": uid };
+
+      if (!includeArchived) {
+        conditions.push("COALESCE(archived, 0) = 0");
+      }
+      if (category !== null) {
+        conditions.push("category = :category");
+        params[":category"] = category;
+      }
+      if (unreadOnly) {
+        conditions.push("COALESCE(read_status, 0) = 0");
+      }
+
+      const whereSql = conditions.join(" AND ");
+      const [countRow, rows] = await Promise.all([
+        ctx.db.get(
+          `SELECT COUNT(*) AS cnt FROM ${p}notifications WHERE ${whereSql}`,
+          params
+        ),
+        ctx.db.all(
+          `SELECT id, user_id, type, title, message, metadata, read_status, priority,
+                  category, channel, status, archived, action_url, icon, created_at, read_at
+           FROM ${p}notifications
+           WHERE ${whereSql}
+           ORDER BY created_at DESC, id DESC
+           LIMIT :limit OFFSET :offset`,
+          { ...params, ":limit": limit, ":offset": offset }
+        ),
+      ]);
+
+      const total = Number(countRow?.cnt || 0);
+      const notifications = (rows || []).map(mapPlatformNotificationRow);
+
+      return ctx.json({
+        status: "success",
+        notifications,
+        total,
+        hasMore: offset + limit < total,
+      });
+    },
+
+    async handlePlatformUnreadCount(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/notifications/platform/unread-count");
+      const uid = String(ctx.user.id);
+      const row = await ctx.db.get(
+        `SELECT COUNT(*) AS cnt
+         FROM ${p}notifications
+         WHERE user_id = :uid
+           AND COALESCE(read_status, 0) = 0
+           AND COALESCE(archived, 0) = 0
+           AND deleted_at IS NULL`,
+        { ":uid": uid }
+      );
+      const count = Number(row?.cnt || 0);
+      return ctx.json({
+        status: "success",
+        count,
+        unread_count: count,
+      });
+    },
+
+    async handleMarkPlatformNotificationRead(ctx, rawNotifId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/notifications/platform/:id/read");
+      const uid = String(ctx.user.id);
+      const notifId = normalizePlatformNotificationId(rawNotifId);
+      if (!notifId) {
+        return ctx.json({ status: "error", code: "INVALID_NOTIFICATION_ID", message: "Invalid notification ID" }, 400);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const updRes = await ctx.db.run(
+        `UPDATE ${p}notifications
+         SET read_status = 1,
+             read_at = COALESCE(read_at, :nowSec)
+         WHERE (id = :idStr OR CAST(id AS TEXT) = :idStr)
+           AND user_id = :uid
+           AND deleted_at IS NULL
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":idStr": notifId, ":uid": uid, ":nowSec": nowSec }
+      );
+
+      if (Number(updRes?.rowsAffected ?? updRes?.changes ?? 0) === 0) {
+        const fenceRow = await ctx.db.get(
+          `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+          { ":uid": uid, ":nowSec": nowSec }
+        );
+        if (Number(fenceRow?.allowed || 0) !== 1) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "NOTIFICATIONS_READ_FENCED",
+              message: "Notification update blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Notification not found" }, 404);
+      }
+
+      return ctx.json({ status: "success", id: notifId, read: true });
+    },
+
+    async handleMarkAllPlatformNotificationsRead(ctx) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/notifications/platform/read-all");
+      const uid = String(ctx.user.id);
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+
+      const fenceRow = await ctx.db.get(
+        `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      if (Number(fenceRow?.allowed || 0) !== 1) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "NOTIFICATIONS_READ_ALL_FENCED",
+            message: "Notification update blocked by active maintenance or account deletion",
+          },
+          503
+        );
+      }
+
+      const updRes = await ctx.db.run(
+        `UPDATE ${p}notifications
+         SET read_status = 1,
+             read_at = :nowSec
+         WHERE user_id = :uid
+           AND COALESCE(read_status, 0) = 0
+           AND deleted_at IS NULL
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":uid": uid, ":nowSec": nowSec }
+      );
+      const count = Number(updRes?.rowsAffected ?? updRes?.changes ?? 0);
+      return ctx.json({ status: "success", count, read_all: true });
+    },
+
+    async handleArchivePlatformNotification(ctx, rawNotifId) {
+      assertPublicDbProxyEnforced(ctx.db, "POST /api/notifications/platform/:id/archive");
+      const uid = String(ctx.user.id);
+      const notifId = normalizePlatformNotificationId(rawNotifId);
+      if (!notifId) {
+        return ctx.json({ status: "error", code: "INVALID_NOTIFICATION_ID", message: "Invalid notification ID" }, 400);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const updRes = await ctx.db.run(
+        `UPDATE ${p}notifications
+         SET archived = 1
+         WHERE (id = :idStr OR CAST(id AS TEXT) = :idStr)
+           AND user_id = :uid
+           AND deleted_at IS NULL
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":idStr": notifId, ":uid": uid, ":nowSec": nowSec }
+      );
+
+      if (Number(updRes?.rowsAffected ?? updRes?.changes ?? 0) === 0) {
+        const fenceRow = await ctx.db.get(
+          `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+          { ":uid": uid, ":nowSec": nowSec }
+        );
+        if (Number(fenceRow?.allowed || 0) !== 1) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "NOTIFICATIONS_ARCHIVE_FENCED",
+              message: "Notification archive blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Notification not found" }, 404);
+      }
+
+      return ctx.json({ status: "success", id: notifId, archived: true });
+    },
+
+    async handleDeletePlatformNotification(ctx, rawNotifId) {
+      assertPublicDbProxyEnforced(ctx.db, "DELETE /api/notifications/platform/:id");
+      const uid = String(ctx.user.id);
+      const notifId = normalizePlatformNotificationId(rawNotifId);
+      if (!notifId) {
+        return ctx.json({ status: "error", code: "INVALID_NOTIFICATION_ID", message: "Invalid notification ID" }, 400);
+      }
+
+      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const delRes = await ctx.db.run(
+        `UPDATE ${p}notifications
+         SET deleted_at = :nowSec
+         WHERE (id = :idStr OR CAST(id AS TEXT) = :idStr)
+           AND user_id = :uid
+           AND deleted_at IS NULL
+           AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+        { ":idStr": notifId, ":uid": uid, ":nowSec": nowSec }
+      );
+
+      if (Number(delRes?.rowsAffected ?? delRes?.changes ?? 0) === 0) {
+        const fenceRow = await ctx.db.get(
+          `SELECT CASE WHEN ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")} THEN 1 ELSE 0 END AS allowed`,
+          { ":uid": uid, ":nowSec": nowSec }
+        );
+        if (Number(fenceRow?.allowed || 0) !== 1) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "NOTIFICATIONS_DELETE_FENCED",
+              message: "Notification deletion blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        return ctx.json({ status: "error", code: "NOT_FOUND", message: "Notification not found" }, 404);
+      }
+
+      return ctx.json({ status: "success", id: notifId, deleted: true });
     },
 
     // ── Direct User Bot Notify (POST /api/notify) ──────────────────────────

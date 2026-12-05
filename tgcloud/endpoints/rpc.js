@@ -122,6 +122,22 @@ export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
   Object.freeze({ pattern: /^\/api\/admin\/notifications\/broadcasts\/[A-Za-z0-9_-]+\/send$/, methods: Object.freeze(new Set(["POST"])) }),
 ]);
 
+export const ALLOWED_USER_PLATFORM_RPC_ROUTES = Object.freeze([
+  Object.freeze({ pattern: /^\/api\/notifications\/platform\/settings$/, methods: Object.freeze(new Set(["GET", "PUT", "POST"])) }),
+  Object.freeze({ pattern: /^\/api\/notifications\/platform\/list$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/notifications\/platform\/unread-count$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/notifications\/platform\/read-all$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/notifications\/platform\/[A-Za-z0-9_.:-]{1,128}\/read$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/notifications\/platform\/[A-Za-z0-9_.:-]{1,128}\/archive$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({
+    pattern: /^\/api\/notifications\/platform\/(?!list$|unread-count$|read-all$|settings$)[A-Za-z0-9_.:-]{1,128}$/,
+    methods: Object.freeze(new Set(["DELETE"])),
+  }),
+  Object.freeze({ pattern: /^\/api\/alerts\/quota$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/sessions\/end$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/tickets\/all$/, methods: Object.freeze(new Set(["GET"])) }),
+]);
+
 export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/$/,
   /^\/api\/health$/,
@@ -135,7 +151,7 @@ export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/api\/analyses(?:\/[A-Za-z0-9_-]+(?:\/view)?)?$/,
   /^\/api\/charts\/resolve$/,
   /^\/api\/calendar\/(?:events|reminders(?:\/(?:[A-Za-z0-9_.~!*'():@,;+=-]|%[0-9A-Fa-f]{2})+)?)$/,
-  /^\/api\/sessions\/(?:heartbeat|online)$/,
+  /^\/api\/sessions\/(?:heartbeat|online|end)$/,
   /^\/api\/advertisements\/(?:popups(?:\/[A-Za-z0-9_-]+(?:\/shown)?)?|required-channels|image\/[A-Za-z0-9_.-]+)$/,
   /^\/api\/content\/[A-Za-z0-9_-]+$/,
   /^\/api\/users\/(?:bootstrap|me(?:\/settings)?|lang|beta-seen|check-join)$/,
@@ -151,11 +167,12 @@ export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/api\/campaigns(?:\/[A-Za-z0-9_-]+(?:\/register)?)?$/,
   /^\/api\/cosmetics(?:\/(?:catalog|me|mine|purchase|equip|avatar\/upload|[A-Za-z0-9_-]+\/(?:purchase|activate)))?$/,
   /^\/api\/rewards\/(?:vpn\/(?:plans|purchase)|purchases)$/,
-  /^\/api\/notifications(?:\/(?:unread-count|read-all|settings|platform\/settings|\d+(?:\/read)?))?$/,
+  /^\/api\/notifications(?:\/(?:unread-count|read-all|settings|platform\/(?:settings|list|unread-count|read-all|[A-Za-z0-9_.:-]{1,128}(?:\/(?:read|archive))?)|\d+(?:\/read)?))?$/,
   /^\/api\/notif-diag-report$/,
   /^\/api\/notify$/,
   /^\/api\/membership\/(?:status|requirement|rules(?:\/(?:accept|accepted))?|accept-rules|request|UID|welcome-shown|admin-Requests|admin-Users)$/,
   /^\/api\/assistant\/(?:limits|chat|Info|analyze|pro)$/,
+  ...ALLOWED_USER_PLATFORM_RPC_ROUTES.map((r) => r.pattern),
   ...ALLOWED_ADMIN_RPC_ROUTES.map((r) => r.pattern),
 ]);
 
@@ -208,6 +225,23 @@ export function isAllowedRpcRoute(pathname, method = null) {
     const upperMethod = method ? String(method).trim().toUpperCase() : null;
     for (let i = 0; i < ALLOWED_ADMIN_RPC_ROUTES.length; i++) {
       const entry = ALLOWED_ADMIN_RPC_ROUTES[i];
+      if (entry.pattern.test(pathname)) {
+        if (!upperMethod || entry.methods.has(upperMethod)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (
+    pathname.startsWith("/api/notifications/platform/") ||
+    pathname === "/api/alerts/quota" ||
+    pathname === "/api/sessions/end" ||
+    pathname === "/api/tickets/all"
+  ) {
+    const upperMethod = method ? String(method).trim().toUpperCase() : null;
+    for (let i = 0; i < ALLOWED_USER_PLATFORM_RPC_ROUTES.length; i++) {
+      const entry = ALLOWED_USER_PLATFORM_RPC_ROUTES[i];
       if (entry.pattern.test(pathname)) {
         if (!upperMethod || entry.methods.has(upperMethod)) {
           return true;

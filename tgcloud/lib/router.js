@@ -666,6 +666,9 @@ export function createTelegramServerlessApp({
       if (method === "POST" && pathname === "/api/sessions/heartbeat") {
         return await handlers.handleSessionHeartbeat(authedCtx);
       }
+      if (method === "POST" && pathname === "/api/sessions/end") {
+        return await handlers.handleSessionEnd(authedCtx);
+      }
 
       // ── Watchlist
       if (method === "GET" && pathname === "/api/watchlist") {
@@ -734,10 +737,13 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/alerts") {
         return await handlers.handleListAlerts(authedCtx);
       }
+      if (method === "GET" && pathname === "/api/alerts/quota") {
+        return await handlers.handleGetAlertQuota(authedCtx);
+      }
       if (method === "POST" && pathname === "/api/alerts") {
         return await handlers.handleCreateAlert(authedCtx);
       }
-      if (method === "DELETE" && /^\/api\/alerts\/[A-Za-z0-9_\-]+$/.test(pathname)) {
+      if (method === "DELETE" && /^\/api\/alerts\/(?!quota$)[A-Za-z0-9_\-]+$/.test(pathname)) {
         const alertId = pathname.split("/").pop();
         return await handlers.handleDeleteAlert(authedCtx, alertId);
       }
@@ -748,6 +754,11 @@ export function createTelegramServerlessApp({
       }
       if (method === "GET" && pathname === "/api/tickets") {
         return await handlers.handleListUserTickets(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/tickets/all") {
+        const adminCheck = requirePermissionGate("tickets.view");
+        if (adminCheck) return adminCheck;
+        return await handlers.handleListAllTickets(authedCtx);
       }
       if (method === "GET" && /^\/api\/tickets\/[^/]*\/messages$/.test(pathname)) {
         const ticketId = pathname.slice("/api/tickets/".length, -"/messages".length);
@@ -767,7 +778,7 @@ export function createTelegramServerlessApp({
         const ticketId = pathname.slice("/api/admin/tickets/".length, -"/reply".length);
         return await handlers.handleAdminReplyTicket(authedCtx, ticketId);
       }
-      if (method === "DELETE" && /^\/api\/tickets\/[A-Za-z0-9_\-]+$/.test(pathname)) {
+      if (method === "DELETE" && /^\/api\/tickets\/(?!all$)[A-Za-z0-9_\-]+$/.test(pathname)) {
         const ticketId = pathname.split("/").pop();
         return await handlers.handleDeleteTicket(authedCtx, ticketId);
       }
@@ -1012,6 +1023,30 @@ export function createTelegramServerlessApp({
       }
       if ((method === "PUT" || method === "POST") && pathname === "/api/notifications/platform/settings") {
         return await handlers.handleUpdateNotificationPlatformSettings(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/notifications/platform/list") {
+        return await handlers.handleListPlatformNotifications(authedCtx);
+      }
+      if (method === "GET" && pathname === "/api/notifications/platform/unread-count") {
+        return await handlers.handlePlatformUnreadCount(authedCtx);
+      }
+      if (method === "POST" && pathname === "/api/notifications/platform/read-all") {
+        return await handlers.handleMarkAllPlatformNotificationsRead(authedCtx);
+      }
+      if (method === "POST" && /^\/api\/notifications\/platform\/[^/]+\/read$/.test(pathname)) {
+        const notifId = pathname.split("/")[4];
+        return await handlers.handleMarkPlatformNotificationRead(authedCtx, notifId);
+      }
+      if (method === "POST" && /^\/api\/notifications\/platform\/[^/]+\/archive$/.test(pathname)) {
+        const notifId = pathname.split("/")[4];
+        return await handlers.handleArchivePlatformNotification(authedCtx, notifId);
+      }
+      if (
+        method === "DELETE" &&
+        /^\/api\/notifications\/platform\/(?!list$|unread-count$|read-all$|settings$)[^/]+$/.test(pathname)
+      ) {
+        const notifId = pathname.split("/")[4];
+        return await handlers.handleDeletePlatformNotification(authedCtx, notifId);
       }
       if (method === "GET" && pathname === "/api/notifications") {
         return await handlers.handleListNotifications(authedCtx);

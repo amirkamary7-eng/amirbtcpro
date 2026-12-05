@@ -415,13 +415,16 @@ describe("Batch 2D-1 / Phase 1 — Telegram-First Admin Alert Economy", () => {
       assert.equal(rpcRes.body.code, "RPC_ROUTE_NOT_ALLOWED");
     }
 
-    // Out-of-scope user quota endpoint MUST remain unimplemented (404 NOT_FOUND)
+    // User quota endpoint (implemented in Batch 2D-4) returns 200 with quota payload
     const quotaRes = await env.rpcHandler(
       { method: "GET", path: "/api/alerts/quota" },
       env.makePlatformCtx(SUPER_ADMIN_ID)
     );
-    assert.equal(quotaRes.status, 404);
-    assert.equal(quotaRes.body.code, "NOT_FOUND");
+    assert.equal(quotaRes.status, 200);
+    assert.equal(quotaRes.body.status, "success");
+    assert.equal(typeof quotaRes.body.usedToday, "number");
+    assert.equal(typeof quotaRes.body.freeRemaining, "number");
+    assert.equal(quotaRes.body.config?.alert_type, "price_alert");
   });
 
   it("3. Fail-Closed Auth & RBAC (`market.alerts`) Across All 3 Endpoints (RPC & Router)", async () => {
