@@ -98,6 +98,9 @@ export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
   Object.freeze({ pattern: /^\/api\/admin\/advertisements\/messages\/[A-Za-z0-9_-]{1,64}\/status$/, methods: Object.freeze(new Set(["POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/advertisements\/messages\/[A-Za-z0-9_-]{1,64}\/send$/, methods: Object.freeze(new Set(["POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/advertisements\/upload-image$/, methods: Object.freeze(new Set(["POST"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/alert-economy\/configs$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/alert-economy\/configs\/[^/]+$/, methods: Object.freeze(new Set(["PUT"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/alert-economy\/dashboard$/, methods: Object.freeze(new Set(["GET"])) }),
 ]);
 
 export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([

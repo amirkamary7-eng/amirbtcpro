@@ -44,6 +44,7 @@ function loadSources() {
     "admin-core.js",
     "admin-membership.js",
     "admin-commerce-ads.js",
+    "admin-alert-economy.js",
     "router.js",
   ];
 

@@ -25,6 +25,7 @@ import { createCoreEndpointHandlers } from "./core-endpoints.js";
 import { createAdminCoreHandlers } from "./admin-core.js";
 import { createAdminMembershipHandlers } from "./admin-membership.js";
 import { createAdminCommerceAdsHandlers } from "./admin-commerce-ads.js";
+import { createAdminAlertEconomyHandlers } from "./admin-alert-economy.js";
 import { resolveStagingConfig } from "./staging-config.js";
 
 const CORS_HEADERS = Object.freeze({
@@ -298,6 +299,11 @@ export function createTelegramServerlessApp({
     apiClient,
     prefix: p,
     webAppUrl: stagingConfig.webAppUrl,
+    nowMs,
+  });
+
+  const adminAlertEconomyHandlers = createAdminAlertEconomyHandlers({
+    prefix: p,
     nowMs,
   });
 
@@ -1310,6 +1316,24 @@ export function createTelegramServerlessApp({
         }
       }
 
+      // ── Batch 2D-1: Admin Alert Economy Routes (3 routes, RBAC: market.alerts)
+      if (method === "GET" && pathname === "/api/admin/alert-economy/configs") {
+        const adminCheck = requirePermissionGate("market.alerts");
+        if (adminCheck) return adminCheck;
+        return await adminAlertEconomyHandlers.handleAdminListAlertConfigs(authedCtx);
+      }
+      if (method === "PUT" && /^\/api\/admin\/alert-economy\/configs\/[^/]+$/.test(pathname)) {
+        const adminCheck = requirePermissionGate("market.alerts");
+        if (adminCheck) return adminCheck;
+        const alertType = pathname.slice("/api/admin/alert-economy/configs/".length);
+        return await adminAlertEconomyHandlers.handleAdminUpdateAlertConfig(authedCtx, alertType);
+      }
+      if (method === "GET" && pathname === "/api/admin/alert-economy/dashboard") {
+        const adminCheck = requirePermissionGate("market.alerts");
+        if (adminCheck) return adminCheck;
+        return await adminAlertEconomyHandlers.handleAdminAlertEconomyDashboard(authedCtx);
+      }
+
       return jsonResponse({ status: "error", code: "NOT_FOUND", message: `Route ${method} ${pathname} not found` }, 404);
     } catch (unhandledErr) {
       const errMsg = String(unhandledErr?.message || unhandledErr);
@@ -1334,6 +1358,7 @@ export function createTelegramServerlessApp({
     handlers,
     adminCoreHandlers,
     adminCommerceAdsHandlers,
+    adminAlertEconomyHandlers,
     handleRequest,
   });
 }
