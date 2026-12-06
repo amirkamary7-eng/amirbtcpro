@@ -702,6 +702,7 @@ export default async function (input) {
       timestamp: Math.floor(Date.now() / 1000),
       nonce: newsNonce,
       method: "POST",
+      path: "/api/internal/s2s/news/ingest",
       action: "ingest_news",
       bodyRaw: newsBody,
     });
@@ -736,6 +737,7 @@ export default async function (input) {
         nonce: newsNonce, // REPLAY!
         action: "ingest_news",
         method: "POST",
+        path: "/api/internal/s2s/news/ingest",
         timestamp: Math.floor(Date.now() / 1000),
       },
       opt
@@ -753,6 +755,7 @@ export default async function (input) {
         timestamp: Math.floor(Date.now() / 1000),
         nonce: "s2s_confuse_" + Date.now(),
         method: "GET",
+        path: "/api/internal/s2s/news/ingest",
         action: "ingest_news",
         bodyRaw: newsBody,
         signatureHex: newsSig,
@@ -777,6 +780,7 @@ export default async function (input) {
       timestamp: Math.floor(Date.now() / 1000),
       nonce: trigNonce1,
       method: "POST",
+      path: "/api/internal/s2s/alerts/trigger",
       action: "trigger_alert",
       bodyRaw: trigPayload,
     });
@@ -801,6 +805,7 @@ export default async function (input) {
       timestamp: Math.floor(Date.now() / 1000),
       nonce: trigNonce2,
       method: "POST",
+      path: "/api/internal/s2s/alerts/trigger",
       action: "trigger_alert",
       bodyRaw: trigPayload,
     });

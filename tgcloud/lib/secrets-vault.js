@@ -280,68 +280,221 @@ export function timingSafeEqualHex(a, b) {
   return diff === 0;
 }
 
+export const DEFAULT_S2S_SECRET_KEY_NAME = "CF_S2S_SHARED_SECRET";
+
+export function parseStrictPositiveSafeInt(raw) {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d{1,15}$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+export function normalizeS2sMethod(rawMethod) {
+  if (typeof rawMethod !== "string") return null;
+  const trimmed = rawMethod.trim().toUpperCase();
+  if (!/^[A-Z]{3,10}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function normalizeS2sPath(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  if (!rawPath || rawPath.length > 256) return null;
+  if (/[\x00-\x1f\x7f\s\\?#]/.test(rawPath)) return null;
+  if (/%2e|%2f|%5c/i.test(rawPath)) return null;
+  if (!rawPath.startsWith("/")) return null;
+  if (rawPath.includes("//")) return null;
+  const normalized = rawPath.replace(/\/+$/, "") || "/";
+  if (normalized === "/") return "/";
+  const segments = normalized.slice(1).split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return null;
+    if (!/^[A-Za-z0-9._~-]+$/.test(seg)) return null;
+  }
+  return normalized;
+}
+
+export function normalizeS2sAction(rawAction) {
+  if (typeof rawAction !== "string") return null;
+  const trimmed = rawAction.trim();
+  if (!/^[A-Za-z0-9_:-]{1,128}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function normalizeS2sNonce(rawNonce) {
+  if (typeof rawNonce !== "string") return null;
+  const trimmed = rawNonce.trim();
+  if (!/^[A-Za-z0-9._:-]{4,128}$/.test(trimmed)) return null;
+  if (trimmed.startsWith("mev:")) return null;
+  return trimmed;
+}
+
 /**
- * Builds the canonical S2S payload binding timestamp, nonce, HTTP method, action, and raw body:
- * `${timestamp}.${nonce}.${METHOD}.${action}.${bodyRaw}`
+ * Builds the versioned canonical S2S payload binding timestamp, nonce, HTTP method,
+ * normalized pathname, action, and raw body:
+ * `v2\n${timestamp}\n${nonce}\n${METHOD}\n${pathname}\n${action}\n${bodyRaw}`
  */
-export function buildS2sCanonicalString({ timestamp, nonce, method = "POST", action, bodyRaw = "" }) {
-  const normMethod = String(method || "POST").trim().toUpperCase();
-  return `${timestamp}.${nonce}.${normMethod}.${action}.${bodyRaw}`;
+export function buildS2sCanonicalString(
+  { timestamp, nonce, method, path, pathname, action, bodyRaw = "" },
+  options = {}
+) {
+  const ts = parseStrictPositiveSafeInt(timestamp);
+  if (ts === null) {
+    throw new Error("S2S_CANONICAL_INVALID_TIMESTAMP: timestamp must be a positive safe integer");
+  }
+  const cleanNonce = normalizeS2sNonce(nonce);
+  if (!cleanNonce) {
+    throw new Error("S2S_CANONICAL_INVALID_NONCE: nonce must be a valid non-empty identifier");
+  }
+  const normMethod = normalizeS2sMethod(method);
+  if (!normMethod) {
+    throw new Error("S2S_CANONICAL_INVALID_METHOD: HTTP method is required");
+  }
+  const rawPath = path !== undefined && path !== null ? path : pathname;
+  let normPath = "";
+  if (rawPath !== undefined && rawPath !== null) {
+    normPath = normalizeS2sPath(rawPath);
+    if (!normPath) {
+      throw new Error("S2S_CANONICAL_INVALID_PATH: path must be a normalized pathname starting with '/'");
+    }
+  } else if (options?.allowUnboundPath !== true) {
+    throw new Error("S2S_CANONICAL_PATH_REQUIRED: path is required in S2S canonical request");
+  }
+
+  const cleanAction = normalizeS2sAction(action);
+  if (!cleanAction) {
+    throw new Error("S2S_CANONICAL_INVALID_ACTION: action is required");
+  }
+  if (typeof bodyRaw !== "string") {
+    throw new Error("S2S_CANONICAL_INVALID_BODY: bodyRaw must be a string");
+  }
+
+  return `v2\n${ts}\n${cleanNonce}\n${normMethod}\n${normPath}\n${cleanAction}\n${bodyRaw}`;
 }
 
 /**
  * Verifies an incoming Cloudflare -> Telegram Serverless S2S request signature.
- * Canonical string binds HTTP method: `${timestamp}.${nonce}.${METHOD}.${action}.${bodyRaw}`
+ * Strictly binds HTTP method and normalized path using `CF_S2S_SHARED_SECRET`.
  * Supports both active `secret_val` and unexpired `previous_secret_val` during key rotation.
  */
 export async function verifyS2sHmac(
   db,
-  { keyName = "CF_S2S_HMAC_SECRET", timestamp, nonce, method = "POST", action, bodyRaw = "", signatureHex },
+  {
+    keyName = DEFAULT_S2S_SECRET_KEY_NAME,
+    secretKeyName,
+    timestamp,
+    nonce,
+    method,
+    path,
+    pathname,
+    action,
+    bodyRaw = "",
+    signatureHex,
+  },
   options = {}
 ) {
-  const record = await getSecretRecord(db, keyName, {
+  if (secretKeyName !== undefined) {
+    return { ok: false, error: "LEGACY_SECRET_KEY_NAME_UNSUPPORTED" };
+  }
+
+  const cleanKeyName = typeof keyName === "string" ? keyName.trim() : "";
+  if (!cleanKeyName) {
+    return { ok: false, error: "INVALID_SECRET_KEY_NAME" };
+  }
+
+  const ts = parseStrictPositiveSafeInt(timestamp);
+  if (ts === null) {
+    return { ok: false, error: "INVALID_TIMESTAMP" };
+  }
+
+  const cleanNonce = normalizeS2sNonce(nonce);
+  if (!cleanNonce) {
+    return { ok: false, error: "MISSING_OR_INVALID_NONCE" };
+  }
+
+  const normMethod = normalizeS2sMethod(method);
+  if (!normMethod) {
+    return { ok: false, error: "MISSING_OR_INVALID_METHOD" };
+  }
+
+  const normPath = normalizeS2sPath(path !== undefined && path !== null ? path : pathname);
+  if (!normPath) {
+    return { ok: false, error: "MISSING_OR_INVALID_PATH" };
+  }
+
+  const cleanAction = normalizeS2sAction(action);
+  if (!cleanAction) {
+    return { ok: false, error: "MISSING_OR_INVALID_ACTION" };
+  }
+
+  if (typeof bodyRaw !== "string") {
+    return { ok: false, error: "INVALID_BODY_RAW" };
+  }
+
+  const cleanSig = typeof signatureHex === "string" ? signatureHex.trim().toLowerCase() : "";
+  if (!/^[0-9a-f]{64}$/.test(cleanSig)) {
+    return { ok: false, error: "INVALID_SIGNATURE_FORMAT" };
+  }
+
+  let nowSec;
+  if (options.nowSec !== undefined && options.nowSec !== null) {
+    nowSec = parseStrictPositiveSafeInt(options.nowSec);
+    if (nowSec === null) {
+      return { ok: false, error: "INVALID_SERVER_TIME" };
+    }
+  } else {
+    nowSec = Math.floor(Date.now() / 1000);
+  }
+
+  const record = await getSecretRecord(db, cleanKeyName, {
     ...options,
     callerToken: INTERNAL_VAULT_ACCESS,
   });
-  if (!record) {
+  if (!record || typeof record.secret_val !== "string" || !record.secret_val.trim()) {
     return { ok: false, error: "SECRET_NOT_CONFIGURED" };
   }
 
-  const normMethod = String(method || "POST").trim().toUpperCase();
   const canonicalPayload = buildS2sCanonicalString({
-    timestamp,
-    nonce,
+    timestamp: ts,
+    nonce: cleanNonce,
     method: normMethod,
-    action,
+    path: normPath,
+    action: cleanAction,
     bodyRaw,
   });
 
   const expectedActive = await computeHmacSha256Hex(record.secret_val, canonicalPayload);
-  if (timingSafeEqualHex(expectedActive, signatureHex)) {
+  if (timingSafeEqualHex(expectedActive, cleanSig)) {
     return {
       ok: true,
       matchedKey: "active",
       keyVersion: Number(record.key_version),
       method: normMethod,
+      path: normPath,
     };
   }
 
-  const nowSec = options.nowSec != null ? Number(options.nowSec) : Math.floor(Date.now() / 1000);
   if (
     record.previous_secret_val &&
     record.previous_expires_at &&
     Number(record.previous_expires_at) >= nowSec
   ) {
     const expectedPrev = await computeHmacSha256Hex(record.previous_secret_val, canonicalPayload);
-    if (timingSafeEqualHex(expectedPrev, signatureHex)) {
+    if (timingSafeEqualHex(expectedPrev, cleanSig)) {
       return {
         ok: true,
         matchedKey: "previous_grace",
         keyVersion: Number(record.key_version) - 1,
         method: normMethod,
+        path: normPath,
       };
     }
   }
 
-  return { ok: false, error: "INVALID_SIGNATURE", method: normMethod };
+  return { ok: false, error: "INVALID_SIGNATURE", method: normMethod, path: normPath };
 }

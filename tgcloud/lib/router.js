@@ -544,32 +544,120 @@ export function createTelegramServerlessApp({
         return await handlers.handleGetContent(baseCtx, key);
       }
 
-      // ── ZONE 2: INBOUND S2S ROUTES (HMAC + Method + Nonce Replay Protected) ────────
-      if (pathname.startsWith("/api/internal/s2s/")) {
+      // ── ZONE 2: INBOUND S2S ROUTES (Fail-Closed HMAC + Method + Path + Action + Nonce) ──
+      if (pathname === "/api/internal/s2s" || pathname.startsWith("/api/internal/s2s/")) {
         const s2sTimestamp = headers["x-s2s-timestamp"];
         const s2sNonce = headers["x-s2s-nonce"];
         const s2sAction = headers["x-s2s-action"];
         const s2sSignature = headers["x-s2s-signature"];
 
+        // Preserve raw pathname segment structure (before trailing-slash strip) so traversal/double-slash cannot normalize away
+        const rawUrlPath = String(requestInput.url || "/").replace(/^[a-zA-Z]+:\/\/[^\/]+/, "").split("?")[0];
+
+        let s2sAuth;
         try {
-          await privilegedGateway.verifyS2sInboundRequest({
-            timestamp: Number(s2sTimestamp),
-            nonce: s2sNonce,
-            method,
-            action: s2sAction,
-            bodyRaw,
-            signatureHex: s2sSignature,
-          });
+          s2sAuth = await privilegedGateway.verifyS2sInboundRequest(
+            {
+              timestamp: s2sTimestamp,
+              nonce: s2sNonce,
+              method,
+              path: rawUrlPath,
+              action: s2sAction,
+              bodyRaw,
+              signatureHex: s2sSignature,
+            },
+            requestInput.nowMs !== undefined && requestInput.nowMs !== null
+              ? { nowSec: effectiveNowEpoch }
+              : {}
+          );
         } catch (s2sErr) {
-          const msg = String(s2sErr?.message || "");
-          const isReplay = msg.includes("S2S_NONCE_REPLAY_DETECTED");
+          const errCode = String(s2sErr?.code || "");
+          const errMsg = String(s2sErr?.message || "");
+          const errStatus = Number(s2sErr?.status || 0);
+
+          if (errCode === "S2S_NONCE_REPLAY_DETECTED" || errMsg.includes("S2S_NONCE_REPLAY_DETECTED")) {
+            return jsonResponse(
+              {
+                status: "error",
+                code: "S2S_NONCE_REPLAY",
+                message: "Duplicate S2S nonce rejected",
+              },
+              409
+            );
+          }
+
+          if (errCode === "S2S_SECRET_NOT_CONFIGURED") {
+            return jsonResponse(
+              {
+                status: "error",
+                code: "S2S_SECRET_NOT_CONFIGURED",
+                message: "S2S authentication secret is not configured",
+              },
+              503
+            );
+          }
+
+          if (
+            errCode === "S2S_METHOD_NOT_ALLOWED" ||
+            errCode === "S2S_PATH_NOT_ALLOWED" ||
+            errCode === "S2S_ACTION_MISMATCH"
+          ) {
+            return jsonResponse(
+              {
+                status: "error",
+                code: errCode,
+                message:
+                  errCode === "S2S_METHOD_NOT_ALLOWED"
+                    ? "HTTP method not allowed for S2S endpoint"
+                    : errCode === "S2S_ACTION_MISMATCH"
+                      ? "S2S action does not match target endpoint"
+                      : "S2S endpoint path is not allowed",
+              },
+              403
+            );
+          }
+
+          if (
+            errStatus === 500 ||
+            errCode === "S2S_VERIFICATION_INTERNAL_ERROR" ||
+            errCode === "S2S_INVALID_SERVER_TIME" ||
+            errCode === "S2S_INVALID_WINDOW_CONFIG"
+          ) {
+            return jsonResponse(
+              {
+                status: "error",
+                code: "S2S_VERIFICATION_UNAVAILABLE",
+                message: "S2S authentication verification failed internally",
+              },
+              500
+            );
+          }
+
+          const safeCode =
+            errCode === "S2S_TIMESTAMP_OUT_OF_WINDOW"
+              ? "S2S_TIMESTAMP_OUT_OF_WINDOW"
+              : "S2S_UNAUTHORIZED";
           return jsonResponse(
             {
               status: "error",
-              code: isReplay ? "S2S_NONCE_REPLAY" : "S2S_UNAUTHORIZED",
-              message: isReplay ? "Duplicate S2S nonce rejected" : "Invalid S2S authentication",
+              code: safeCode,
+              message:
+                safeCode === "S2S_TIMESTAMP_OUT_OF_WINDOW"
+                  ? "S2S request timestamp outside allowed window"
+                  : "Invalid S2S authentication",
             },
-            isReplay ? 409 : 401
+            401
+          );
+        }
+
+        if (!s2sAuth || s2sAuth.ok !== true) {
+          return jsonResponse(
+            {
+              status: "error",
+              code: "S2S_UNAUTHORIZED",
+              message: "Invalid S2S authentication",
+            },
+            401
           );
         }
 

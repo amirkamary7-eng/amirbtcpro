@@ -604,7 +604,7 @@ export default async function (input) {
       }
 
       try {
-        await getSecretValue(publicDb, "CF_S2S_HMAC_SECRET", { ...opt, callerToken: INTERNAL_VAULT_ACCESS });
+        await getSecretValue(publicDb, "CF_S2S_SHARED_SECRET", { ...opt, callerToken: INTERNAL_VAULT_ACCESS });
         proxyBlocked.vaultWithPublicProxy = "ALLOWED_BUG";
       } catch (e) {
         proxyBlocked.vaultWithPublicProxy = String(e.message || e);
@@ -616,7 +616,7 @@ export default async function (input) {
 
       await setSecret(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", secretVal: "secret_v1_initial_key", description: "S2S HMAC Key" },
+        { keyName: "CF_S2S_SHARED_SECRET", secretVal: "secret_v1_initial_key", description: "S2S HMAC Key" },
         { ...opt, callerToken: INTERNAL_VAULT_ACCESS }
       );
 
@@ -625,6 +625,7 @@ export default async function (input) {
         timestamp: nowSec,
         nonce: "nonce_1",
         method: "POST",
+        path: "/api/internal/s2s/alerts/trigger",
         action: "deliver_alerts",
         bodyRaw: '{"count":1}',
       });
@@ -632,26 +633,53 @@ export default async function (input) {
 
       const hmacV1Check = await verifyS2sHmac(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_1", method: "POST", action: "deliver_alerts", bodyRaw: '{"count":1}', signatureHex: oldSig },
+        {
+          keyName: "CF_S2S_SHARED_SECRET",
+          timestamp: nowSec,
+          nonce: "nonce_1",
+          method: "POST",
+          path: "/api/internal/s2s/alerts/trigger",
+          action: "deliver_alerts",
+          bodyRaw: '{"count":1}',
+          signatureHex: oldSig,
+        },
         opt
       );
 
       // Method-confusion attack (High-07): replay POST signature as GET
       const hmacMethodConfusion = await verifyS2sHmac(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_1", method: "GET", action: "deliver_alerts", bodyRaw: '{"count":1}', signatureHex: oldSig },
+        {
+          keyName: "CF_S2S_SHARED_SECRET",
+          timestamp: nowSec,
+          nonce: "nonce_1",
+          method: "GET",
+          path: "/api/internal/s2s/alerts/trigger",
+          action: "deliver_alerts",
+          bodyRaw: '{"count":1}',
+          signatureHex: oldSig,
+        },
         opt
       );
 
       const rotRes = await rotateSecret(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", newSecretVal: "secret_v2_rotated_key", gracePeriodSeconds: 3600 },
+        { keyName: "CF_S2S_SHARED_SECRET", newSecretVal: "secret_v2_rotated_key", gracePeriodSeconds: 3600 },
         { ...opt, callerToken: INTERNAL_VAULT_ACCESS }
       );
 
       const oldSigDuringGrace = await verifyS2sHmac(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_1", method: "POST", action: "deliver_alerts", bodyRaw: '{"count":1}', signatureHex: oldSig },
+        {
+          keyName: "CF_S2S_SHARED_SECRET",
+          timestamp: nowSec,
+          nonce: "nonce_1",
+          method: "POST",
+          path: "/api/internal/s2s/alerts/trigger",
+          action: "deliver_alerts",
+          bodyRaw: '{"count":1}',
+          signatureHex: oldSig,
+        },
         opt
       );
 
@@ -659,20 +687,40 @@ export default async function (input) {
         timestamp: nowSec,
         nonce: "nonce_2",
         method: "POST",
+        path: "/api/internal/s2s/alerts/trigger",
         action: "deliver_alerts",
         bodyRaw: '{"count":2}',
       });
       const newSig = await computeHmacSha256Hex("secret_v2_rotated_key", canonicalPostV2);
       const newSigCheck = await verifyS2sHmac(
         db,
-        { keyName: "CF_S2S_HMAC_SECRET", timestamp: nowSec, nonce: "nonce_2", method: "POST", action: "deliver_alerts", bodyRaw: '{"count":2}', signatureHex: newSig },
+        {
+          keyName: "CF_S2S_SHARED_SECRET",
+          timestamp: nowSec,
+          nonce: "nonce_2",
+          method: "POST",
+          path: "/api/internal/s2s/alerts/trigger",
+          action: "deliver_alerts",
+          bodyRaw: '{"count":2}',
+          signatureHex: newSig,
+        },
         opt
       );
 
       // Concurrent Nonce Race Test (5 concurrent claims of the same nonce -> 1 ok, 4 REPLAY_DETECTED)
       const nonceRaceResults = await Promise.all(
         [1, 2, 3, 4, 5].map(() =>
-          verifyAndClaimS2sNonce(db, { nonce: "nonce_concurrent_race", action: "alert", method: "POST", timestamp: nowSec }, opt)
+          verifyAndClaimS2sNonce(
+            db,
+            {
+              nonce: "nonce_concurrent_race",
+              action: "alert",
+              method: "POST",
+              path: "/api/internal/s2s/alerts/trigger",
+              timestamp: nowSec,
+            },
+            opt
+          )
         )
       );
       const nonceRaceSuccessCount = nonceRaceResults.filter((r) => r.ok).length;

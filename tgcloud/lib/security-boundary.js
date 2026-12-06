@@ -13,6 +13,7 @@
 // ============================================================================
 
 import {
+  DEFAULT_S2S_SECRET_KEY_NAME,
   INTERNAL_VAULT_ACCESS,
   createPublicDbProxy,
   getSecretValue,
@@ -20,9 +21,32 @@ import {
   timingSafeEqualHex,
   buildS2sCanonicalString,
   verifyS2sHmac,
+  parseStrictPositiveSafeInt,
+  normalizeS2sMethod,
+  normalizeS2sPath,
+  normalizeS2sAction,
+  normalizeS2sNonce,
 } from "./secrets-vault.js";
 import { verifyAndClaimS2sNonce } from "./s2s-queue.js";
 import { cascadeDeleteUser } from "./cascades.js";
+
+export const S2S_INBOUND_ROUTES = Object.freeze({
+  "/api/internal/s2s/alerts/trigger": Object.freeze({
+    methods: Object.freeze(["POST"]),
+    action: "trigger_alert",
+  }),
+  "/api/internal/s2s/news/ingest": Object.freeze({
+    methods: Object.freeze(["POST"]),
+    action: "ingest_news",
+  }),
+});
+
+function createS2sAuthError(status, code, message) {
+  const err = new Error(`${code}: ${message}`);
+  err.code = code;
+  err.status = status;
+  return err;
+}
 
 const textEncoder = new TextEncoder();
 
@@ -582,54 +606,231 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
       return { ok: true };
     },
 
-    async verifyS2sInboundRequest({ secretKeyName = "CF_S2S_SHARED_SECRET", timestamp, nonce, method = "POST", action, bodyRaw = "", signatureHex, nowEpoch }) {
-      await verifyS2sHmac(
-        rawDb,
-        {
-          secretKeyName,
-          timestamp,
-          nonce,
-          method,
-          action,
-          bodyRaw,
-          signatureHex,
-          nowEpoch,
-        },
-        {
-          prefix,
-          callerToken: INTERNAL_VAULT_ACCESS,
-        }
-      );
-
-      await verifyAndClaimS2sNonce(
-        rawDb,
-        {
-          nonce,
-          action,
-          timestamp,
-          nowEpoch,
-        },
-        { prefix }
-      );
-
-      return { ok: true, action, nonce };
-    },
-
-    async signS2sOutboundRequest({ secretKeyName = "CF_S2S_SHARED_SECRET", method = "POST", action, bodyRaw = "", timestamp, nonce }) {
-      const secretVal = await resolveInternalSecret(secretKeyName);
-      if (!secretVal) {
-        throw new Error(`S2S_OUTBOUND_SECRET_MISSING: Secret "${secretKeyName}" is not configured in _system_secrets`);
+    async verifyS2sInboundRequest(params = {}, verifyOpts = {}) {
+      if (!params || typeof params !== "object" || Array.isArray(params)) {
+        throw createS2sAuthError(401, "S2S_INVALID_REQUEST", "Invalid S2S request parameters");
+      }
+      if (params.secretKeyName !== undefined) {
+        throw createS2sAuthError(401, "S2S_INVALID_SECRET_KEY_ARG", "Unsupported legacy argument secretKeyName; use keyName");
       }
 
-      const ts = timestamp !== undefined ? Number(timestamp) : Math.floor(Date.now() / 1000);
-      const generatedNonce = nonce || generateRandomNonce(`s2s_${ts}`);
-      const canonical = buildS2sCanonicalString({
+      const keyName =
+        params.keyName === undefined ? DEFAULT_S2S_SECRET_KEY_NAME : typeof params.keyName === "string" ? params.keyName.trim() : "";
+      if (!keyName) {
+        throw createS2sAuthError(503, "S2S_SECRET_NOT_CONFIGURED", "S2S secret key name is invalid");
+      }
+
+      const normMethod = normalizeS2sMethod(params.method);
+      if (!normMethod) {
+        throw createS2sAuthError(401, "S2S_INVALID_METHOD", "Missing or invalid HTTP method");
+      }
+
+      const normPath = normalizeS2sPath(params.path !== undefined && params.path !== null ? params.path : params.pathname);
+      if (!normPath) {
+        throw createS2sAuthError(401, "S2S_INVALID_PATH", "Missing or invalid S2S path");
+      }
+
+      const cleanNonce = normalizeS2sNonce(params.nonce);
+      if (!cleanNonce) {
+        throw createS2sAuthError(401, "S2S_INVALID_NONCE", "Missing or invalid S2S nonce");
+      }
+
+      const cleanAction = normalizeS2sAction(params.action);
+      if (!cleanAction) {
+        throw createS2sAuthError(401, "S2S_INVALID_ACTION", "Missing or invalid S2S action");
+      }
+
+      const ts = parseStrictPositiveSafeInt(params.timestamp);
+      if (ts === null) {
+        throw createS2sAuthError(401, "S2S_INVALID_TIMESTAMP", "Missing or invalid S2S timestamp");
+      }
+
+      const cleanSig = typeof params.signatureHex === "string" ? params.signatureHex.trim().toLowerCase() : "";
+      if (!/^[0-9a-f]{64}$/.test(cleanSig)) {
+        throw createS2sAuthError(401, "S2S_INVALID_SIGNATURE_FORMAT", "Missing or malformed S2S HMAC signature");
+      }
+
+      const bodyRaw = params.bodyRaw === undefined ? "" : params.bodyRaw;
+      if (typeof bodyRaw !== "string") {
+        throw createS2sAuthError(400, "S2S_INVALID_BODY", "S2S request bodyRaw must be a string");
+      }
+
+      const rawNow =
+        verifyOpts && typeof verifyOpts === "object" && verifyOpts.nowSec !== undefined && verifyOpts.nowSec !== null
+          ? verifyOpts.nowSec
+          : params.nowEpoch;
+      let nowSec;
+      if (rawNow !== undefined && rawNow !== null) {
+        nowSec = parseStrictPositiveSafeInt(rawNow);
+        if (nowSec === null) {
+          throw createS2sAuthError(500, "S2S_INVALID_SERVER_TIME", "Server reference time is invalid");
+        }
+      } else {
+        nowSec = Math.floor(Date.now() / 1000);
+      }
+
+      const windowSeconds =
+        verifyOpts && typeof verifyOpts === "object" && verifyOpts.windowSeconds !== undefined
+          ? parseStrictPositiveSafeInt(verifyOpts.windowSeconds)
+          : 300;
+      if (windowSeconds === null) {
+        throw createS2sAuthError(500, "S2S_INVALID_WINDOW_CONFIG", "Invalid S2S timestamp window");
+      }
+
+      if (Math.abs(nowSec - ts) > windowSeconds) {
+        throw createS2sAuthError(401, "S2S_TIMESTAMP_OUT_OF_WINDOW", "S2S timestamp outside allowed window");
+      }
+
+      const routeBindings =
+        verifyOpts && typeof verifyOpts === "object" && verifyOpts.routeBindings
+          ? verifyOpts.routeBindings
+          : S2S_INBOUND_ROUTES;
+      const routeSpec =
+        routeBindings && typeof routeBindings === "object" && Object.prototype.hasOwnProperty.call(routeBindings, normPath)
+          ? routeBindings[normPath]
+          : null;
+
+      if (!routeSpec) {
+        throw createS2sAuthError(403, "S2S_PATH_NOT_ALLOWED", "S2S path is not registered");
+      }
+      if (!Array.isArray(routeSpec.methods) || !routeSpec.methods.includes(normMethod)) {
+        throw createS2sAuthError(403, "S2S_METHOD_NOT_ALLOWED", "HTTP method is not allowed for this S2S route");
+      }
+      if (cleanAction !== routeSpec.action) {
+        throw createS2sAuthError(403, "S2S_ACTION_MISMATCH", "S2S action does not match the target path");
+      }
+
+      let hmacRes;
+      try {
+        hmacRes = await verifyS2sHmac(
+          rawDb,
+          {
+            keyName,
+            timestamp: ts,
+            nonce: cleanNonce,
+            method: normMethod,
+            path: normPath,
+            action: cleanAction,
+            bodyRaw,
+            signatureHex: cleanSig,
+          },
+          {
+            prefix,
+            callerToken: INTERNAL_VAULT_ACCESS,
+            nowSec,
+          }
+        );
+      } catch {
+        throw createS2sAuthError(500, "S2S_VERIFICATION_INTERNAL_ERROR", "S2S HMAC verification failed internally");
+      }
+
+      if (!hmacRes || typeof hmacRes !== "object" || hmacRes.ok !== true) {
+        if (hmacRes?.error === "SECRET_NOT_CONFIGURED") {
+          throw createS2sAuthError(503, "S2S_SECRET_NOT_CONFIGURED", "S2S shared secret is not configured");
+        }
+        throw createS2sAuthError(401, "S2S_INVALID_SIGNATURE", "Invalid S2S HMAC signature");
+      }
+
+      let nonceRes;
+      try {
+        nonceRes = await verifyAndClaimS2sNonce(
+          rawDb,
+          {
+            nonce: cleanNonce,
+            action: cleanAction,
+            method: normMethod,
+            path: normPath,
+            timestamp: ts,
+            windowSeconds,
+            ttlSeconds: Math.max(600, windowSeconds * 2),
+          },
+          { prefix, nowSec }
+        );
+      } catch {
+        throw createS2sAuthError(500, "S2S_VERIFICATION_INTERNAL_ERROR", "S2S nonce verification failed internally");
+      }
+
+      if (!nonceRes || typeof nonceRes !== "object" || nonceRes.ok !== true) {
+        if (
+          nonceRes?.code === "S2S_NONCE_REPLAY_DETECTED" ||
+          nonceRes?.error === "REPLAY_DETECTED"
+        ) {
+          throw createS2sAuthError(409, "S2S_NONCE_REPLAY_DETECTED", "Duplicate S2S nonce rejected");
+        }
+        if (nonceRes?.error === "TIMESTAMP_OUT_OF_WINDOW") {
+          throw createS2sAuthError(401, "S2S_TIMESTAMP_OUT_OF_WINDOW", "S2S timestamp outside allowed window");
+        }
+        throw createS2sAuthError(401, "S2S_NONCE_VERIFICATION_FAILED", "S2S nonce verification failed");
+      }
+
+      return {
+        ok: true,
+        method: normMethod,
+        path: normPath,
+        action: cleanAction,
+        nonce: cleanNonce,
         timestamp: ts,
-        nonce: generatedNonce,
-        method,
-        action,
-        bodyRaw,
-      });
+        keyVersion: hmacRes.keyVersion,
+      };
+    },
+
+    async signS2sOutboundRequest({
+      keyName = DEFAULT_S2S_SECRET_KEY_NAME,
+      secretKeyName,
+      method = "POST",
+      path,
+      pathname,
+      action,
+      bodyRaw = "",
+      timestamp,
+      nonce,
+    }) {
+      if (secretKeyName !== undefined) {
+        throw new Error("S2S_INVALID_SECRET_KEY_ARG: Unsupported legacy argument secretKeyName; use keyName");
+      }
+      const cleanKeyName = typeof keyName === "string" ? keyName.trim() : "";
+      if (!cleanKeyName) {
+        throw new Error("S2S_OUTBOUND_SECRET_MISSING: Secret keyName is required");
+      }
+      const secretVal = await resolveInternalSecret(cleanKeyName);
+      if (!secretVal) {
+        throw new Error(`S2S_OUTBOUND_SECRET_MISSING: Secret "${cleanKeyName}" is not configured in _system_secrets`);
+      }
+
+      const ts = timestamp !== undefined ? parseStrictPositiveSafeInt(timestamp) : Math.floor(Date.now() / 1000);
+      if (ts === null) {
+        throw new Error("S2S_OUTBOUND_INVALID_TIMESTAMP: timestamp must be a positive safe integer");
+      }
+      const normMethod = normalizeS2sMethod(method);
+      if (!normMethod) {
+        throw new Error("S2S_OUTBOUND_INVALID_METHOD: Valid HTTP method is required");
+      }
+      const rawPath = path !== undefined && path !== null ? path : pathname;
+      const hasPath = rawPath !== undefined && rawPath !== null;
+      const normPath = hasPath ? normalizeS2sPath(rawPath) : null;
+      if (hasPath && !normPath) {
+        throw new Error("S2S_OUTBOUND_INVALID_PATH: path must be a normalized pathname starting with '/'");
+      }
+      const cleanAction = normalizeS2sAction(action);
+      if (!cleanAction) {
+        throw new Error("S2S_OUTBOUND_INVALID_ACTION: Valid S2S action is required");
+      }
+      const generatedNonce = nonce !== undefined ? normalizeS2sNonce(nonce) : generateRandomNonce(`s2s_${ts}`);
+      if (!generatedNonce) {
+        throw new Error("S2S_OUTBOUND_INVALID_NONCE: nonce format is invalid");
+      }
+
+      const canonical = buildS2sCanonicalString(
+        {
+          timestamp: ts,
+          nonce: generatedNonce,
+          method: normMethod,
+          path: hasPath ? normPath : undefined,
+          action: cleanAction,
+          bodyRaw,
+        },
+        { allowUnboundPath: !hasPath }
+      );
 
       const signature = await computeHmacSha256Hex(secretVal, canonical);
 
@@ -637,11 +838,12 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
         headers: {
           "X-S2S-Timestamp": String(ts),
           "X-S2S-Nonce": generatedNonce,
-          "X-S2S-Action": String(action),
+          "X-S2S-Action": cleanAction,
           "X-S2S-Signature": signature,
         },
         timestamp: ts,
         nonce: generatedNonce,
+        pathBound: hasPath,
       };
     },
 
