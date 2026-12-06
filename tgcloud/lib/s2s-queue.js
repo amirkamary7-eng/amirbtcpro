@@ -11,20 +11,73 @@
 //   with `error = "AMBIGUOUS_DELIVERY_OUTCOME: ..."` and `next_retry_at = NULL` so the worker never
 //   blindly spams duplicate financial/alert messages.
 
+import {
+  normalizeS2sAction,
+  normalizeS2sMethod,
+  normalizeS2sNonce,
+  normalizeS2sPath,
+  parseStrictPositiveSafeInt,
+} from "./secrets-vault.js";
+
 export async function verifyAndClaimS2sNonce(
   db,
-  { nonce, action = "s2s", method = "POST", timestamp, windowSeconds = 300, ttlSeconds = 600 },
+  { nonce, action = "s2s", method = "POST", path = null, pathname = null, timestamp, windowSeconds = 300, ttlSeconds = 600 },
   options = {}
 ) {
   const p = options.prefix || "";
-  const cleanNonce = String(nonce || "").trim();
-  if (!cleanNonce) {
+  if (nonce === undefined || nonce === null || (typeof nonce === "string" && nonce.trim() === "")) {
     return { ok: false, error: "MISSING_NONCE" };
   }
+  const cleanNonce = normalizeS2sNonce(nonce);
+  if (!cleanNonce) {
+    return { ok: false, error: "INVALID_NONCE" };
+  }
 
-  const nowSec = options.nowSec != null ? Number(options.nowSec) : Math.floor(Date.now() / 1000);
-  const ts = Number(timestamp);
-  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > windowSeconds) {
+  const normMethod = normalizeS2sMethod(method);
+  if (!normMethod) {
+    return { ok: false, error: "INVALID_METHOD" };
+  }
+
+  const cleanAction = normalizeS2sAction(action);
+  if (!cleanAction) {
+    return { ok: false, error: "INVALID_ACTION" };
+  }
+
+  const rawPath = path !== undefined && path !== null ? path : pathname;
+  let normPath = "";
+  if (rawPath !== undefined && rawPath !== null) {
+    normPath = normalizeS2sPath(rawPath);
+    if (!normPath) {
+      return { ok: false, error: "INVALID_PATH" };
+    }
+  }
+
+  let nowSec;
+  if (options.nowSec !== undefined && options.nowSec !== null) {
+    nowSec = parseStrictPositiveSafeInt(options.nowSec);
+    if (nowSec === null) {
+      return { ok: false, error: "INVALID_SERVER_TIME" };
+    }
+  } else {
+    nowSec = Math.floor(Date.now() / 1000);
+  }
+
+  const ts = parseStrictPositiveSafeInt(timestamp);
+  if (ts === null) {
+    return {
+      ok: false,
+      error: "INVALID_TIMESTAMP",
+      nowSec,
+    };
+  }
+
+  const winSec = parseStrictPositiveSafeInt(windowSeconds);
+  const ttlSec = parseStrictPositiveSafeInt(ttlSeconds);
+  if (winSec === null || ttlSec === null) {
+    return { ok: false, error: "INVALID_WINDOW_CONFIG" };
+  }
+
+  if (Math.abs(nowSec - ts) > winSec) {
     return {
       ok: false,
       error: "TIMESTAMP_OUT_OF_WINDOW",
@@ -39,7 +92,7 @@ export async function verifyAndClaimS2sNonce(
     { ":nonce": cleanNonce, ":now": nowSec }
   );
 
-  const normAction = `${String(method || "POST").trim().toUpperCase()}:${String(action)}`;
+  const normAction = normPath ? `${normMethod}:${normPath}:${cleanAction}` : `${normMethod}:${cleanAction}`;
 
   try {
     await db.run(
@@ -48,22 +101,33 @@ export async function verifyAndClaimS2sNonce(
       {
         ":nonce": cleanNonce,
         ":act": normAction,
-        ":exp": nowSec + Math.max(Number(ttlSeconds), Number(windowSeconds) * 2),
+        ":exp": nowSec + Math.max(ttlSec, winSec * 2),
         ":now": nowSec,
       }
     );
   } catch (err) {
-    const msg = String(err.message || err);
-    if (msg.includes("UNIQUE constraint failed") || msg.includes("PRIMARY KEY")) {
-      return { ok: false, error: "REPLAY_DETECTED", nonce: cleanNonce };
+    const msg = String(err?.message || err);
+    const errCode = String(err?.code || "");
+    if (
+      msg.includes("UNIQUE constraint failed") ||
+      msg.includes("PRIMARY KEY") ||
+      errCode === "SQLITE_CONSTRAINT_PRIMARYKEY" ||
+      errCode === "SQLITE_CONSTRAINT_UNIQUE"
+    ) {
+      return {
+        ok: false,
+        error: "REPLAY_DETECTED",
+        code: "S2S_NONCE_REPLAY_DETECTED",
+        nonce: cleanNonce,
+      };
     }
     throw err;
   }
 
-  // Opportunistic post-claim cleanup of expired nonces
+  // Opportunistic post-claim cleanup of expired S2S nonces (preserve mission evidence records)
   if (options.pruneExpired !== false) {
     await db.run(
-      `DELETE FROM ${p}_s2s_nonces WHERE expires_at <= :now`,
+      `DELETE FROM ${p}_s2s_nonces WHERE expires_at <= :now AND "action" NOT LIKE 'mission_evidence:%'`,
       { ":now": nowSec }
     );
   }
