@@ -23,3 +23,6 @@ webapp/pages-dist/
 # QA/debug screenshots — dev-only artifacts, not committed to repo
 qa-screenshots/
 debug-screenshots/
+
+# Telegram Serverless CLI local credentials, state, and remote snapshots
+.tgcloud/
