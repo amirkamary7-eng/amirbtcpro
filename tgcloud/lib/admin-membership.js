@@ -386,7 +386,7 @@ export function createAdminMembershipHandlers({
         : {}),
     };
 
-    const queued = await enqueueNotification(
+    await enqueueNotification(
       db,
       {
         userId: uid,
@@ -400,17 +400,6 @@ export function createAdminMembershipHandlers({
       },
       { prefix: p }
     ).catch(() => null);
-
-    // Best-effort direct send if apiClient is provided and notification was not deduplicated
-    if (queued && queued.ok && !queued.deduplicated && apiClient && typeof apiClient.sendMessage === "function") {
-      await apiClient
-        .sendMessage({
-          chat_id: uid,
-          text: telegramMessage,
-          parse_mode: "HTML",
-        })
-        .catch(() => {});
-    }
   }
 
   // ── 1. GET /api/admin/membership/stats ──────────────────────────────────────
