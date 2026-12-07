@@ -5,8 +5,8 @@
 // - Zero Node built-ins, zero `process.env`, zero browser APIs, zero npm packages.
 // - Zero secrets: tokens and shared secrets live exclusively in `_system_secrets`.
 // - Confirmed environment: Telegram App ID 8755978320 / https://app8755978320.tgcloud.ai/.
-// - Bot username, required channel, and Cloudflare Worker URL remain explicitly null
-//   until real test/staging resources are provisioned.
+// - Bot username and required channel remain explicitly null until provisioned;
+//   Cloudflare Worker URL targets the official Staging Worker only (fail-closed against Production).
 
 export const TELEGRAM_TEST_APP_ID = "8755978320";
 export const TELEGRAM_TEST_WEBAPP_ORIGIN = "https://app8755978320.tgcloud.ai";
@@ -15,7 +15,7 @@ export const STAGING_ENVIRONMENT_NAME = "telegram-staging";
 
 export const DEFAULT_REQUIRED_CHANNEL = null;
 export const DEFAULT_BOT_USERNAME = null;
-export const DEFAULT_CLOUDFLARE_BASE_URL = null;
+export const DEFAULT_CLOUDFLARE_BASE_URL = "https://amir-btc-assistant-api-staging.amirkamari9939.workers.dev";
 
 export const FORBIDDEN_PRODUCTION_HOSTS = Object.freeze([
   "api.amirbtc.com",

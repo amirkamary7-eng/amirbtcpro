@@ -279,7 +279,7 @@ describe("P0 — Production Isolation & Fail-Closed Guarantees", () => {
 
     // RPC gateway with no cloudflareBaseUrl -> /api/assistant/chat returns 503 and zero fetch calls
     const { createRpcEndpointHandler } = await import("../tgcloud/endpoints/rpc.js");
-    const rpc = createRpcEndpointHandler({ rawDb, fetchImpl: mockFetch });
+    const rpc = createRpcEndpointHandler({ rawDb, cloudflareBaseUrl: null, fetchImpl: mockFetch });
     const nowSec = Math.floor(Date.now() / 1000);
     const initData = { user: { id: 901001, username: "iso_user" }, auth_date: nowSec };
     await rpc({ method: "POST", path: "/api/users/bootstrap", body: {} }, { initData });

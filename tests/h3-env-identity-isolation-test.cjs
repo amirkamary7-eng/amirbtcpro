@@ -155,7 +155,20 @@ describe('H-3 Environment Identity — src/config/env-identity.js unit tests', (
       assert.equal(res.reason, 'FORBIDDEN_NON_PRODUCTION_BOT_USERNAME');
     }
 
-    // Valid Staging & Development
+    // Valid Staging & Development (including official Staging bot AMIRBTCprobot + wrangler.jsonc contract)
+    assert.deepEqual(mod.validateBotUsername('AMIRBTCprobot', 'staging'), {
+      ok: true,
+      value: 'AMIRBTCprobot',
+      reason: null,
+    });
+    assert.equal(
+      mod.resolveBotUsername({ APP_ENV: 'staging', BOT_USERNAME: 'AMIRBTCprobot' }),
+      'AMIRBTCprobot'
+    );
+    const wranglerCfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'wrangler.jsonc'), 'utf8'));
+    assert.equal(wranglerCfg.env.staging.vars.BOT_USERNAME, 'AMIRBTCprobot');
+    assert.equal(wranglerCfg.env.production.vars.BOT_USERNAME, 'Amir_BTC_AssistantBot');
+    assert.equal(wranglerCfg.vars.BOT_USERNAME, 'Amir_BTC_AssistantBot');
     assert.equal(
       mod.resolveBotUsername({ APP_ENV: 'staging', BOT_USERNAME: '@AmirBtcStagingBot' }),
       'AmirBtcStagingBot'

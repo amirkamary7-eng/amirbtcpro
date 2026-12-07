@@ -167,13 +167,15 @@ async function setupMigratedDb() {
 }
 
 describe("P3-A1 — Telegram-Only Staging Configuration & Production Isolation", () => {
-  it("1 & 2. Confirmed App ID (8755978320) & WebApp URL resolve while botUsername, requiredChannel, & cloudflareBaseUrl remain null across default runtime & handlers", async () => {
+  it("1 & 2. Confirmed App ID (8755978320), WebApp URL & Staging Worker URL resolve while botUsername & requiredChannel remain null across default runtime & handlers", async () => {
     const cfg = await import("../tgcloud/lib/staging-config.js");
     assert.equal(cfg.TELEGRAM_TEST_APP_ID, "8755978320");
     assert.equal(cfg.TELEGRAM_TEST_WEBAPP_URL, "https://app8755978320.tgcloud.ai/");
     assert.equal(cfg.DEFAULT_REQUIRED_CHANNEL, null);
     assert.equal(cfg.DEFAULT_BOT_USERNAME, null);
-    assert.equal(cfg.DEFAULT_CLOUDFLARE_BASE_URL, null);
+    assert.equal(cfg.DEFAULT_CLOUDFLARE_BASE_URL, "https://amir-btc-assistant-api-staging.amirkamari9939.workers.dev");
+    assert.equal(cfg.validateBotUsername("AMIRBTCprobot"), "AMIRBTCprobot");
+    assert.equal(cfg.validateBotUsername("@AMIRBTCprobot"), "AMIRBTCprobot");
 
     const defaults = cfg.getDefaultStagingConfig();
     assert.deepEqual(defaults, {
@@ -182,7 +184,7 @@ describe("P3-A1 — Telegram-Only Staging Configuration & Production Isolation",
       webAppUrl: "https://app8755978320.tgcloud.ai/",
       requiredChannel: null,
       botUsername: null,
-      cloudflareBaseUrl: null,
+      cloudflareBaseUrl: "https://amir-btc-assistant-api-staging.amirkamari9939.workers.dev",
     });
 
     const rawDb = await setupMigratedDb();
@@ -250,7 +252,7 @@ describe("P3-A1 — Telegram-Only Staging Configuration & Production Isolation",
       throw new Error("Should never be called");
     };
     const { createRpcEndpointHandler } = await import("../tgcloud/endpoints/rpc.js");
-    const rpc = createRpcEndpointHandler({ rawDb, fetchImpl: mockFetch });
+    const rpc = createRpcEndpointHandler({ rawDb, cloudflareBaseUrl: null, fetchImpl: mockFetch });
     const nowSec = Math.floor(Date.now() / 1000);
     const initData = { user: { id: 810003, username: "sqlite_ok" }, auth_date: nowSec };
 
