@@ -95,6 +95,8 @@ import { runScheduled } from './src/cron/scheduler.js';
 import { getCalendarIsolateCache, getCalendarIsolateCacheAt, setCalendarIsolateCache } from './src/cron/calendar-cache.js';
 import { PresenceDO } from './src/durable-objects/presence.js';
 import { GroqRouterDO } from './src/durable-objects/groq-router.js';
+import { S2sReplayDO } from './src/durable-objects/s2s-replay.js';
+import { verifyCloudflareS2sRequest } from './src/security/s2s-auth.js';
 import { createMissionTokenService } from './src/auth/mission-tokens.js';
 import { decodeHtmlEntities, cleanHtml, parseRelativeTime, extractFirstMatch, extractImageUrl, scoreNewsItem, fuzzyDedupNews, filterAndScoreNews, parseRssItems, isWhitelistedToken, validatePersianOutput, sanitizeNewsTitle, sanitizeNewsSummary, classifySentiment } from './src/news/shared.js';
 import { createNewsTelemetry } from './src/news/telemetry.js';
@@ -7002,6 +7004,15 @@ export { PresenceDO };
 // resolvable at deploy time. See groq-router.js for the class implementation.
 export { GroqRouterDO };
 
+// Atomic S2S v2 nonce replay protection Durable Object
+export { S2sReplayDO };
+
+const S2S_INTERNAL_ROUTES = Object.freeze({
+  '/internal/s2s/assistant/chat': Object.freeze({ method: 'POST', action: 'assistant_chat' }),
+  '/internal/s2s/farsi-news': Object.freeze({ method: 'GET', action: 'fetch_farsi_news' }),
+  '/internal/s2s/calendar/events': Object.freeze({ method: 'GET', action: 'fetch_calendar_events' }),
+});
+
 // ============================================================================
 //#region ورودی اصلی Worker
 // ============================================================================
@@ -7098,6 +7109,40 @@ export default {
 
       if (request.method === 'GET' && url.pathname === '/api/health') {
         return handleHealth(env);
+      }
+
+      // ── Internal S2S v2 Routes (Telegram Serverless -> Cloudflare Worker) ──
+      if (url.pathname === '/internal/s2s' || url.pathname.startsWith('/internal/s2s/')) {
+        const normalizedS2sRoute = url.pathname.replace(/\/+$/, '') || '/';
+        const routeSpec = Object.prototype.hasOwnProperty.call(S2S_INTERNAL_ROUTES, normalizedS2sRoute)
+          ? S2S_INTERNAL_ROUTES[normalizedS2sRoute]
+          : null;
+        const s2sAuth = await verifyCloudflareS2sRequest(request, env, {
+          expectedPath: routeSpec ? normalizedS2sRoute : null,
+          expectedMethod: routeSpec ? routeSpec.method : null,
+          expectedAction: routeSpec ? routeSpec.action : null,
+        });
+        if (!s2sAuth.ok) {
+          return jsonResponse(
+            { status: 'error', code: s2sAuth.code, message: s2sAuth.message },
+            { status: s2sAuth.status },
+            env
+          );
+        }
+        if (s2sAuth.path === '/internal/s2s/assistant/chat') {
+          return await assistantHandlers.handleS2sChat(s2sAuth.bodyRaw, env);
+        }
+        if (s2sAuth.path === '/internal/s2s/farsi-news') {
+          return await handleFarsiNews(request, env, ctx);
+        }
+        if (s2sAuth.path === '/internal/s2s/calendar/events') {
+          return await handleCalendarEvents(env);
+        }
+        return jsonResponse(
+          { status: 'error', code: 'S2S_PATH_NOT_ALLOWED', message: 'S2S path is not registered' },
+          { status: 403 },
+          env
+        );
       }
 
       // ── App Content: About / Terms / Privacy (public read, bilingual) ──

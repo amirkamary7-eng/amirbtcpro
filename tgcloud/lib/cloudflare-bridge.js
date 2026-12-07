@@ -15,6 +15,7 @@
 // ============================================================================
 
 import { assertPublicDbProxyEnforced } from "./security-boundary.js";
+import { normalizeS2sPath } from "./secrets-vault.js";
 import { validateCloudflareBaseUrl as validateStagingCloudflareBaseUrl } from "./staging-config.js";
 
 export function validateCloudflareBaseUrl(rawUrl) {
@@ -53,11 +54,24 @@ export function createCloudflareBridge({
       };
     }
 
+    const rawPathInput = typeof path === "string" ? path : "";
+    if (!rawPathInput || !rawPathInput.startsWith("/") || rawPathInput.startsWith("//") || /[\x00-\x1f\x7f\s\\#]/.test(rawPathInput)) {
+      throw new Error("CLOUDFLARE_S2S_INVALID_PATH: Valid relative S2S path starting with '/' is required");
+    }
+    const qIdx = rawPathInput.indexOf("?");
+    const rawPathname = qIdx >= 0 ? rawPathInput.slice(0, qIdx) : rawPathInput;
+    const querySuffix = qIdx >= 0 ? rawPathInput.slice(qIdx) : "";
+    const signedPath = normalizeS2sPath(rawPathname);
+    if (!signedPath) {
+      throw new Error("CLOUDFLARE_S2S_INVALID_PATH: S2S pathname failed canonical normalization");
+    }
+
     const normalizedMethod = String(method).toUpperCase();
     const bodyRaw = payload !== null && normalizedMethod !== "GET" ? JSON.stringify(payload) : "";
 
     const signed = await privilegedGateway.signS2sOutboundRequest({
       method: normalizedMethod,
+      path: signedPath,
       action,
       bodyRaw,
     });
@@ -71,7 +85,7 @@ export function createCloudflareBridge({
     }
 
     try {
-      const targetUrl = `${validatedBaseUrl}${path}`;
+      const targetUrl = `${validatedBaseUrl}${signedPath}${querySuffix}`;
       const res = await effectiveFetch(targetUrl, {
         method: normalizedMethod,
         headers: {
@@ -496,6 +510,27 @@ export function createCloudflareBridge({
    * Returns upcoming economic calendar events (synced from Cloudflare Calendar worker).
    */
   async function getCalendarEvents() {
+    if (validatedBaseUrl && typeof effectiveFetch === "function") {
+      try {
+        const remote = await callCloudflareS2s({
+          method: "GET",
+          path: "/internal/s2s/calendar/events",
+          action: "fetch_calendar_events",
+        });
+        if (remote.ok && remote.data && Array.isArray(remote.data.events)) {
+          return {
+            status: "success",
+            source: remote.data.source || "cloudflare_calendar_live",
+            stale: Boolean(remote.data.stale),
+            events: remote.data.events,
+            ...(remote.data.category_counts ? { category_counts: remote.data.category_counts } : {}),
+            ...(remote.data.fetched_at !== undefined ? { fetched_at: remote.data.fetched_at } : {}),
+          };
+        }
+      } catch {
+        // Fall through to empty calendar cache
+      }
+    }
     return {
       status: "success",
       source: "calendar_cache",

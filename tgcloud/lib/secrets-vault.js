@@ -339,10 +339,15 @@ export function normalizeS2sNonce(rawNonce) {
  * normalized pathname, action, and raw body:
  * `v2\n${timestamp}\n${nonce}\n${METHOD}\n${pathname}\n${action}\n${bodyRaw}`
  */
-export function buildS2sCanonicalString(
-  { timestamp, nonce, method, path, pathname, action, bodyRaw = "" },
-  options = {}
-) {
+export function buildS2sCanonicalString({
+  timestamp,
+  nonce,
+  method,
+  path,
+  pathname,
+  action,
+  bodyRaw = "",
+}) {
   const ts = parseStrictPositiveSafeInt(timestamp);
   if (ts === null) {
     throw new Error("S2S_CANONICAL_INVALID_TIMESTAMP: timestamp must be a positive safe integer");
@@ -356,14 +361,12 @@ export function buildS2sCanonicalString(
     throw new Error("S2S_CANONICAL_INVALID_METHOD: HTTP method is required");
   }
   const rawPath = path !== undefined && path !== null ? path : pathname;
-  let normPath = "";
-  if (rawPath !== undefined && rawPath !== null) {
-    normPath = normalizeS2sPath(rawPath);
-    if (!normPath) {
-      throw new Error("S2S_CANONICAL_INVALID_PATH: path must be a normalized pathname starting with '/'");
-    }
-  } else if (options?.allowUnboundPath !== true) {
+  if (rawPath === undefined || rawPath === null || (typeof rawPath === "string" && rawPath.trim() === "")) {
     throw new Error("S2S_CANONICAL_PATH_REQUIRED: path is required in S2S canonical request");
+  }
+  const normPath = normalizeS2sPath(rawPath);
+  if (!normPath) {
+    throw new Error("S2S_CANONICAL_INVALID_PATH: path must be a normalized pathname starting with '/'");
   }
 
   const cleanAction = normalizeS2sAction(action);
@@ -479,10 +482,12 @@ export async function verifyS2sHmac(
     };
   }
 
+  const prevExpiresAt = parseStrictPositiveSafeInt(record.previous_expires_at);
   if (
-    record.previous_secret_val &&
-    record.previous_expires_at &&
-    Number(record.previous_expires_at) >= nowSec
+    typeof record.previous_secret_val === "string" &&
+    record.previous_secret_val.trim() !== "" &&
+    prevExpiresAt !== null &&
+    prevExpiresAt > nowSec
   ) {
     const expectedPrev = await computeHmacSha256Hex(record.previous_secret_val, canonicalPayload);
     if (timingSafeEqualHex(expectedPrev, cleanSig)) {
