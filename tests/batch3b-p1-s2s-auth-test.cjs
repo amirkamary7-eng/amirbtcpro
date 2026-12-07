@@ -962,7 +962,7 @@ describe("Batch 3B Phase 1 — Critical S2S Authentication Fail-Closed Suite", (
     await assertZeroBusinessSideEffects();
   });
 
-  it("13. Rejects signatures WITHOUT path binding (legacy dot-joined v1 & allowUnboundPath outbound format)", async () => {
+  it("13. Rejects signatures WITHOUT path binding (legacy dot-joined v1 & fail-closed outbound without path)", async () => {
     const { rawDb, app, privilegedGateway, vaultMod, countTable, assertZeroBusinessSideEffects } = await setupHarness();
     const bodyRaw = JSON.stringify({ alert_id: "alert_s2s_1", trigger_price: 90500, trigger_ref: "t_nopath" });
 
@@ -985,19 +985,32 @@ describe("Batch 3B Phase 1 — Critical S2S Authentication Fail-Closed Suite", (
     assert.strictEqual(resLegacyV1.status, 401);
     assert.strictEqual((await resLegacyV1.json()).code, "S2S_UNAUTHORIZED");
 
-    // Legacy unbound outbound signature (no path passed to signS2sOutboundRequest) must ALSO fail closed on inbound verification
-    const unboundOutbound = await privilegedGateway.signS2sOutboundRequest({
-      method: "POST",
-      action: "trigger_alert",
-      bodyRaw,
-      timestamp: DEFAULT_NOW_SEC,
-      nonce: "nonce_unbound_out_001",
-    });
-    assert.strictEqual(unboundOutbound.pathBound, false);
+    // Outbound signing WITHOUT path must fail closed immediately (no allowUnboundPath fallback)
+    await assert.rejects(
+      () =>
+        privilegedGateway.signS2sOutboundRequest({
+          method: "POST",
+          action: "trigger_alert",
+          bodyRaw,
+          timestamp: DEFAULT_NOW_SEC,
+          nonce: "nonce_unbound_out_001",
+        }),
+      /S2S_OUTBOUND_PATH_REQUIRED/
+    );
+
+    // Manually forged unbound v2 signature (empty path segment) must ALSO fail closed on inbound verification
+    const manualUnboundCanonical = `v2\n${DEFAULT_NOW_SEC}\nnonce_unbound_out_001\nPOST\n\ntrigger_alert\n${bodyRaw}`;
+    const manualUnboundSig = await vaultMod.computeHmacSha256Hex(TEST_S2S_SECRET, manualUnboundCanonical);
     const resUnbound = await app.handleRequest({
       method: "POST",
       url: "/api/internal/s2s/alerts/trigger",
-      headers: unboundOutbound.headers,
+      headers: {
+        "Content-Type": "application/json",
+        "X-S2S-Timestamp": String(DEFAULT_NOW_SEC),
+        "X-S2S-Nonce": "nonce_unbound_out_001",
+        "X-S2S-Action": "trigger_alert",
+        "X-S2S-Signature": manualUnboundSig,
+      },
       body: bodyRaw,
       nowMs: DEFAULT_NOW_SEC * 1000,
     });
@@ -1025,7 +1038,7 @@ describe("Batch 3B Phase 1 — Critical S2S Authentication Fail-Closed Suite", (
         method: "POST",
         action: "trigger_alert",
         bodyRaw,
-        signatureHex: unboundOutbound.headers["X-S2S-Signature"],
+        signatureHex: manualUnboundSig,
       },
       { nowSec: DEFAULT_NOW_SEC }
     );
@@ -1041,7 +1054,7 @@ describe("Batch 3B Phase 1 — Critical S2S Authentication Fail-Closed Suite", (
             method: "POST",
             action: "trigger_alert",
             bodyRaw,
-            signatureHex: unboundOutbound.headers["X-S2S-Signature"],
+            signatureHex: manualUnboundSig,
           },
           { nowSec: DEFAULT_NOW_SEC }
         ),

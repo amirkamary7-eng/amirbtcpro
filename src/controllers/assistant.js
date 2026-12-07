@@ -2238,14 +2238,23 @@ export function createAssistantHandlers(deps) {
     return jsonResponse({ status: 'success', ...limits }, {}, env);
   }
 
-  async function handlePostChat(request, env) {
-    const auth = await optionalTelegramAuth(request, env);
-    if (!auth.user) return auth.error;
-    if (!env.RATE_LIMITS) return jsonResponse({ status: 'error', reason: 'rate_limits_missing', message: friendlyChatError('rate_limits_missing') }, { status: 503 }, env);
+  async function _resolvePostChatInput(request, env, s2sCtx = null) {
+    const trusted = Boolean(s2sCtx?.trusted && s2sCtx?.userId);
+    const auth = trusted ? { user: { id: s2sCtx.userId } } : await optionalTelegramAuth(request, env);
+    if (!auth.user) return { error: auth.error };
+    if (!trusted && !env.RATE_LIMITS) {
+      return { error: jsonResponse({ status: 'error', reason: 'rate_limits_missing', message: friendlyChatError('rate_limits_missing') }, { status: 503 }, env) };
+    }
+    const bodyResult = trusted ? { payload: s2sCtx.payload } : await readJsonBody(request, 2_000_000, env);
+    if (bodyResult.error) return { error: bodyResult.error };
+    return { payload: bodyResult.payload, userId: String(auth.user.id) };
+  }
 
-    const bodyResult = await readJsonBody(request, 2_000_000, env);
-    if (bodyResult.error) return bodyResult.error;
-    const payload = bodyResult.payload;
+  async function handlePostChat(request, env, s2sCtx = null) {
+    const resolved = await _resolvePostChatInput(request, env, s2sCtx);
+    if (resolved.error) return resolved.error;
+    const payload = resolved.payload;
+    const authUserId = resolved.userId;
 
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return jsonResponse(buildBodyFieldValidationError('body', 'type_error', 'Input should be a valid object', payload ?? null), { status: 422 }, env);
@@ -2281,7 +2290,7 @@ export function createAssistantHandlers(deps) {
       }
     }
 
-    const userId = String(auth.user.id);
+    const userId = authUserId;
     const hasImage = Boolean(payload.image);
 
     // Phase 5: Greeting handler — returns instantly without LLM call
@@ -2436,5 +2445,28 @@ export function createAssistantHandlers(deps) {
     }
   }
 
-  return Object.freeze({ handleGetLimits, handlePostChat });
+  async function handleS2sChat(rawBody, env) {
+    if (typeof rawBody !== 'string' || !rawBody.trim()) {
+      return jsonResponse(buildBodyFieldValidationError('body', 'missing', 'Request body is required', null), { status: 422 }, env);
+    }
+    let payload;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch {
+      return jsonResponse(buildBodyFieldValidationError('body', 'json_invalid', 'JSON decode error', null), { status: 422 }, env);
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return jsonResponse(buildBodyFieldValidationError('body', 'type_error', 'Input should be a valid object', payload ?? null), { status: 422 }, env);
+    }
+    const rawUserId = payload.user_id;
+    const userIdStr = (typeof rawUserId === 'string' || (typeof rawUserId === 'number' && Number.isSafeInteger(rawUserId)))
+      ? String(rawUserId).trim()
+      : '';
+    if (!userIdStr || !/^[A-Za-z0-9_-]{1,64}$/.test(userIdStr)) {
+      return jsonResponse(buildBodyFieldValidationError('user_id', 'value_error', 'Valid user_id is required', rawUserId ?? null), { status: 422 }, env);
+    }
+    return await handlePostChat(null, env, { trusted: true, userId: userIdStr, payload });
+  }
+
+  return Object.freeze({ handleGetLimits, handlePostChat, handleS2sChat });
 }

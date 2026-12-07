@@ -806,10 +806,15 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
         throw new Error("S2S_OUTBOUND_INVALID_METHOD: Valid HTTP method is required");
       }
       const rawPath = path !== undefined && path !== null ? path : pathname;
-      const hasPath = rawPath !== undefined && rawPath !== null;
-      const normPath = hasPath ? normalizeS2sPath(rawPath) : null;
-      if (hasPath && !normPath) {
+      if (rawPath === undefined || rawPath === null || (typeof rawPath === "string" && rawPath.trim() === "")) {
+        throw new Error("S2S_OUTBOUND_PATH_REQUIRED: path is required for outbound S2S request signing");
+      }
+      const normPath = normalizeS2sPath(rawPath);
+      if (!normPath) {
         throw new Error("S2S_OUTBOUND_INVALID_PATH: path must be a normalized pathname starting with '/'");
+      }
+      if (typeof bodyRaw !== "string") {
+        throw new Error("S2S_OUTBOUND_INVALID_BODY: bodyRaw must be a string");
       }
       const cleanAction = normalizeS2sAction(action);
       if (!cleanAction) {
@@ -820,17 +825,14 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
         throw new Error("S2S_OUTBOUND_INVALID_NONCE: nonce format is invalid");
       }
 
-      const canonical = buildS2sCanonicalString(
-        {
-          timestamp: ts,
-          nonce: generatedNonce,
-          method: normMethod,
-          path: hasPath ? normPath : undefined,
-          action: cleanAction,
-          bodyRaw,
-        },
-        { allowUnboundPath: !hasPath }
-      );
+      const canonical = buildS2sCanonicalString({
+        timestamp: ts,
+        nonce: generatedNonce,
+        method: normMethod,
+        path: normPath,
+        action: cleanAction,
+        bodyRaw,
+      });
 
       const signature = await computeHmacSha256Hex(secretVal, canonical);
 
@@ -843,7 +845,8 @@ export function createPrivilegedGateway(rawDb, gatewayOptions = {}) {
         },
         timestamp: ts,
         nonce: generatedNonce,
-        pathBound: hasPath,
+        path: normPath,
+        pathBound: true,
       };
     },
 

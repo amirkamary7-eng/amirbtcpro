@@ -86,9 +86,9 @@ export async function verifyAndClaimS2sNonce(
     };
   }
 
-  // Only delete if this exact nonce already expired in the past; avoids pre-insert full-table write lock
+  // Only delete if this exact nonce is strictly past expires_at (expires_at < nowSec); avoids pre-insert full-table write lock and closes exact-second boundary replay
   await db.run(
-    `DELETE FROM ${p}_s2s_nonces WHERE nonce = :nonce AND expires_at <= :now`,
+    `DELETE FROM ${p}_s2s_nonces WHERE nonce = :nonce AND expires_at < :now`,
     { ":nonce": cleanNonce, ":now": nowSec }
   );
 
@@ -127,7 +127,7 @@ export async function verifyAndClaimS2sNonce(
   // Opportunistic post-claim cleanup of expired S2S nonces (preserve mission evidence records)
   if (options.pruneExpired !== false) {
     await db.run(
-      `DELETE FROM ${p}_s2s_nonces WHERE expires_at <= :now AND "action" NOT LIKE 'mission_evidence:%'`,
+      `DELETE FROM ${p}_s2s_nonces WHERE expires_at < :now AND "action" NOT LIKE 'mission_evidence:%'`,
       { ":now": nowSec }
     );
   }

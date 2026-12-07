@@ -43,7 +43,8 @@
                         {
                                 "name": "GROQ_ROUTER_DO",
                                 "class_name": "GroqRouterDO"
-                        }
+                        },
+                        { "name": "S2S_REPLAY_DO", "class_name": "S2sReplayDO" }
                 ]
         },
         "migrations": [
@@ -54,7 +55,8 @@
                 {
                         "tag": "v2",
                         "new_sqlite_classes": ["GroqRouterDO"]
-                }
+                },
+                { "tag": "v3", "new_sqlite_classes": ["S2sReplayDO"] }
         ],
         "vars": {
                 "APP_ENV": "development",
@@ -105,7 +107,8 @@
                                         {
                                                 "name": "GROQ_ROUTER_DO",
                                                 "class_name": "GroqRouterDO"
-                                        }
+                                        },
+                                        { "name": "S2S_REPLAY_DO", "class_name": "S2sReplayDO" }
                                 ]
                         },
                         "migrations": [
@@ -116,7 +119,8 @@
                                 {
                                         "tag": "v2",
                                         "new_sqlite_classes": ["GroqRouterDO"]
-                                }
+                                },
+                                { "tag": "v3", "new_sqlite_classes": ["S2sReplayDO"] }
                         ],
                         "vars": {
                                 "APP_ENV": "staging",
@@ -187,7 +191,8 @@
                                         {
                                                 "name": "GROQ_ROUTER_DO",
                                                 "class_name": "GroqRouterDO"
-                                        }
+                                        },
+                                        { "name": "S2S_REPLAY_DO", "class_name": "S2sReplayDO" }
                                 ]
                         },
                         "migrations": [
@@ -198,7 +203,8 @@
                                 {
                                         "tag": "v2",
                                         "new_sqlite_classes": ["GroqRouterDO"]
-                                }
+                                },
+                                { "tag": "v3", "new_sqlite_classes": ["S2sReplayDO"] }
                         ],
                         "vars": {
                                 "APP_ENV": "production",
