@@ -23,6 +23,7 @@ import { api as nativeApi } from "sdk/api";
 import {
   createTelegramServerlessApp,
   TRUSTED_PLATFORM_AUTH_SYMBOL,
+  validatePlatformInitDataContext,
 } from "../lib/router.js";
 import {
   resolveStagingConfig,
@@ -35,6 +36,8 @@ import {
 
 export const MAX_RPC_BODY_BYTES = 262144; // 256 KB
 export const MAX_UPLOAD_IMAGE_RPC_BODY_BYTES = 1048576; // 1 MB (upload-image only)
+export const MAX_ASSISTANT_CHAT_IMAGE_BYTES = 1048576; // 1 MB max decoded image bytes for /api/assistant/chat
+export const MAX_ASSISTANT_CHAT_RPC_BODY_BYTES = 1572864; // 1.5 MB max outer RPC JSON envelope for /api/assistant/chat with image
 
 export const ALLOWED_RPC_METHODS = Object.freeze(
   new Set(["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -418,15 +421,35 @@ export function validateRpcInputEnvelope(input) {
   }
   const fullUrl = queryParts.length > 0 ? `${pathname}?${queryParts.join("&")}` : pathname;
 
-  // Validate and bound request body size (256 KB default; 1 MB exclusively for campaign/advertisement upload-image)
-  const effectiveMaxBodyBytes =
+  // Validate and bound request body size:
+  // - Default routes: 256 KB (`MAX_RPC_BODY_BYTES`)
+  // - Admin campaign/advertisement upload-image: 1 MB (`MAX_UPLOAD_IMAGE_RPC_BODY_BYTES`)
+  // - AI Assistant chat (`POST /api/assistant/chat`): up to 1.5 MB outer RPC JSON envelope
+  //   (`MAX_ASSISTANT_CHAT_RPC_BODY_BYTES`) ONLY when carrying a valid Base64 image whose
+  //   decoded binary size is <= 1 MB (`MAX_ASSISTANT_CHAT_IMAGE_BYTES = 1048576` bytes) and
+  //   whose non-image fields stay <= 256 KB (`MAX_RPC_BODY_BYTES`).
+  const isUploadImageRoute =
     method === "POST" &&
     (pathname === "/api/admin/campaigns/upload-image" ||
-      pathname === "/api/admin/advertisements/upload-image")
-      ? MAX_UPLOAD_IMAGE_RPC_BODY_BYTES
+      pathname === "/api/admin/advertisements/upload-image");
+  const isAssistantChatRoute = method === "POST" && pathname === "/api/assistant/chat";
+
+  const effectiveMaxBodyBytes = isUploadImageRoute
+    ? MAX_UPLOAD_IMAGE_RPC_BODY_BYTES
+    : isAssistantChatRoute
+      ? MAX_ASSISTANT_CHAT_RPC_BODY_BYTES
       : MAX_RPC_BODY_BYTES;
+
   let bodyRaw = "";
   let parsedBody = {};
+  if (method !== "GET" && isAssistantChatRoute && (input.body === null || input.body === "")) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_JSON_BODY",
+      message: "Request body must be a JSON object",
+    };
+  }
   if (method !== "GET" && input.body !== undefined && input.body !== null && input.body !== "") {
     if (typeof input.body === "string") {
       bodyRaw = input.body;
@@ -438,8 +461,9 @@ export function validateRpcInputEnvelope(input) {
           message: `Request body exceeds maximum allowed size (${effectiveMaxBodyBytes} bytes)`,
         };
       }
+      let rawParsed;
       try {
-        parsedBody = JSON.parse(bodyRaw);
+        rawParsed = JSON.parse(bodyRaw);
       } catch {
         return {
           ok: false,
@@ -448,6 +472,15 @@ export function validateRpcInputEnvelope(input) {
           message: "Request body must be valid JSON",
         };
       }
+      if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_JSON_BODY",
+          message: "Request body must be a JSON object",
+        };
+      }
+      parsedBody = { ...rawParsed };
     } else if (typeof input.body === "object" && !Array.isArray(input.body)) {
       bodyRaw = JSON.stringify(input.body);
       if (computeUtf8ByteLength(bodyRaw) > effectiveMaxBodyBytes) {
@@ -466,6 +499,149 @@ export function validateRpcInputEnvelope(input) {
         code: "INVALID_JSON_BODY",
         message: "Request body must be a JSON object or JSON string",
       };
+    }
+
+    if (isAssistantChatRoute) {
+      const totalBodyBytes = computeUtf8ByteLength(bodyRaw);
+      const rawImageField = parsedBody && typeof parsedBody === "object" ? parsedBody.image : undefined;
+      if (rawImageField === undefined || rawImageField === null || rawImageField === "") {
+        if (totalBodyBytes > MAX_RPC_BODY_BYTES) {
+          return {
+            ok: false,
+            status: 413,
+            code: "RPC_PAYLOAD_TOO_LARGE",
+            message: `Request body exceeds maximum allowed size (${MAX_RPC_BODY_BYTES} bytes)`,
+          };
+        }
+      } else if (typeof rawImageField !== "string") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_IMAGE_PAYLOAD",
+          message: "Assistant chat image field must be a base64 string",
+        };
+      } else {
+        const trimmedImg = rawImageField.trim();
+        let canonicalPrefix = "";
+        let b64BodyPart = trimmedImg;
+        if (/^data:/i.test(trimmedImg)) {
+          const prefixMatch = trimmedImg.match(/^(data:image\/[a-zA-Z0-9.+-]{1,32};base64,)([\s\S]*)$/i);
+          if (!prefixMatch) {
+            return {
+              ok: false,
+              status: 400,
+              code: "INVALID_IMAGE_PAYLOAD",
+              message: "Assistant chat image has an invalid data URL prefix",
+            };
+          }
+          canonicalPrefix = prefixMatch[1];
+          b64BodyPart = prefixMatch[2];
+        }
+
+        // Explicit Base64 Contract:
+        // 1. Alphabet: either standard RFC 4648 §4 ([A-Za-z0-9+/]) OR URL-safe RFC 4648 §5 ([A-Za-z0-9_-]);
+        //    mixing standard (+, /) and URL-safe (-, _) characters in the same payload is rejected.
+        // 2. Padding: accepts both canonical padded Base64 (total length % 4 === 0 with '=' or '==' at the end)
+        //    and canonical unpadded Base64 (no '=' characters and length % 4 in {0, 2, 3}).
+        // 3. Canonical trailing bits: for 2-char final quantum (or '=='), bottom 4 bits of last data symbol must be 0;
+        //    for 3-char final quantum (or '='), bottom 2 bits of last data symbol must be 0.
+        const strippedB64 = b64BodyPart.replace(/[\r\n\s]/g, "");
+        const isStandardB64 = /^[A-Za-z0-9+/]+={0,2}$/.test(strippedB64);
+        const isUrlSafeB64 = /^[A-Za-z0-9_-]+={0,2}$/.test(strippedB64);
+        if (
+          !strippedB64 ||
+          strippedB64.length % 4 === 1 ||
+          (!isStandardB64 && !isUrlSafeB64) ||
+          (strippedB64.includes("=") && strippedB64.length % 4 !== 0)
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            code: "INVALID_IMAGE_PAYLOAD",
+            message: "Assistant chat image must be valid base64 data",
+          };
+        }
+
+        const padCount = strippedB64.endsWith("==") ? 2 : strippedB64.endsWith("=") ? 1 : 0;
+        const dataCharLen = strippedB64.length - padCount;
+        const dataRem = dataCharLen % 4;
+        if (dataCharLen <= 0 || dataRem === 1) {
+          return {
+            ok: false,
+            status: 400,
+            code: "INVALID_IMAGE_PAYLOAD",
+            message: "Assistant chat image must be valid base64 data",
+          };
+        }
+
+        const lastChar = strippedB64.charAt(dataCharLen - 1);
+        const lastCode = lastChar.charCodeAt(0);
+        const lastSymbolVal =
+          lastCode >= 65 && lastCode <= 90
+            ? lastCode - 65
+            : lastCode >= 97 && lastCode <= 122
+              ? lastCode - 97 + 26
+              : lastCode >= 48 && lastCode <= 57
+                ? lastCode - 48 + 52
+                : lastChar === "+" || lastChar === "-"
+                  ? 62
+                  : lastChar === "/" || lastChar === "_"
+                    ? 63
+                    : -1;
+        if (
+          lastSymbolVal < 0 ||
+          (dataRem === 2 && (lastSymbolVal & 0x0f) !== 0) ||
+          (dataRem === 3 && (lastSymbolVal & 0x03) !== 0)
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            code: "INVALID_IMAGE_PAYLOAD",
+            message: "Assistant chat image base64 has non-canonical padding bits",
+          };
+        }
+
+        const decodedImageBytes = Math.floor((dataCharLen * 3) / 4);
+        if (decodedImageBytes <= 0) {
+          return {
+            ok: false,
+            status: 400,
+            code: "INVALID_IMAGE_PAYLOAD",
+            message: "Assistant chat image payload is empty",
+          };
+        }
+        if (decodedImageBytes > MAX_ASSISTANT_CHAT_IMAGE_BYTES) {
+          return {
+            ok: false,
+            status: 413,
+            code: "RPC_PAYLOAD_TOO_LARGE",
+            message: `Assistant chat decoded image exceeds maximum allowed size (${MAX_ASSISTANT_CHAT_IMAGE_BYTES} bytes)`,
+          };
+        }
+
+        // Compute nonImageBytes without trusting unstripped rawImageField (which could contain whitespace padding).
+        // Only the canonical stripped Base64 + validated Data URL prefix may be excluded from totalBodyBytes,
+        // and we also check the exact UTF-8 byte length of the serialized non-image JSON envelope.
+        const canonicalImageString = canonicalPrefix + strippedB64;
+        const canonicalImageBytes = computeUtf8ByteLength(canonicalImageString);
+        const envelopeWithoutImage = { ...parsedBody };
+        delete envelopeWithoutImage.image;
+        const serializedNonImageBytes = computeUtf8ByteLength(JSON.stringify(envelopeWithoutImage));
+        const rawMinusCanonicalImageBytes = Math.max(0, totalBodyBytes - canonicalImageBytes);
+        const nonImageBytes = Math.max(serializedNonImageBytes, rawMinusCanonicalImageBytes);
+
+        if (nonImageBytes > MAX_RPC_BODY_BYTES) {
+          return {
+            ok: false,
+            status: 413,
+            code: "RPC_PAYLOAD_TOO_LARGE",
+            message: `Assistant chat non-image fields exceed maximum allowed size (${MAX_RPC_BODY_BYTES} bytes)`,
+          };
+        }
+
+        // Normalize image payload to canonical prefix + stripped Base64
+        parsedBody.image = canonicalImageString;
+      }
     }
   }
 
@@ -559,6 +735,35 @@ export function createRpcEndpointHandler(options = {}) {
     }
 
     const platformInitData = ctx && typeof ctx === "object" ? ctx.initData || null : null;
+
+    // Enforce authenticated Telegram Mini App context on `/api/advertisements/image/:id` over RPC
+    if (validated.pathname.startsWith("/api/advertisements/image/")) {
+      const rawNowMs = ctx?.nowMs ?? options.nowMs;
+      let effectiveNowEpoch;
+      if (ctx?.nowSec !== undefined) {
+        effectiveNowEpoch = Number(ctx.nowSec);
+      } else if (options.nowSec !== undefined) {
+        effectiveNowEpoch = Number(options.nowSec);
+      } else if (typeof rawNowMs === "function") {
+        effectiveNowEpoch = Math.floor(Number(rawNowMs()) / 1000);
+      } else if (typeof rawNowMs === "number") {
+        effectiveNowEpoch = Math.floor(rawNowMs / 1000);
+      } else {
+        effectiveNowEpoch = Math.floor(Date.now() / 1000);
+      }
+
+      const adImgAuth = validatePlatformInitDataContext(platformInitData, {
+        requireAuthDate: true,
+        nowEpoch: effectiveNowEpoch,
+      });
+      if (!adImgAuth.ok) {
+        return buildRpcEnvelope(adImgAuth.status || 401, {
+          status: "error",
+          code: adImgAuth.code || "MISSING_INIT_DATA",
+          message: adImgAuth.message || "Authentication required for advertisement image",
+        });
+      }
+    }
 
     // Route-aware body sanitization:
     // - Caller identity and RBAC are ALWAYS resolved from platform-verified `ctx.initData`
