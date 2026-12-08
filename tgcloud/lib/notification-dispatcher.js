@@ -12,7 +12,11 @@
 //   (Never claims Exactly-Once delivery because Telegram Bot API has no idempotency key.)
 // ============================================================================
 
-import { api as nativeApi, InputFile as NativeInputFile } from "sdk";
+import * as sdkNamespace from "sdk";
+import { api as nativeSdkApi } from "sdk/api";
+
+const nativeApi = sdkNamespace.api || nativeSdkApi || null;
+const NativeInputFile = sdkNamespace.InputFile || null;
 import {
   claimNotificationBatch,
   markNotificationSendInFlight,

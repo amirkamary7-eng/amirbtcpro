@@ -28,6 +28,10 @@ import {
   resolveStagingConfig,
   getDefaultStagingConfig,
 } from "../lib/staging-config.js";
+import {
+  runOpportunisticOutboxDrain,
+  shouldTriggerOpportunisticDrainForRpc,
+} from "../lib/outbox-runner.js";
 
 export const MAX_RPC_BODY_BYTES = 262144; // 256 KB
 export const MAX_UPLOAD_IMAGE_RPC_BODY_BYTES = 1048576; // 1 MB (upload-image only)
@@ -605,6 +609,51 @@ export function createRpcEndpointHandler(options = {}) {
     const response = await app.handleRequest(requestInput);
 
     const status = Number(response?.status || 200);
+
+    const hasVerifiedPlatformUser = Boolean(
+      platformInitData &&
+        typeof platformInitData === "object" &&
+        platformInitData.user &&
+        typeof platformInitData.user === "object" &&
+        String(platformInitData.user.id ?? "").trim() !== ""
+    );
+
+    if (
+      shouldTriggerOpportunisticDrainForRpc({
+        method: validated.method,
+        pathname: validated.pathname,
+        status,
+        hasVerifiedPlatformUser,
+        disableOpportunisticDrain:
+          options.disableOpportunisticOutboxDrain === true ||
+          ctx?.disableOpportunisticOutboxDrain === true,
+      })
+    ) {
+      const effectiveApi = options.apiClient || ctx?.api || nativeApi || null;
+      const effectivePrefix = options.prefix ?? ctx?.prefix ?? "";
+      let effectiveNowSec;
+      if (ctx?.nowSec !== undefined) {
+        effectiveNowSec = Number(ctx.nowSec);
+      } else if (options.nowSec !== undefined) {
+        effectiveNowSec = Number(options.nowSec);
+      } else if (typeof requestInput.nowMs === "function") {
+        effectiveNowSec = Math.floor(Number(requestInput.nowMs()) / 1000);
+      } else if (typeof requestInput.nowMs === "number") {
+        effectiveNowSec = Math.floor(requestInput.nowMs / 1000);
+      } else {
+        effectiveNowSec = Math.floor(Date.now() / 1000);
+      }
+
+      await runOpportunisticOutboxDrain(app.publicDb, {
+        apiClient: effectiveApi,
+        prefix: effectivePrefix,
+        source: "rpc",
+        nowSec: effectiveNowSec,
+        batchSize: options.opportunisticOutboxBatchSize,
+        sendTimeoutMs: options.opportunisticOutboxTimeoutMs,
+        InputFileClass: options.InputFileClass,
+      });
+    }
     const respHeaders = {};
     if (response?.headers) {
       if (typeof response.headers.entries === "function") {
