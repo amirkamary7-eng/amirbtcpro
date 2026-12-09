@@ -353,7 +353,7 @@ describe("Batch 2B — Membership & Analyses Parity & Security Suite", () => {
     assert.equal(meTgOnly.status, 200);
     assert.equal(meTgOnly.body.is_premium, false, "Telegram Premium alone must NOT grant App Premium in /api/users/me");
 
-    // Check /api/assistant/limits for Telegram Premium only user -> must be FREE (10 daily, 10s cooldown)
+    // Check /api/assistant/limits for Telegram Premium only user -> must be FREE (10 daily, 4s cooldown)
     const limitsTgOnly = await env.rpcHandler(
       { method: "GET", path: "/api/assistant/limits" },
       env.makePlatformCtx(TG_PREMIUM_ONLY_UID, "tg_prem_user", true)
@@ -361,7 +361,7 @@ describe("Batch 2B — Membership & Analyses Parity & Security Suite", () => {
     assert.equal(limitsTgOnly.status, 200);
     assert.equal(limitsTgOnly.body.tier, "FREE");
     assert.equal(limitsTgOnly.body.daily_limit, 10);
-    assert.equal(limitsTgOnly.body.cooldown_seconds, 10);
+    assert.equal(limitsTgOnly.body.cooldown_seconds, 4);
 
     // Check mission completion reward for Telegram Premium only user -> must receive base 1x reward (not 1.5x)
     const completeTgOnly = await env.rpcHandler(
@@ -377,7 +377,7 @@ describe("Batch 2B — Membership & Analyses Parity & Security Suite", () => {
     assert.equal(completeTgOnly.status, 200);
     assert.equal(completeTgOnly.body.reward_amount, 5, "Telegram Premium user without App VIP must get 1x (5 AB), not 1.5x (8 AB)");
 
-    // 1B. User with APPROVED ELITE membership (future expire_at) -> gets App Premium + 50 AI limit + 1.5x mission reward
+    // 1B. User with APPROVED ELITE membership (future expire_at) -> gets App Premium + 100 AI limit + 1.5x mission reward
     const ELITE_UID = "200102";
     await env.rawDb.sql`
       INSERT INTO users (telegram_id, username, first_name, lang, channel_joined, is_premium, created_at, updated_at)
@@ -402,8 +402,8 @@ describe("Batch 2B — Membership & Analyses Parity & Security Suite", () => {
     );
     assert.equal(limitsElite.status, 200);
     assert.equal(limitsElite.body.tier, "PREMIUM");
-    assert.equal(limitsElite.body.daily_limit, 50);
-    assert.equal(limitsElite.body.cooldown_seconds, 3);
+    assert.equal(limitsElite.body.daily_limit, 100);
+    assert.equal(limitsElite.body.cooldown_seconds, 4);
 
     const completeElite = await env.rpcHandler(
       {
