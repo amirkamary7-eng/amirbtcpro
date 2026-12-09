@@ -1113,81 +1113,17 @@ export function createAssistantHandlers(deps) {
   //   - HALF_OPEN probe (in-memory lock ensures single probe per key)
   // The old `checkGroqCapacity` + `shouldAttemptProvider('groq-key0')` +
   // `recordGroqRequest` calls are REMOVED — the router does all of this internally.
-  function discoverGroqKeysForS2s(env) {
-    const candidates = [
-      env?.GROQ_API_KEY,
-      env?.GROQ_API_KEY_1,
-      env?.GROQ_API_KEY_2,
-      env?.GROQ_API_KEY_3,
-      env?.GROQ_API_KEY_4,
-    ];
-    const keys = [];
-    const seen = new Set();
-    for (const raw of candidates) {
-      const k = normalizeOptionalString(raw);
-      if (k && !seen.has(k)) {
-        seen.add(k);
-        keys.push(k);
-      }
-    }
-    return keys;
-  }
-
-  async function callGroqDirectS2s(env, messages) {
-    const keys = discoverGroqKeysForS2s(env);
-    if (keys.length === 0) {
-      throw { message: 'Groq not configured', errorType: 'non_retryable', _isProviderError: true };
-    }
-    let lastErr = null;
-    for (const apiKey of keys) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
-      let response;
-      try {
-        response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: CHAT_GROQ_MODEL,
-            messages,
-            max_tokens: 1024,
-            temperature: 0.4,
-          }),
-          signal: controller.signal,
-        });
-      } catch (err) {
-        lastErr = { message: `Groq network error: ${err?.message || 'unknown'}`, errorType: 'retryable', _isProviderError: true };
-        continue;
-      } finally {
-        clearTimeout(timer);
-      }
-      const data = await readJsonResponseSafe(response);
-      if (!response.ok) {
-        const errorType = classifyHttpError(response.status);
-        lastErr = { message: `Groq failed: HTTP ${response.status}`, errorType, _isProviderError: true };
-        if (response.status === 429 || response.status >= 500) continue;
-        throw lastErr;
-      }
-      const text = data?.choices?.[0]?.message?.content;
-      if (typeof text !== 'string' || !text.trim()) {
-        lastErr = { message: 'Empty Groq response', errorType: 'retryable', _isProviderError: true };
-        continue;
-      }
-      return text.trim();
-    }
-    throw lastErr || { message: 'Groq failed', errorType: 'retryable', _isProviderError: true };
-  }
-
   async function callGroqChat(env, prompt) {
     const messages = [
       { role: 'system', content: ASSISTANT_SYSTEM_PROMPT },
       { role: 'user', content: prompt },
     ];
     if (env?.__s2sNoDb) {
-      return await callGroqDirectS2s(env, messages);
+      // Groq requires the PostgreSQL DB gateway (public.groq_generate_with_key)
+      // because Groq's WAF blocks direct Cloudflare Worker egress (GROQ-GW-008).
+      // On the zero-DB S2S path, skip Groq cleanly (non_retryable so chat-groq
+      // circuit breaker is not tripped) and fall through to OpenRouter/Gemini/Workers AI/OpenAI.
+      throw { message: 'Groq DB gateway disabled in S2S no-DB mode', errorType: 'non_retryable', _isProviderError: true };
     }
     const groqResult = await groqRouterExecute(env, CHAT_GROQ_MODEL, messages, 1024, 0.4);
 
