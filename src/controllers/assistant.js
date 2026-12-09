@@ -971,6 +971,79 @@ export function createAssistantHandlers(deps) {
     } catch { return null; }
   }
 
+  // ── Batch 4C-A: Trusted S2S Context Sanitization & Formatting (Zero Postgres) ──
+  function normalizeS2sArticleContext(s2sContext) {
+    const raw = s2sContext?.article_context;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const title = sanitizeText(String(raw.title || '').replace(/\0/g, '').trim().slice(0, 300));
+    const summary = sanitizeText(String(raw.summary || '').replace(/\0/g, '').trim().slice(0, 1000));
+    if (!title && !summary) return null;
+    return {
+      title,
+      summary,
+      sentiment: sanitizeText(String(raw.sentiment || '').replace(/\0/g, '').trim().slice(0, 64)),
+      impact: sanitizeText(String(raw.impact || '').replace(/\0/g, '').trim().slice(0, 64)),
+      coins: sanitizeText(String(raw.coins || '').replace(/\0/g, '').trim().slice(0, 150)),
+    };
+  }
+
+  function formatS2sNewsContext(s2sContext) {
+    const items = Array.isArray(s2sContext?.news_items) ? s2sContext.news_items.slice(0, 3) : [];
+    if (items.length === 0) return null;
+    const parts = ['=== Latest AMIRBTC News Context ==='];
+    parts.push('Instruction: Use this news data for your answer. Mention source and time when relevant.');
+    parts.push('');
+    let count = 0;
+    for (const row of items) {
+      if (!row || typeof row !== 'object') continue;
+      const title = sanitizeText(String(row.title || '').replace(/\0/g, '').trim().slice(0, 200));
+      if (!title) continue;
+      count++;
+      parts.push(`News ${count}:`);
+      parts.push(`  Title: ${title}`);
+      const summary = sanitizeText(String(row.summary || '').replace(/\0/g, '').trim().slice(0, 500));
+      if (summary) parts.push(`  Summary: ${summary}`);
+      const sentiment = sanitizeText(String(row.sentiment || '').replace(/\0/g, '').trim().slice(0, 64));
+      if (sentiment) parts.push(`  Sentiment: ${sentiment}`);
+      const impact = sanitizeText(String(row.impact || '').replace(/\0/g, '').trim().slice(0, 64));
+      if (impact) parts.push(`  Impact: ${impact}`);
+      const coins = sanitizeText(String(row.coins || '').replace(/\0/g, '').trim().slice(0, 100));
+      if (coins) parts.push(`  Related Coins: ${coins}`);
+      const source = sanitizeText(String(row.source || '').replace(/\0/g, '').trim().slice(0, 100));
+      if (source) parts.push(`  Source: ${source}`);
+      parts.push('');
+    }
+    if (count === 0) return null;
+    parts.push('=== End News Context ===');
+    return parts.join('\n');
+  }
+
+  function formatS2sAppContentContext(s2sContext) {
+    const rawLines = Array.isArray(s2sContext?.app_content_lines) ? s2sContext.app_content_lines.slice(0, 6) : [];
+    const lines = [];
+    for (const line of rawLines) {
+      if (typeof line !== 'string') continue;
+      const clean = sanitizeText(line.replace(/\0/g, '').trim().slice(0, 300));
+      if (clean) lines.push(clean);
+    }
+    if (lines.length === 0) return null;
+    return '=== App Content (Live from AMIRBTC) ===\n' + lines.join('\n') +
+      '\nInstruction: Use this content for your answer. Do NOT invent different content.';
+  }
+
+  function formatS2sUserContext(s2sContext) {
+    const rawLines = Array.isArray(s2sContext?.user_profile_lines) ? s2sContext.user_profile_lines.slice(0, 10) : [];
+    const lines = [];
+    for (const line of rawLines) {
+      if (typeof line !== 'string') continue;
+      const clean = sanitizeText(line.replace(/\0/g, '').trim().slice(0, 240));
+      if (clean) lines.push(clean);
+    }
+    if (lines.length === 0) return null;
+    return '=== User Profile (live, read-only) ===\n' + lines.join('\n') +
+      '\nInstruction: Use these exact numbers for the user. Do NOT guess or invent. If a number is 0 or "not claimed", state it plainly.';
+  }
+
   // ── Prompt building (with dynamic context) ─────────────────────────────────
   // Chat AI v2 Fix 7: Added userContext param (live user profile data — injected
   // ONLY when relevant to the user's question, never eagerly).
@@ -1040,11 +1113,82 @@ export function createAssistantHandlers(deps) {
   //   - HALF_OPEN probe (in-memory lock ensures single probe per key)
   // The old `checkGroqCapacity` + `shouldAttemptProvider('groq-key0')` +
   // `recordGroqRequest` calls are REMOVED — the router does all of this internally.
+  function discoverGroqKeysForS2s(env) {
+    const candidates = [
+      env?.GROQ_API_KEY,
+      env?.GROQ_API_KEY_1,
+      env?.GROQ_API_KEY_2,
+      env?.GROQ_API_KEY_3,
+      env?.GROQ_API_KEY_4,
+    ];
+    const keys = [];
+    const seen = new Set();
+    for (const raw of candidates) {
+      const k = normalizeOptionalString(raw);
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        keys.push(k);
+      }
+    }
+    return keys;
+  }
+
+  async function callGroqDirectS2s(env, messages) {
+    const keys = discoverGroqKeysForS2s(env);
+    if (keys.length === 0) {
+      throw { message: 'Groq not configured', errorType: 'non_retryable', _isProviderError: true };
+    }
+    let lastErr = null;
+    for (const apiKey of keys) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      let response;
+      try {
+        response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: CHAT_GROQ_MODEL,
+            messages,
+            max_tokens: 1024,
+            temperature: 0.4,
+          }),
+          signal: controller.signal,
+        });
+      } catch (err) {
+        lastErr = { message: `Groq network error: ${err?.message || 'unknown'}`, errorType: 'retryable', _isProviderError: true };
+        continue;
+      } finally {
+        clearTimeout(timer);
+      }
+      const data = await readJsonResponseSafe(response);
+      if (!response.ok) {
+        const errorType = classifyHttpError(response.status);
+        lastErr = { message: `Groq failed: HTTP ${response.status}`, errorType, _isProviderError: true };
+        if (response.status === 429 || response.status >= 500) continue;
+        throw lastErr;
+      }
+      const text = data?.choices?.[0]?.message?.content;
+      if (typeof text !== 'string' || !text.trim()) {
+        lastErr = { message: 'Empty Groq response', errorType: 'retryable', _isProviderError: true };
+        continue;
+      }
+      return text.trim();
+    }
+    throw lastErr || { message: 'Groq failed', errorType: 'retryable', _isProviderError: true };
+  }
+
   async function callGroqChat(env, prompt) {
     const messages = [
       { role: 'system', content: ASSISTANT_SYSTEM_PROMPT },
       { role: 'user', content: prompt },
     ];
+    if (env?.__s2sNoDb) {
+      return await callGroqDirectS2s(env, messages);
+    }
     const groqResult = await groqRouterExecute(env, CHAT_GROQ_MODEL, messages, 1024, 0.4);
 
     let result;
@@ -1074,6 +1218,55 @@ export function createAssistantHandlers(deps) {
     return text.trim();
   }
 
+  async function callGeminiDirectS2s(env, contents, systemInstruction, imageBase64) {
+    const apiKey = normalizeOptionalString(env?.GEMINI_API_KEY);
+    if (!apiKey) {
+      const err = { message: 'Gemini not configured', errorType: 'non_retryable', _isProviderError: true };
+      if (imageBase64) err._imageUnavailable = true;
+      throw err;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    let response;
+    try {
+      response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          contents,
+          systemInstruction,
+          generationConfig: { temperature: 0.7, maxOutputTokens: 2048, topP: 0.85 },
+        }),
+        signal: controller.signal,
+      });
+    } catch (netErr) {
+      const err = { message: `Gemini network error: ${netErr?.message || 'unknown'}`, errorType: 'retryable', _isProviderError: true };
+      if (imageBase64) err._imageUnavailable = true;
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+    const data = await readJsonResponseSafe(response);
+    if (!response.ok) {
+      const errorType = classifyHttpError(response.status);
+      const err = { message: `Gemini failed: HTTP ${response.status}`, errorType, _isProviderError: true };
+      if (imageBase64) err._imageUnavailable = true;
+      throw err;
+    }
+    const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+    const responseParts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    const reply = responseParts.find(p => typeof p?.text === 'string' && p.text.trim())?.text || null;
+    if (!reply) {
+      const err = { message: 'Empty Gemini response', errorType: 'retryable', _isProviderError: true };
+      if (imageBase64) err._imageUnavailable = true;
+      throw err;
+    }
+    return reply;
+  }
+
   // ── Gemini (Chat ONLY — restored for vision + text fallback) ──
   // FINAL AUDIT FIX: Gemini was completely removed in be0482d. This restores it
   // for Chat ONLY (text fallback + vision/image). News AI still has NO Gemini.
@@ -1087,6 +1280,9 @@ export function createAssistantHandlers(deps) {
     }
     const contents = [{ parts }];
     const systemInstruction = { parts: [{ text: ASSISTANT_SYSTEM_PROMPT }] };
+    if (env?.__s2sNoDb) {
+      return await callGeminiDirectS2s(env, contents, systemInstruction, imageBase64);
+    }
     let dbResult;
     try {
       dbResult = await queryDb(env,
@@ -1256,7 +1452,7 @@ export function createAssistantHandlers(deps) {
       if (recordCircuitResult && errorType === 'retryable') {
         try { await recordCircuitResult(env, chatCircuitKey, false, errorType, errorMsg.slice(0, 120)); } catch {}
       }
-      return { success: false, error: errorMsg, errorType };
+      return { success: false, error: errorMsg, errorType, _imageUnavailable: Boolean(error && error._imageUnavailable) };
     }
   }
 
@@ -1292,6 +1488,7 @@ export function createAssistantHandlers(deps) {
     ];
 
     let lastError = 'No AI provider configured';
+    let imageUnavailable = false;
     let softRejected = null; // AI-UNAVAILABLE FIX: first truncated-but-substantive reply (soft fallback)
     for (const [providerName, providerCall, enabled] of providers) {
       if (!enabled) continue;
@@ -1315,6 +1512,7 @@ export function createAssistantHandlers(deps) {
         console.log(`[ChatAI] provider SUCCESS: ${providerName} hasImage=${hasImage} validation=PASS`);
         return { provider: providerName, reply: result.reply };
       }
+      if (result._imageUnavailable) imageUnavailable = true;
       console.log(`[ChatAI] provider FAIL: ${providerName} error=${result.error?.slice(0, 80)}`);
       lastError = result.error || lastError;
     }
@@ -1324,6 +1522,11 @@ export function createAssistantHandlers(deps) {
     if (softRejected) {
       console.log(`[ChatAI] returning soft-rejected (${softRejected.provider}) truncated reply as last resort — no fully-valid reply from any provider`);
       return { provider: softRejected.provider, reply: softRejected.reply };
+    }
+    if (hasImage || imageUnavailable) {
+      const imgErr = new Error(lastError);
+      imgErr._imageUnavailable = true;
+      throw imgErr;
     }
     throw new Error(lastError);
   }
@@ -1352,7 +1555,9 @@ export function createAssistantHandlers(deps) {
     }
 
     let isPremium = false;
-    if (membershipAuthority) {
+    if (env?.__s2sSkipMembershipDb) {
+      isPremium = Boolean(env.__s2sIsPremium);
+    } else if (membershipAuthority) {
       try { isPremium = await membershipAuthority.isPremium(env, userId); } catch { isPremium = false; }
     }
     const isoDate = getTodayIsoDate();
@@ -2292,30 +2497,20 @@ export function createAssistantHandlers(deps) {
 
     const userId = authUserId;
     const hasImage = Boolean(payload.image);
+    const trusted = Boolean(s2sCtx?.trusted && s2sCtx?.userId);
+    const s2sContext = (trusted && payload.s2s_context && typeof payload.s2s_context === 'object' && !Array.isArray(payload.s2s_context))
+      ? payload.s2s_context
+      : null;
+    const skipWorkerRl = Boolean(s2sContext?.limits_enforced === true) || (trusted && !env.RATE_LIMITS);
+    if (trusted) {
+      const isPrem = Boolean(s2sContext?.entitlement?.is_premium === true || String(s2sContext?.entitlement?.tier || payload.tier || '').toUpperCase() === 'PREMIUM');
+      env = Object.assign(Object.create(env), { __s2sNoDb: true, __s2sSkipMembershipDb: true, __s2sIsPremium: isPrem });
+    }
 
     // Phase 5: Greeting handler — returns instantly without LLM call
     const greetingReply = handleGreeting(message);
     if (greetingReply) {
-      // Still count toward rate limit (optimistic, prevents abuse)
-      const limits = await checkRateLimits(env, userId);
-      if (!limits.allowed) {
-        return jsonResponse({ status: 'error', reason: limits.reason || 'rate_limited', retry_after: limits.retry_after || null,
-          message: limits.reason === 'cooldown' ? `لطفاً ${limits.retry_after || 4} ثانیه صبر کنید` : 'محدودیت پیام روزانه تمام شده است'
-        }, { status: 429 }, env);
-      }
-      await recordRateLimitUsage(env, userId, false);
-      return jsonResponse({ status: 'success', reply: greetingReply, provider: 'greeting_handler' }, {}, env);
-    }
-
-    // Chat AI v2 Fix 5: Clarification fast-path for genuine ambiguities
-    // (e.g., "ولت چیه" — Volt vs Wallet). Returns a deterministic clarification
-    // question without an LLM call. Runs BEFORE FAQ (no FAQ entry matches
-    // "ولت" anyway) and before rate-limit check (like greetings, does not
-    // consume AI quota — but does consume a small rate-limit slot to prevent
-    // abuse via repeated clarification triggers).
-    if (!hasImage) {
-      const clarification = detectClarification(message);
-      if (clarification) {
+      if (!skipWorkerRl) {
         const limits = await checkRateLimits(env, userId);
         if (!limits.allowed) {
           return jsonResponse({ status: 'error', reason: limits.reason || 'rate_limited', retry_after: limits.retry_after || null,
@@ -2323,6 +2518,23 @@ export function createAssistantHandlers(deps) {
           }, { status: 429 }, env);
         }
         await recordRateLimitUsage(env, userId, false);
+      }
+      return jsonResponse({ status: 'success', reply: greetingReply, provider: 'greeting_handler' }, {}, env);
+    }
+
+    // Chat AI v2 Fix 5: Clarification fast-path for genuine ambiguities
+    if (!hasImage) {
+      const clarification = detectClarification(message);
+      if (clarification) {
+        if (!skipWorkerRl) {
+          const limits = await checkRateLimits(env, userId);
+          if (!limits.allowed) {
+            return jsonResponse({ status: 'error', reason: limits.reason || 'rate_limited', retry_after: limits.retry_after || null,
+              message: limits.reason === 'cooldown' ? `لطفاً ${limits.retry_after || 4} ثانیه صبر کنید` : 'محدودیت پیام روزانه تمام شده است'
+            }, { status: 429 }, env);
+          }
+          await recordRateLimitUsage(env, userId, false);
+        }
         return jsonResponse({
           status: 'success',
           reply: clarification.reply,
@@ -2333,19 +2545,15 @@ export function createAssistantHandlers(deps) {
     }
 
     // Chat AI v2: FAQ fast path — deterministic answers, no LLM call.
-    // Like greetings, FAQ does NOT consume the normal AI generation quota.
-    // Parse context early to extract user language for FAQ answer selection.
     const faqContext = parseContext(payload);
     const faqLang = faqContext?.lang === 'en' ? 'en' : 'fa';
     const faqMatch = matchFAQ(message, faqLang);
     if (faqMatch && !hasImage) {
-      const limits = await checkRateLimits(env, userId);
-      if (!limits.allowed) {
-        return jsonResponse({ status: 'error', reason: limits.reason || 'rate_limited', retry_after: limits.retry_after || null,
-          message: limits.reason === 'cooldown' ? `لطفاً ${limits.retry_after || 4} ثانیه صبر کنید` : 'محدودیت پیام روزانه تمام شده است'
-        }, { status: 429 }, env);
+      if (!skipWorkerRl) {
+        const limits = await checkRateLimits(env, userId);
+        if (!limits.allowed) return jsonResponse({ status: 'error', reason: limits.reason || 'rate_limited', retry_after: limits.retry_after || null, message: limits.reason === 'cooldown' ? `لطفاً ${limits.retry_after || 4} ثانیه صبر کنید` : 'محدودیت پیام روزانه تمام شده است' }, { status: 429 }, env);
+        await recordRateLimitUsage(env, userId, false);
       }
-      await recordRateLimitUsage(env, userId, false);
       return jsonResponse({
         status: 'success',
         reply: faqMatch.answer,
@@ -2354,25 +2562,24 @@ export function createAssistantHandlers(deps) {
       }, {}, env);
     }
 
-    const limits = await checkRateLimits(env, userId);
-    if (!limits.allowed) {
-      return jsonResponse({ status: 'error', reason: limits.reason || 'rate_limited', retry_after: limits.retry_after || null,
-        message: limits.reason === 'cooldown' ? `لطفاً ${limits.retry_after || 4} ثانیه صبر کنید` : 'محدودیت پیام روزانه تمام شده است'
-      }, { status: 429 }, env);
+    if (!skipWorkerRl) {
+      const limits = await checkRateLimits(env, userId);
+      if (!limits.allowed) {
+        return jsonResponse({ status: 'error', reason: limits.reason || 'rate_limited', retry_after: limits.retry_after || null,
+          message: limits.reason === 'cooldown' ? `لطفاً ${limits.retry_after || 4} ثانیه صبر کنید` : 'محدودیت پیام روزانه تمام شده است'
+        }, { status: 429 }, env);
+      }
+      if (hasImage && limits.images_used >= limits.images_limit) {
+        return jsonResponse({ status: 'error', reason: 'daily_image_limit', message: 'محدودیت ارسال تصویر روزانه تمام شده است' }, { status: 429 }, env);
+      }
+      await recordRateLimitUsage(env, userId, hasImage);
     }
-    if (hasImage && limits.images_used >= limits.images_limit) {
-      return jsonResponse({ status: 'error', reason: 'daily_image_limit', message: 'محدودیت ارسال تصویر روزانه تمام شده است' }, { status: 429 }, env);
-    }
-    await recordRateLimitUsage(env, userId, hasImage);
 
     try {
       const imageBase64 = parsedImage ? parsedImage.base64 : null;
       const history = normalizeAssistantHistory(payload.history);
       const context = faqContext; // reuse already-parsed context (parsed before FAQ check)
-      let articleContext = null;
-      if (context?.article_id) {
-        articleContext = await fetchArticleContext(env, context.article_id);
-      }
+      let articleContext = trusted ? normalizeS2sArticleContext(s2sContext) : (context?.article_id ? await fetchArticleContext(env, context.article_id) : null);
       // Phase 10/11: Intent classification + context injection
       const intent = classifyIntent(message);
       console.log(`[ChatAI] userId=${userId} intent=${intent} message="${message.slice(0, 60)}"`);
@@ -2382,27 +2589,26 @@ export function createAssistantHandlers(deps) {
       if (intent === 'MARKET_DATA') {
         marketContext = await fetchMarketContext(env, message);
       } else if (intent === 'NEWS') {
-        newsContext = await fetchNewsContext(env, message);
+        newsContext = trusted ? formatS2sNewsContext(s2sContext) : await fetchNewsContext(env, message);
       } else if (intent === 'REAL_TIME_EXTERNAL') {
         externalContext = await fetchExternalContext(env, message);
       }
-      // LOCAL_APP: fetch dynamic app content (About/Terms/Privacy/Rules) if relevant
       let appContentContext = null;
-      // Chat AI v2 Fix 7: user-specific context (membership/wallet/missions/...)
-      // Loaded ONLY when relevant to the user's question — never eager.
       let userContext = null;
       if (intent === 'LOCAL_APP') {
         const userLang = context?.lang || 'fa';
-        appContentContext = await fetchAppContentContext(env, message, userLang);
-        userContext = await fetchUserContext(env, userId, message);
+        appContentContext = trusted ? formatS2sAppContentContext(s2sContext) : await fetchAppContentContext(env, message, userLang);
+        userContext = trusted ? formatS2sUserContext(s2sContext) : await fetchUserContext(env, userId, message);
       }
-      // GENERAL_KNOWLEDGE: no extra context (knowledge base in system prompt)
+      if (trusted) {
+        if (!appContentContext) appContentContext = formatS2sAppContentContext(s2sContext);
+        if (!userContext) userContext = formatS2sUserContext(s2sContext);
+        if (!newsContext && Array.isArray(s2sContext?.news_items) && s2sContext.news_items.length > 0) {
+          newsContext = formatS2sNewsContext(s2sContext);
+        }
+      }
       const prompt = buildAssistantPrompt(message, history, imageBase64, context, articleContext, marketContext, newsContext, externalContext, appContentContext, userContext);
-      // PHASE FIX: Diagnostic logging for multi-turn conversations.
-      // Logs history count + prompt size so we can trace why multi-turn fails.
       console.log(`[ChatAI] userId=${userId} intent=${intent} historyEntries=${history.length} promptChars=${prompt.length} approxTokens=${Math.ceil(prompt.length / 3)} hasImage=${hasImage} imageBase64Len=${imageBase64?.length || 0} providerRouting=${hasImage ? 'vision' : 'text'}`);
-      // Chat AI v2 Fix 8: pass userMessage so validateChatResponse can be
-      // language-aware (skip CJK rejection when user asked about CJK).
       const result = await generateAssistantReply(env, prompt, imageBase64, history.length, message, parsedImage ? parsedImage.mime : 'image/jpeg');
       console.log(`[ChatAI] responseReceived provider=${result.provider} replyLen=${result.reply?.length || 0} attachmentCleared=${hasImage}`);
 
@@ -2448,6 +2654,9 @@ export function createAssistantHandlers(deps) {
   async function handleS2sChat(rawBody, env) {
     if (typeof rawBody !== 'string' || !rawBody.trim()) {
       return jsonResponse(buildBodyFieldValidationError('body', 'missing', 'Request body is required', null), { status: 422 }, env);
+    }
+    if (new TextEncoder().encode(rawBody).length > 2_000_000) {
+      return jsonResponse({ status: 'error', reason: 'payload_too_large', message: 'حجم درخواست بیش از حد مجاز است.' }, { status: 413 }, env);
     }
     let payload;
     try {

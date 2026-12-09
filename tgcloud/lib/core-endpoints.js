@@ -6252,29 +6252,59 @@ export function createCoreEndpointHandlers({
 
     async handleAssistantLimits(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/assistant/limits");
-      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
-      const result = await cloudflareBridge.getAssistantLimits(ctx.user.id, { nowSec });
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
+      const result = await cloudflareBridge.getAssistantLimits(ctx.user.id, { nowSec, nowMs });
       return ctx.json(result);
     },
 
     async handleAssistantChat(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/assistant/chat");
-      const message = String(ctx.body?.message || "").trim();
-      if (!message) {
-        return ctx.json({ status: "error", code: "EMPTY_MESSAGE", message: "Message is required" }, 400);
+      const body = ctx.body && typeof ctx.body === "object" && !Array.isArray(ctx.body) ? ctx.body : null;
+      if (!body) {
+        return ctx.json(
+          {
+            status: "error",
+            reason: "invalid_input",
+            code: "INVALID_BODY",
+            message: "ورودی نامعتبره. لطفاً پیام خودت رو بررسی کن.",
+          },
+          422
+        );
       }
-      const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
+      const rawMessage = body.message;
+      if (typeof rawMessage !== "string" || !rawMessage.trim()) {
+        return ctx.json(
+          {
+            status: "error",
+            reason: "invalid_input",
+            code: "EMPTY_MESSAGE",
+            message: "Message is required",
+          },
+          400
+        );
+      }
+      const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
       const result = await cloudflareBridge.forwardAssistantChat({
         userId: ctx.user.id,
-        message,
-        history: ctx.body?.history || [],
-        image: ctx.body?.image || null,
+        message: rawMessage.trim(),
+        history: body.history || [],
+        image: body.image ?? null,
+        context: body.context ?? null,
         nowSec,
+        nowMs,
       });
-      if (result.status === "error") {
-        return ctx.json(result, result.httpStatus || 503);
-      }
-      return ctx.json(result);
+      const httpStatus = Number.isInteger(result?.httpStatus)
+        ? result.httpStatus
+        : result?.status === "error"
+          ? 503
+          : 200;
+      const { httpStatus: _omitHttpStatus, ...responseBody } = result || {
+        status: "error",
+        code: "AI_BRIDGE_UNAVAILABLE",
+      };
+      return ctx.json(responseBody, httpStatus);
     },
 
     async handleChartsResolve(ctx) {
