@@ -709,6 +709,7 @@ export function createTelegramServerlessApp({
         isSuperAdmin: adminCtx.isSuperAdmin,
         adminRole: adminCtx.role,
         adminPermissions: adminCtx.permissions,
+        allowBodyReferrerFallback: false,
         hasPermission(perm) {
           return hasAdminPermission(adminCtx, perm);
         },
@@ -781,6 +782,10 @@ export function createTelegramServerlessApp({
       }
       if (method === "GET" && (pathname === "/api/wallet/history" || pathname === "/api/wallet/ledger")) {
         return await handlers.handleGetWalletHistory(authedCtx);
+      }
+      if (method === "GET" && /^\/api\/wallet\/transaction\/[^/]+$/.test(pathname)) {
+        const txId = pathname.slice("/api/wallet/transaction/".length);
+        return await handlers.handleGetWalletTransaction(authedCtx, txId);
       }
       if (method === "GET" && pathname === "/api/wallet/claim") {
         return await handlers.handleGetClaimStatus(authedCtx);

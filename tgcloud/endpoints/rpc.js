@@ -164,7 +164,7 @@ export const ALLOWED_RPC_ROUTE_PATTERNS = Object.freeze([
   /^\/api\/users\/(?:bootstrap|me(?:\/settings)?|lang|beta-seen|check-join)$/,
   /^\/api\/check-join$/,
   /^\/api\/watchlist(?:\/[A-Za-z0-9_-]+)?$/,
-  /^\/api\/wallet(?:\/(?:balance|summary|history|ledger|claim|withdrawals|withdraw|missions|mission\/(?:issue-token|complete)))?$/,
+  /^\/api\/wallet(?:\/(?:balance|summary|history|ledger|claim|withdrawals|withdraw|missions|mission\/(?:issue-token|complete)|transaction\/[A-Za-z0-9_-]{1,64}))?$/,
   /^\/api\/missions(?:\/[A-Za-z0-9_-]+\/claim)?$/,
   /^\/api\/wheel\/(?:status|spin|history)$/,
   /^\/api\/referrals\/(?:stats|tokens|history|leaderboard)$/,
@@ -795,6 +795,9 @@ export function createRpcEndpointHandler(options = {}) {
       delete safeBody.is_premium;
       delete safeBody.reward_amount;
       delete safeBody.amount;
+      delete safeBody.referrer_id;
+      delete safeBody.start_param;
+      delete safeBody.startParam;
       if (platformInitData?.user?.id !== undefined && platformInitData?.user?.id !== null) {
         safeBody.user_id = String(platformInitData.user.id);
       }

@@ -821,12 +821,18 @@ async function attributeStartReferralIfEligible(
 
   const pairHashForward = await computeSha256Hex(`${inviterId}:${userId}`);
   const pairHashReverse = await computeSha256Hex(`${userId}:${inviterId}`);
+  const inviteeHash = await computeSha256Hex(`INVITEE:${userId}`);
   const pairAlreadyClaimed = await db.get(
-    `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash IN (:f, :r) LIMIT 1`,
-    { ":f": pairHashForward, ":r": pairHashReverse }
+    `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash IN (:f, :r, :inv) LIMIT 1`,
+    { ":f": pairHashForward, ":r": pairHashReverse, ":inv": inviteeHash }
   );
   if (pairAlreadyClaimed) {
-    return { attributed: false, reason: "PAIR_ALREADY_CLAIMED" };
+    return {
+      attributed: false,
+      reason: String(pairAlreadyClaimed.pair_hash) === inviteeHash
+        ? "INVITEE_ALREADY_REWARDED"
+        : "PAIR_ALREADY_CLAIMED",
+    };
   }
 
   const reciprocalExisting = await db.get(

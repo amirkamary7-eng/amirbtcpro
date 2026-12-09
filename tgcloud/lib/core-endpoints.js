@@ -38,10 +38,10 @@ import {
 } from "./s2s-queue.js";
 
 const WALLET_TIERS = [
-  { name: "Bronze", min: 0, next: "Silver", nextMin: 200 },
-  { name: "Silver", min: 200, next: "Gold", nextMin: 500 },
-  { name: "Gold", min: 500, next: "Diamond", nextMin: 1500 },
-  { name: "Diamond", min: 1500, next: null, nextMin: null },
+  { name: "Bronze", min: 0, next: "Silver", nextMin: 1000 },
+  { name: "Silver", min: 1000, next: "Gold", nextMin: 5000 },
+  { name: "Gold", min: 5000, next: "Diamond", nextMin: 20000 },
+  { name: "Diamond", min: 20000, next: null, nextMin: null },
 ];
 
 const REFERRAL_LEVELS = [
@@ -60,7 +60,7 @@ export function computeWalletTier(balance) {
     if (bal >= t.min) {
       const remaining = t.nextMin ? Math.max(0, t.nextMin - bal) : 0;
       const progress = t.nextMin
-        ? Math.min(100, Math.round(((bal - t.min) / (t.nextMin - t.min)) * 100))
+        ? Math.min(100, ((bal - t.min) / (t.nextMin - t.min)) * 100)
         : 100;
       return {
         current: t.name,
@@ -70,7 +70,7 @@ export function computeWalletTier(balance) {
       };
     }
   }
-  return { current: "Bronze", next: "Silver", progress: 0, remaining: 200 };
+  return { current: "Bronze", next: "Silver", progress: 0, remaining: 1000 };
 }
 
 export function computeReferralLevel(activeCount) {
@@ -97,6 +97,27 @@ function escapeCsvCell(val) {
     return `"${neutralized.replace(/"/g, '""')}"`;
   }
   return neutralized;
+}
+
+export const DAILY_CHECKIN_BASE_REWARD = 1;
+export const DAILY_CHECKIN_STREAK_BASE_REWARDS = Object.freeze([1, 3, 6, 10, 18, 30, 50]);
+export const REFERRAL_REWARD_FREE = 3;
+export const REFERRAL_REWARD_PREMIUM = 6;
+
+export function computeEffectiveReferralReward(isPremium) {
+  return isPremium ? REFERRAL_REWARD_PREMIUM : REFERRAL_REWARD_FREE;
+}
+
+export function computeEffectiveRewardAmount(baseAmount, isPremium) {
+  const base = Math.abs(Number(baseAmount) || 0);
+  if (base <= 0) return 0;
+  return isPremium ? Math.ceil(base * 1.5) : Math.floor(base);
+}
+
+export function computeEffectiveDailyStreakRewards(isPremium) {
+  return DAILY_CHECKIN_STREAK_BASE_REWARDS.map((amt) =>
+    computeEffectiveRewardAmount(amt, Boolean(isPremium))
+  );
 }
 
 export const MISSION_TOKEN_TTL_MS = 120 * 1000; // 2 minutes
@@ -312,6 +333,49 @@ function formatEpochIso(val) {
   if (sec === null) return null;
   const d = new Date(sec * 1000);
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+function serializeIsoTimestamp(val) {
+  if (val === null || val === undefined || val === "") return null;
+  if (typeof val === "number") {
+    if (!Number.isFinite(val) || val <= 0) return null;
+    const ms = val > 1e12 ? val : val * 1000;
+    const d = new Date(ms);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+  }
+  const s = String(val).trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const ms = n > 1e12 ? n : n * 1000;
+    const d = new Date(ms);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+  }
+  const d = new Date(s);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+function normalizeWalletTransactionType(rawTxType) {
+  const t = typeof rawTxType === "string" ? rawTxType.trim() : "";
+  if (t === "daily_checkin") return "daily_claim";
+  if (t === "referral" || t === "referral_tier") return "referral_reward";
+  return t;
+}
+
+function serializeWalletTransactionRow(r) {
+  const rawTxType = r.tx_type ?? r.type ?? "";
+  return {
+    ...r,
+    amount: Number(r.amount || 0),
+    tx_type: rawTxType,
+    type: normalizeWalletTransactionType(rawTxType),
+    source: r.source || "system",
+    status: r.status || "completed",
+    metadata: safeParseJsonObject(r.metadata, {}),
+    created_at: serializeIsoTimestamp(r.created_at),
+    updated_at: serializeIsoTimestamp(r.updated_at),
+  };
 }
 
 const VALID_PLATFORM_NOTIFICATION_ID_REGEX = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -1311,6 +1375,82 @@ export function createCoreEndpointHandlers({
     return true;
   }
 
+  /**
+   * Resolve referral reward per invite with full parity across display
+   * (GET /api/referrals/stats) and settlement (POST /api/check-join).
+   *
+   * Priority:
+   * 1. Emergency kill switch (`disable_referral_rewards` / `disable_reward_engine`)
+   * 2. Active base tier in `referral_reward_tiers` (`invite_count <= 1`):
+   *    - If a tier row for `invite_count <= 1` exists and `is_enabled != 1` or
+   *      `token_amount <= 0`, that tier is disabled (`0` AB).
+   *    - Milestone rows (`invite_count > 1`: 5, 10, 25, 50, 100) are not direct
+   *      invite rewards and do not alter per-invite payouts.
+   *    - If no `invite_count <= 1` row exists, fallback to canonical 3 AB base.
+   * 3. Inviter tier multiplier (Free = base, Premium = 2× base -> 3 AB / 6 AB default).
+   */
+  async function resolveEffectiveReferralRewardConfig(db, userId, nowSec) {
+    assertPublicDbProxyEnforced(db, "resolveEffectiveReferralRewardConfig");
+    const emergencyCtrl = await db
+      .get(
+        `SELECT disable_referral_rewards, disable_reward_engine
+         FROM ${p}reward_emergency_controls WHERE id = 1`
+      )
+      .catch(() => null);
+    const emergencyDisabled =
+      Number(emergencyCtrl?.disable_referral_rewards || 0) === 1 ||
+      Number(emergencyCtrl?.disable_reward_engine || 0) === 1;
+    if (emergencyDisabled) {
+      return {
+        disabled: true,
+        disabledReason: "EMERGENCY_DISABLED",
+        isPremium: false,
+        baseReward: 0,
+        effectiveReward: 0,
+      };
+    }
+
+    let hasBaseTierRow = false;
+    let baseReward = REFERRAL_REWARD_FREE;
+    try {
+      const tierRow = await db.get(
+        `SELECT id, invite_count, token_amount, is_enabled
+         FROM ${p}referral_reward_tiers
+         WHERE invite_count <= 1
+         ORDER BY invite_count DESC, id DESC
+         LIMIT 1`
+      );
+      if (tierRow) {
+        hasBaseTierRow = true;
+        const enabled = Number(tierRow.is_enabled) === 1;
+        const amt = Math.floor(Number(tierRow.token_amount || 0));
+        baseReward = enabled && amt > 0 ? amt : 0;
+      }
+    } catch {
+      baseReward = REFERRAL_REWARD_FREE;
+    }
+
+    if (hasBaseTierRow && baseReward <= 0) {
+      return {
+        disabled: true,
+        disabledReason: "TIER_DISABLED",
+        isPremium: false,
+        baseReward: 0,
+        effectiveReward: 0,
+      };
+    }
+
+    const isPremium = await resolveIsPremiumUser(db, userId, nowSec);
+    const effectiveReward = isPremium ? baseReward * 2 : baseReward;
+    return {
+      disabled: false,
+      disabledReason: null,
+      isPremium,
+      baseReward,
+      effectiveReward,
+    };
+  }
+
   function randomFloatUnit() {
     if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
       const arr = new Uint32Array(1);
@@ -1500,6 +1640,12 @@ export function createCoreEndpointHandlers({
       if (text.startsWith("/start")) {
         const parts = text.split(/\s+/);
         const startPayload = parts[1] || "";
+        const refStartParam = /^ref_\d+$/i.test(startPayload) ? startPayload : "";
+        const appendStartAppParam = (baseUrl, param) => {
+          if (!baseUrl || !param) return baseUrl;
+          const sep = baseUrl.includes("?") ? "&" : "?";
+          return `${baseUrl}${sep}startapp=${encodeURIComponent(param)}`;
+        };
         // Fail closed: if requiredChannel is not configured, DB channel_joined = 1 cannot claim membership
         const joined = Boolean(targetChannel) && Number(userRow?.channel_joined || 0) === 1;
         const joinUrl = buildChannelJoinUrl(targetChannel);
@@ -1508,16 +1654,18 @@ export function createCoreEndpointHandlers({
           : { telegramAppId: null, webAppOrigin: null };
         const isStagingPreview = !targetChannel && isVerifiedStagingVaultIdentity(vaultStagingIdentity);
         const stagingWebAppUrl = isStagingPreview ? `${vaultStagingIdentity.webAppOrigin}/` : null;
+        const effectiveWelcomeWebAppUrl = appendStartAppParam(targetWebAppUrl, refStartParam);
+        const effectiveStagingWebAppUrl = appendStartAppParam(stagingWebAppUrl, refStartParam);
 
         const notificationPayload = joined
           ? {
               type: "bot_welcome",
               chat_id: uid,
               text: "به دستیار هوشمند AmirBTC خوش آمدید! برای ورود روی دکمه زیر بزنید.",
-              ...(targetWebAppUrl
+              ...(effectiveWelcomeWebAppUrl
                 ? {
                     reply_markup: {
-                      inline_keyboard: [[{ text: "ورود به مینی‌اپ AmirBTC", web_app: { url: targetWebAppUrl } }]],
+                      inline_keyboard: [[{ text: "ورود به مینی‌اپ AmirBTC", web_app: { url: effectiveWelcomeWebAppUrl } }]],
                     },
                   }
                 : {}),
@@ -1539,13 +1687,13 @@ export function createCoreEndpointHandlers({
                     }
                   : {}),
               }
-            : isStagingPreview && stagingWebAppUrl
+            : isStagingPreview && effectiveStagingWebAppUrl
               ? {
                   type: "bot_welcome",
                   chat_id: uid,
                   text: "به دستیار هوشمند AmirBTC خوش آمدید! برای ورود روی دکمه زیر بزنید.",
                   reply_markup: {
-                    inline_keyboard: [[{ text: "ورود به مینی‌اپ AmirBTC", web_app: { url: stagingWebAppUrl } }]],
+                    inline_keyboard: [[{ text: "ورود به مینی‌اپ AmirBTC", web_app: { url: effectiveStagingWebAppUrl } }]],
                   },
                 }
               : {
@@ -1585,12 +1733,6 @@ export function createCoreEndpointHandlers({
       const uid = String(ctx.user.id);
       const body = ctx.body || {};
 
-      const existingBefore = await ctx.db.get(
-        `SELECT telegram_id, channel_joined FROM ${p}users WHERE telegram_id = :uid`,
-        { ":uid": uid }
-      );
-      const isNewUser = !existingBefore;
-
       const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
       const userRow = await ensureUserRecord(
         ctx.db,
@@ -1604,30 +1746,57 @@ export function createCoreEndpointHandlers({
         { markMiniAppOpened: true, nowSec }
       );
 
-      // Anti-abuse Referral Attribution on first bootstrap
+      // Anti-abuse Referral Attribution (SEC-07 fail-closed + "first inviter wins"):
+      // 1. Signed `ctx.startParam` (`ref_<digits>`) is the primary authority.
+      // 2. If `ctx.startParam` is present (including non-ref deep links like `analysis_123`),
+      //    unsigned `body.referrer_id` can NEVER override or combine with it.
+      // 3. When `ctx.startParam` is absent, unsigned `body.referrer_id` is rejected by
+      //    default and honored only when explicit local-dev fallback is enabled
+      //    (`ctx.allowBodyReferrerFallback === true`).
       let referralAttributed = false;
-      const rawRef = body.referrer_id ? String(body.referrer_id).replace(/^ref_/i, "").trim() : (ctx.startParam ? String(ctx.startParam).replace(/^ref_/i, "").trim() : "");
-      if (isNewUser && rawRef && rawRef !== uid && /^\d+$/.test(rawRef)) {
-        const inviterRow = await ctx.db.get(
-          `SELECT telegram_id FROM ${p}users WHERE telegram_id = :inv`,
-          { ":inv": rawRef }
+      const rawStartParam = typeof ctx.startParam === "string" ? ctx.startParam.trim() : "";
+      let rawRef = "";
+      if (rawStartParam) {
+        const startRefMatch = /^ref_(\d+)$/i.exec(rawStartParam);
+        rawRef = startRefMatch ? startRefMatch[1] : "";
+      } else if (ctx.allowBodyReferrerFallback === true && body.referrer_id !== undefined && body.referrer_id !== null) {
+        const bodyRefMatch = /^(?:ref_)?(\d+)$/i.exec(String(body.referrer_id).trim());
+        rawRef = bodyRefMatch ? bodyRefMatch[1] : "";
+      }
+      if (rawRef && rawRef !== uid && /^\d+$/.test(rawRef)) {
+        const existingReferral = await ctx.db.get(
+          `SELECT id FROM ${p}referrals WHERE invitee_id = :uid LIMIT 1`,
+          { ":uid": uid }
         );
-        const tombstone = await ctx.db.get(
-          `SELECT telegram_id, cooldown_until FROM ${p}deleted_users WHERE telegram_id IN (:uid, :inv) AND cooldown_until > :nowSec`,
-          { ":uid": uid, ":inv": rawRef, ":nowSec": nowSec }
-        );
-        const pairHashForward = await computeSha256Hex(`${rawRef}:${uid}`);
-        const pairHashReverse = await computeSha256Hex(`${uid}:${rawRef}`);
-        const pairAlreadyClaimed = await ctx.db.get(
-          `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash IN (:ph1, :ph2) LIMIT 1`,
-          { ":ph1": pairHashForward, ":ph2": pairHashReverse }
-        );
-        const reciprocalExisting = await ctx.db.get(
-          `SELECT id FROM ${p}referrals WHERE inviter_id = :uid AND invitee_id = :inv LIMIT 1`,
-          { ":uid": uid, ":inv": rawRef }
-        );
+        const inviterRow = !existingReferral
+          ? await ctx.db.get(
+              `SELECT telegram_id FROM ${p}users WHERE telegram_id = :inv`,
+              { ":inv": rawRef }
+            )
+          : null;
+        const tombstone = inviterRow
+          ? await ctx.db.get(
+              `SELECT telegram_id, cooldown_until FROM ${p}deleted_users WHERE telegram_id IN (:uid, :inv) AND cooldown_until > :nowSec`,
+              { ":uid": uid, ":inv": rawRef, ":nowSec": nowSec }
+            )
+          : null;
+        const pairHashForward = inviterRow && !tombstone ? await computeSha256Hex(`${rawRef}:${uid}`) : "";
+        const pairHashReverse = inviterRow && !tombstone ? await computeSha256Hex(`${uid}:${rawRef}`) : "";
+        const inviteeHash = inviterRow && !tombstone ? await computeSha256Hex(`INVITEE:${uid}`) : "";
+        const pairAlreadyClaimed = inviterRow && !tombstone
+          ? await ctx.db.get(
+              `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash IN (:ph1, :ph2, :phInv) LIMIT 1`,
+              { ":ph1": pairHashForward, ":ph2": pairHashReverse, ":phInv": inviteeHash }
+            )
+          : null;
+        const reciprocalExisting = inviterRow && !tombstone && !pairAlreadyClaimed
+          ? await ctx.db.get(
+              `SELECT id FROM ${p}referrals WHERE inviter_id = :uid AND invitee_id = :inv LIMIT 1`,
+              { ":uid": uid, ":inv": rawRef }
+            )
+          : null;
 
-        if (inviterRow && !tombstone && !pairAlreadyClaimed && !reciprocalExisting) {
+        if (!existingReferral && inviterRow && !tombstone && !pairAlreadyClaimed && !reciprocalExisting) {
           const ins = await ctx.db.run(
             `INSERT OR IGNORE INTO ${p}referrals (inviter_id, invitee_id, channel_verified, rewarded, status, source)
              SELECT :inv, :uid, 0, 0, 'pending', 'miniapp_bootstrap'
@@ -1856,17 +2025,9 @@ export function createCoreEndpointHandlers({
         );
         if (pendingRef && Number(pendingRef.rewarded) === 0) {
           const inviterId = String(pendingRef.inviter_id);
-          const emergencyCtrl = await ctx.db
-            .get(
-              `SELECT disable_referral_rewards, disable_reward_engine
-               FROM ${p}reward_emergency_controls WHERE id = 1`
-            )
-            .catch(() => null);
-          const referralRewardsDisabled =
-            Number(emergencyCtrl?.disable_referral_rewards || 0) === 1 ||
-            Number(emergencyCtrl?.disable_reward_engine || 0) === 1;
+          const rewardConfig = await resolveEffectiveReferralRewardConfig(ctx.db, inviterId, nowSec);
 
-          if (referralRewardsDisabled) {
+          if (rewardConfig.disabled || rewardConfig.effectiveReward <= 0) {
             await ctx.db.run(
               `UPDATE ${p}referrals
                SET channel_verified = 1, updated_at = :nowSec
@@ -1905,12 +2066,13 @@ export function createCoreEndpointHandlers({
               throw new Error("REFERRAL_INTERRUPTED_BEFORE_CREDIT_TOKENS");
             }
 
-            // Step 12B: Credit inviter in immutable ledger (idempotent on UNIQUE ref_id, fenced for active user/claim/ETL/tombstone)
+            // Step 12B: Credit inviter's resolved tier reward (3 AB Free / 6 AB Premium default, or active tier override)
+            const referralRewardAmount = rewardConfig.effectiveReward;
             await creditTokens(
               ctx.db,
               {
                 userId: inviterId,
-                amount: 50,
+                amount: referralRewardAmount,
                 txType: "referral",
                 refId: `referral:${inviterId}:${uid}`,
                 description: `Referral reward for invitee ${uid}`,
@@ -1924,21 +2086,28 @@ export function createCoreEndpointHandlers({
               throw new Error("REFERRAL_INTERRUPTED_AFTER_CREDIT_TOKENS");
             }
 
-            // Step 12C: Record permanent anti-abuse pair hash with ON CONFLICT(pair_hash) DO NOTHING + post-SELECT verification
+            // Step 12C: Record permanent anti-abuse pair + independent invitee hashes atomically
+            // with ON CONFLICT(pair_hash) DO NOTHING + post-SELECT verification
             const pairHash = await computeSha256Hex(`${inviterId}:${uid}`);
+            const inviteeHash = await computeSha256Hex(`INVITEE:${uid}`);
             await ctx.db.run(
               `INSERT INTO ${p}claimed_referral_pairs (pair_hash, claim_type, created_at)
-               SELECT :ph, 'pair', :nowSec
-               FROM (SELECT 1)
+               SELECT pair_hash, claim_type, created_at
+               FROM (
+                 SELECT :ph AS pair_hash, 'pair' AS claim_type, :nowSec AS created_at
+                 UNION ALL
+                 SELECT :phInv AS pair_hash, 'invitee' AS claim_type, :nowSec AS created_at
+               )
                WHERE ${buildDualUserFenceSql(":uid", ":inv", ":nowSec")}
                ON CONFLICT(pair_hash) DO NOTHING`,
-              { ":ph": pairHash, ":uid": uid, ":inv": inviterId, ":nowSec": nowSec }
+              { ":ph": pairHash, ":phInv": inviteeHash, ":uid": uid, ":inv": inviterId, ":nowSec": nowSec }
             );
-            const verifiedPairRow = await ctx.db.get(
-              `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash = :ph`,
-              { ":ph": pairHash }
+            const verifiedPairRows = await ctx.db.all(
+              `SELECT pair_hash FROM ${p}claimed_referral_pairs WHERE pair_hash IN (:ph, :phInv)`,
+              { ":ph": pairHash, ":phInv": inviteeHash }
             );
-            if (!verifiedPairRow) {
+            const verifiedSet = new Set((verifiedPairRows || []).map((r) => String(r.pair_hash)));
+            if (!verifiedSet.has(pairHash) || !verifiedSet.has(inviteeHash)) {
               throw new Error("REFERRAL_SETTLEMENT_FENCED_AT_12C");
             }
 
@@ -2269,13 +2438,34 @@ export function createCoreEndpointHandlers({
         `SELECT streak_day, last_claim_date, cycle_count FROM ${p}daily_checkin_streaks WHERE user_id = :uid`,
         { ":uid": uid }
       );
+      const statsRow = await ctx.db.get(
+        `SELECT
+           COALESCE(SUM(CASE WHEN amount > 0 AND status = 'completed' THEN amount ELSE 0 END), 0) AS total_earned,
+           COALESCE(SUM(CASE WHEN amount < 0 AND status = 'completed' THEN ABS(amount) ELSE 0 END), 0) AS total_spent,
+           COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS transaction_count,
+           COALESCE(SUM(CASE WHEN status = 'completed' AND tx_type IN ('referral_reward', 'referral', 'referral_tier') THEN 1 ELSE 0 END), 0) AS referral_count,
+           COALESCE(SUM(CASE WHEN status = 'completed' AND tx_type IN ('daily_claim', 'daily_checkin') THEN 1 ELSE 0 END), 0) AS daily_count,
+           COALESCE(SUM(CASE WHEN status = 'completed' AND tx_type = 'mission_reward' THEN 1 ELSE 0 END), 0) AS mission_count,
+           COALESCE(SUM(CASE WHEN status = 'reversed' THEN 1 ELSE 0 END), 0) AS reversed_count
+         FROM ${p}token_transactions
+         WHERE user_id = :uid`,
+        { ":uid": uid }
+      );
       const recentTxs = await ctx.db.all(
-        `SELECT id, amount, tx_type, description, ref_id, status, source, created_at
+        `SELECT id, amount, tx_type, description, ref_id, status, source, metadata, created_at, updated_at
          FROM ${p}token_transactions
          WHERE user_id = :uid AND status = 'completed'
          ORDER BY id DESC LIMIT 20`,
         { ":uid": uid }
       );
+      const mappedHistory = (recentTxs || []).map(serializeWalletTransactionRow);
+      const totalEarned = Number(statsRow?.total_earned || 0);
+      const totalSpent = Number(statsRow?.total_spent || 0);
+      const transactionCount = Number(statsRow?.transaction_count || 0);
+      const referralCount = Number(statsRow?.referral_count || 0);
+      const dailyCount = Number(statsRow?.daily_count || 0);
+      const missionCount = Number(statsRow?.mission_count || 0);
+      const reversedCount = Number(statsRow?.reversed_count || 0);
 
       return ctx.json({
         status: "success",
@@ -2288,39 +2478,130 @@ export function createCoreEndpointHandlers({
           last_claim_date: streak?.last_claim_date || null,
           cycle_count: Number(streak?.cycle_count || 0),
         },
-        history: recentTxs || [],
+        stats: {
+          total_earned: totalEarned,
+          total_spent: totalSpent,
+          transaction_count: transactionCount,
+          total_transactions: transactionCount,
+          referral_count: referralCount,
+          daily_count: dailyCount,
+          mission_count: missionCount,
+          reversed_count: reversedCount,
+        },
+        total_earned: totalEarned,
+        total_spent: totalSpent,
+        transaction_count: transactionCount,
+        history: mappedHistory,
+        recent_transactions: mappedHistory,
       });
     },
 
     async handleGetWalletHistory(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/wallet/history");
       const uid = String(ctx.user.id);
-      const page = Math.max(1, Number(ctx.query.get("page") || 1));
-      const limit = Math.max(1, Math.min(100, Number(ctx.query.get("limit") || 20)));
-      const offset = (page - 1) * limit;
+      const rawLimit = Number(ctx.query?.get("limit") || 20);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 20;
+      const rawOffsetParam = ctx.query?.get("offset");
+      const hasExplicitOffset = rawOffsetParam !== null && rawOffsetParam !== undefined && String(rawOffsetParam).trim() !== "";
+      let offset = 0;
+      let page = 1;
+      if (hasExplicitOffset) {
+        const parsedOffset = Number(rawOffsetParam);
+        offset = Number.isFinite(parsedOffset) ? Math.max(0, Math.floor(parsedOffset)) : 0;
+        page = Math.floor(offset / limit) + 1;
+      } else {
+        const parsedPage = Number(ctx.query?.get("page") || 1);
+        page = Number.isFinite(parsedPage) ? Math.max(1, Math.floor(parsedPage)) : 1;
+        offset = (page - 1) * limit;
+      }
+
+      const rawTypeParam = ctx.query?.get("type");
+      const typeFilter = rawTypeParam !== null && rawTypeParam !== undefined ? String(rawTypeParam).trim() : "";
+      const rawStatusParam = ctx.query?.get("status");
+      const statusFilter = rawStatusParam !== null && rawStatusParam !== undefined ? String(rawStatusParam).trim() : "";
+
+      let whereClause = "WHERE user_id = :uid";
+      const filterParams = { ":uid": uid };
+
+      if (typeFilter) {
+        if (typeFilter === "daily_claim") {
+          whereClause += " AND tx_type IN ('daily_claim', 'daily_checkin')";
+        } else if (typeFilter === "referral_reward") {
+          whereClause += " AND tx_type IN ('referral_reward', 'referral', 'referral_tier')";
+        } else {
+          whereClause += " AND tx_type = :filterType";
+          filterParams[":filterType"] = typeFilter;
+        }
+      }
+      if (statusFilter) {
+        whereClause += " AND status = :filterStatus";
+        filterParams[":filterStatus"] = statusFilter;
+      }
 
       const countRow = await ctx.db.get(
-        `SELECT COUNT(*) AS cnt FROM ${p}token_transactions WHERE user_id = :uid AND status = 'completed'`,
-        { ":uid": uid }
+        `SELECT COUNT(*) AS cnt FROM ${p}token_transactions ${whereClause}`,
+        filterParams
       );
       const rows = await ctx.db.all(
-        `SELECT id, amount, tx_type, description, ref_id, status, source, created_at
+        `SELECT id, amount, tx_type, description, ref_id, status, source, metadata, created_at, updated_at
          FROM ${p}token_transactions
-         WHERE user_id = :uid AND status = 'completed'
+         ${whereClause}
          ORDER BY id DESC
          LIMIT :lim OFFSET :off`,
-        { ":uid": uid, ":lim": limit, ":off": offset }
+        { ...filterParams, ":lim": limit, ":off": offset }
       );
+      const mappedRows = (rows || []).map(serializeWalletTransactionRow);
       const total = Number(countRow?.cnt || 0);
 
       return ctx.json({
         status: "success",
-        items: rows || [],
-        history: rows || [],
+        transactions: mappedRows,
+        items: mappedRows,
+        history: mappedRows,
         total,
         page,
         limit,
+        offset,
+        hasMore: offset + mappedRows.length < total,
         totalPages: Math.max(1, Math.ceil(total / limit)),
+      });
+    },
+
+    async handleGetWalletTransaction(ctx, rawTxId) {
+      assertPublicDbProxyEnforced(ctx.db, "GET /api/wallet/transaction/:id");
+      const uid = String(ctx.user.id);
+      const cleanId = String(rawTxId || "").trim();
+      if (!cleanId || !/^\d+$/.test(cleanId)) {
+        return ctx.json(
+          { status: "error", code: "INVALID_TRANSACTION_ID", message: "Invalid transaction ID" },
+          400
+        );
+      }
+      const numericId = Number(cleanId);
+      if (!Number.isSafeInteger(numericId) || numericId <= 0) {
+        return ctx.json(
+          { status: "error", code: "INVALID_TRANSACTION_ID", message: "Invalid transaction ID" },
+          400
+        );
+      }
+
+      const row = await ctx.db.get(
+        `SELECT id, user_id, amount, tx_type, description, ref_id, status, source, metadata, created_at, updated_at
+         FROM ${p}token_transactions
+         WHERE id = :id AND user_id = :uid
+         LIMIT 1`,
+        { ":id": numericId, ":uid": uid }
+      );
+      if (!row) {
+        return ctx.json(
+          { status: "error", code: "TRANSACTION_NOT_FOUND", message: "Transaction not found" },
+          404
+        );
+      }
+
+      return ctx.json({
+        status: "success",
+        transaction: serializeWalletTransactionRow(row),
       });
     },
 
@@ -2337,6 +2618,7 @@ export function createCoreEndpointHandlers({
         { ":uid": uid }
       );
       const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      const effectiveStreakRewards = computeEffectiveDailyStreakRewards(isPremium);
 
       const claimedToday = Boolean(existingStreak && existingStreak.last_claim_date === claimDate);
       const effectiveStreakDay = !existingStreak
@@ -2347,9 +2629,10 @@ export function createCoreEndpointHandlers({
             ? Number(existingStreak.streak_day || 0)
             : 0;
       const nextDay = (effectiveStreakDay % 7) + 1;
-      const dailyReward = claimedToday
-        ? (effectiveStreakDay === 7 ? 50 : 10)
-        : (nextDay === 7 ? 50 : 10);
+      const rewardDayIndex = claimedToday
+        ? Math.max(0, Math.min(6, effectiveStreakDay - 1))
+        : nextDay - 1;
+      const dailyReward = effectiveStreakRewards[rewardDayIndex];
 
       return ctx.json({
         status: "success",
@@ -2360,7 +2643,7 @@ export function createCoreEndpointHandlers({
         cycle_count: Number(existingStreak?.cycle_count || 0),
         last_claim_date: existingStreak?.last_claim_date || null,
         claim_date: claimDate,
-        streak_rewards: [10, 10, 10, 10, 10, 10, 50],
+        streak_rewards: effectiveStreakRewards,
       });
     },
 
@@ -2388,6 +2671,8 @@ export function createCoreEndpointHandlers({
       const nowMs = resolveCurrentMs(ctx);
       const nowSec = Math.floor(nowMs / 1000);
       await ensureUserRecord(ctx.db, ctx.user, { nowSec });
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
+      const effectiveStreakRewards = computeEffectiveDailyStreakRewards(isPremium);
 
       // Strictly derive claimDate from server clock in Asia/Tehran; never trust ctx.body.claim_date
       const claimDate = getTehranDateString(nowMs);
@@ -2409,9 +2694,9 @@ export function createCoreEndpointHandlers({
         }
       }
 
-      const baseReward = 10;
-      const bonusReward = nextStreakDay === 7 ? 40 : 0;
-      const totalReward = baseReward + bonusReward;
+      const baseReward = computeEffectiveRewardAmount(DAILY_CHECKIN_BASE_REWARD, isPremium);
+      const totalReward = effectiveStreakRewards[Math.max(0, Math.min(6, nextStreakDay - 1))];
+      const bonusReward = Math.max(0, totalReward - baseReward);
 
       const result = await claimDailyCheckin(
         ctx.db,
@@ -2427,16 +2712,41 @@ export function createCoreEndpointHandlers({
       );
 
       const alreadyClaimed = Boolean(result.idempotent || result.alreadyClaimed);
-      const grantedAmount = alreadyClaimed ? 0 : totalReward;
+      if (alreadyClaimed) {
+        return ctx.json({
+          status: "error",
+          code: "ALREADY_CLAIMED",
+          message: "Already claimed today",
+          claimed: false,
+          already_claimed: true,
+          reward: 0,
+          amount: 0,
+          daily_reward: 0,
+          base_reward: 0,
+          bonus_reward: 0,
+          is_premium: isPremium,
+          balance: result.balance,
+          newBalance: result.balance,
+          new_balance: result.balance,
+          new_tier: computeWalletTier(result.balance),
+          seq: result.seq,
+          streak_day: Number(result.streak?.streak_day ?? nextStreakDay),
+          cycle_count: Number(result.streak?.cycle_count ?? existingStreak?.cycle_count ?? 0),
+          claim_date: claimDate,
+          streak_rewards: effectiveStreakRewards,
+        });
+      }
+
       return ctx.json({
         status: "success",
-        claimed: !alreadyClaimed,
-        already_claimed: alreadyClaimed,
-        reward: grantedAmount,
-        amount: grantedAmount,
+        claimed: true,
+        already_claimed: false,
+        reward: totalReward,
+        amount: totalReward,
         daily_reward: totalReward,
         base_reward: baseReward,
-        bonus_reward: alreadyClaimed ? 0 : bonusReward,
+        bonus_reward: bonusReward,
+        is_premium: isPremium,
         balance: result.balance,
         newBalance: result.balance,
         new_balance: result.balance,
@@ -2445,7 +2755,7 @@ export function createCoreEndpointHandlers({
         streak_day: Number(result.streak?.streak_day ?? nextStreakDay),
         cycle_count: Number(result.streak?.cycle_count ?? existingStreak?.cycle_count ?? 0),
         claim_date: claimDate,
-        streak_rewards: [10, 10, 10, 10, 10, 10, 50],
+        streak_rewards: effectiveStreakRewards,
       });
     },
 
@@ -2561,12 +2871,9 @@ export function createCoreEndpointHandlers({
       const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
 
       // Authoritative server-side reward calculation: never trust client reward_amount
-      const rewardAmount = isPremium
-        ? Math.ceil(missionDef.tokenAmount * 1.5)
-        : missionDef.tokenAmount;
-      const rewardLabel = isPremium
-        ? `+${rewardAmount} AB (1.5x پریمیوم)`
-        : `+${rewardAmount} AB`;
+      const rewardAmount = computeEffectiveRewardAmount(missionDef.tokenAmount, isPremium);
+      const missionName = missionDef.missionName || missionId;
+      const rewardLabel = missionName;
 
       const todayStr = getTehranDateString(nowMs);
       const weekStartStr = getTehranWeekStart(todayStr);
@@ -2595,6 +2902,7 @@ export function createCoreEndpointHandlers({
       return ctx.json({
         status: "success",
         mission_id: missionId,
+        mission_name: missionName,
         completed: true,
         is_new_completion: isNewCompletion,
         already_rewarded: alreadyRewarded,
@@ -2639,8 +2947,8 @@ export function createCoreEndpointHandlers({
         { ":uid": uid }
       );
       const bal = await getBalance(ctx.db, uid, { prefix: p });
-      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
-      const rewardPerInvite = isPremium ? 6 : 3;
+      const rewardConfig = await resolveEffectiveReferralRewardConfig(ctx.db, uid, nowSec);
+      const rewardPerInvite = rewardConfig.effectiveReward;
       const totalCount = Number(stats?.total || 0);
       const activeCount = Number(stats?.active || 0);
       const rewardedCount = Number(stats?.rewarded || 0);
@@ -2720,8 +3028,8 @@ export function createCoreEndpointHandlers({
         source: r.source || "direct",
         campaign_id: r.campaign_id || null,
         metadata: safeParseJsonObject(r.metadata, {}),
-        created_at: r.created_at,
-        updated_at: r.updated_at,
+        created_at: serializeIsoTimestamp(r.created_at),
+        updated_at: serializeIsoTimestamp(r.updated_at),
       }));
 
       return ctx.json({
@@ -2740,16 +3048,17 @@ export function createCoreEndpointHandlers({
       const uid = String(ctx.user.id);
       const bal = await getBalance(ctx.db, uid, { prefix: p });
       const history = await ctx.db.all(
-        `SELECT id, amount, tx_type, description, ref_id, status, created_at
+        `SELECT id, amount, tx_type, description, ref_id, status, source, metadata, created_at, updated_at
          FROM ${p}token_transactions
          WHERE user_id = :uid AND status = 'completed'
          ORDER BY id DESC LIMIT 50`,
         { ":uid": uid }
       );
+      const mappedHistory = (history || []).map(serializeWalletTransactionRow);
       return ctx.json({
         status: "success",
         balance: bal.balance,
-        history: history || [],
+        history: mappedHistory,
       });
     },
 
@@ -6397,8 +6706,10 @@ export function createCoreEndpointHandlers({
       assertPublicDbProxyEnforced(ctx.db, "GET /api/wallet/missions");
       const uid = String(ctx.user.id);
       const nowMs = resolveCurrentMs(ctx);
+      const nowSec = Math.floor(nowMs / 1000);
       const todayStr = getTehranDateString(nowMs);
       const weekStartStr = getTehranWeekStart(todayStr);
+      const isPremium = await resolveIsPremiumUser(ctx.db, uid, nowSec);
 
       const progressRows = await ctx.db.all(
         `SELECT mission_id, progress_count, target_count, completed, rewarded, daily_date, week_start
@@ -6430,15 +6741,19 @@ export function createCoreEndpointHandlers({
         const progressCount = row
           ? Math.min(def.targetCount, Math.max(0, Number(row.progress_count || (isCompleted ? def.targetCount : 0))))
           : 0;
+        const effectiveRewardAmount = computeEffectiveRewardAmount(def.tokenAmount, isPremium);
+        const missionName = def.missionName || missionId;
         missions.push({
           id: missionId,
           mission_id: missionId,
-          name: def.missionName,
-          title: def.missionName,
+          mission_name: missionName,
+          name: missionName,
+          title: missionName,
           description: def.description,
-          reward: def.tokenAmount,
-          reward_amount: def.tokenAmount,
-          reward_label: `+${def.tokenAmount} AB`,
+          reward: effectiveRewardAmount,
+          reward_amount: effectiveRewardAmount,
+          base_reward_amount: def.tokenAmount,
+          reward_label: missionName,
           progress_count: progressCount,
           target_count: def.targetCount,
           completed: isCompleted,
@@ -6450,9 +6765,14 @@ export function createCoreEndpointHandlers({
         });
       }
 
+      missions.sort((a, b) => Number(a.sort_order || 99) - Number(b.sort_order || 99));
+
       return ctx.json({
         status: "success",
         missions,
+        date: todayStr,
+        week_start: weekStartStr,
+        is_premium: isPremium,
       });
     },
 

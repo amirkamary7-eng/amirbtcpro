@@ -654,7 +654,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     }
   });
 
-  it("13. [CRIT-01 + HIGH-01] Channel membership verification: rejects client channel_joined/simulate_join, verifies via getChatMember on explicit test requiredChannel, awards 50 AB referral once, and returns both joined & channel_joined", async () => {
+  it("13. [CRIT-01 + HIGH-01] Channel membership verification: rejects client channel_joined/simulate_join, verifies via getChatMember on explicit test requiredChannel, awards 3 AB referral once, and returns both joined & channel_joined", async () => {
     const sqlite = new DatabaseSync(":memory:");
     const rawDb = createSqliteSdkAdapter(sqlite);
     const { migrateUp } = await import("../tgcloud/lib/migration-runner.js");
@@ -758,9 +758,9 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
 
     const inviteeDbAfter = await rawDb.get(`SELECT channel_joined FROM users WHERE telegram_id = '100002'`);
     assert.strictEqual(Number(inviteeDbAfter.channel_joined), 1);
-    assert.strictEqual((await getBalance(rawDb, "100001")).balance, 50);
+    assert.strictEqual((await getBalance(rawDb, "100001")).balance, 3);
 
-    // (5) Idempotency: repeated check-join calls NEVER pay the 50 AB referral reward a second time
+    // (5) Idempotency: repeated check-join calls NEVER pay the 3 AB referral reward a second time
     const repeatJoinRes = await rpcHandler(
       { method: "GET", path: "/api/check-join" },
       { initData: inviteeInitData }
@@ -768,7 +768,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(repeatJoinRes.status, 200);
     assert.strictEqual(repeatJoinRes.body.joined, true);
     assert.strictEqual(repeatJoinRes.body.channel_joined, true);
-    assert.strictEqual((await getBalance(rawDb, "100001")).balance, 50);
+    assert.strictEqual((await getBalance(rawDb, "100001")).balance, 3);
   });
 
   it("14. [CRIT-02 + HIGH-02] Mission reward integrity & app.js contract: ignores client reward_amount, rejects unknown missions, validates target existence & server-side evidence, enforces durable single-use event_token, and returns full app.js contract", async () => {
@@ -852,7 +852,8 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(dailyRes.body.progress_count, 1);
     assert.strictEqual(dailyRes.body.target_count, 1);
     assert.strictEqual(dailyRes.body.reward_amount, 5);
-    assert.strictEqual(dailyRes.body.reward_label, "+5 AB");
+    assert.strictEqual(dailyRes.body.mission_name, "ورود روزانه");
+    assert.strictEqual(dailyRes.body.reward_label, "ورود روزانه");
     assert.strictEqual(dailyRes.body.new_balance, 5);
     assert.strictEqual(dailyRes.body.balance, 5);
     assert.ok(dailyRes.body.new_tier && dailyRes.body.new_tier.current === "Bronze");
@@ -1487,7 +1488,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
       );
       assert.strictEqual(interruptedRes.status, 500);
 
-      // 2nd attempt (retry without interruption): must converge to exactly +50 AB and rewarded = 1
+      // 2nd attempt (retry without interruption): must converge to exactly +3 AB and rewarded = 1
       const retryRes = await rpcHandler(
         { method: "POST", path: "/api/check-join", body: {} },
         { initData: inviteeInit }
@@ -1503,7 +1504,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
       assert.strictEqual(secondRetryRes.status, 200);
 
       const balAfter = (await getBalance(rawDb, "600000")).balance;
-      assert.strictEqual(balAfter, balBefore + 50, `Boundary '${boundaryStage}' must credit exactly 50 AB once after recovery`);
+      assert.strictEqual(balAfter, balBefore + 3, `Boundary '${boundaryStage}' must credit exactly 3 AB once after recovery`);
 
       const refRow = await rawDb.get(`SELECT channel_verified, rewarded FROM referrals WHERE invitee_id = :uid`, {
         ":uid": String(inviteeId),
@@ -1528,13 +1529,13 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     const disabledCheckRes = await rpcHandler({ method: "POST", path: "/api/check-join", body: {} }, { initData: invitee5Init });
     assert.strictEqual(disabledCheckRes.status, 200);
     assert.strictEqual(disabledCheckRes.body.joined, true);
-    assert.strictEqual((await getBalance(rawDb, "600000")).balance, 200); // Still 4 * 50 = 200 AB
+    assert.strictEqual((await getBalance(rawDb, "600000")).balance, 12); // Still 4 * 3 = 12 AB
 
-    // Re-enable referral rewards and re-check: now settles the 50 AB reward
+    // Re-enable referral rewards and re-check: now settles the 3 AB reward
     await rawDb.run(`UPDATE reward_emergency_controls SET disable_referral_rewards = 0 WHERE id = 1`);
     const enabledCheckRes = await rpcHandler({ method: "POST", path: "/api/check-join", body: {} }, { initData: invitee5Init });
     assert.strictEqual(enabledCheckRes.status, 200);
-    assert.strictEqual((await getBalance(rawDb, "600000")).balance, 250);
+    assert.strictEqual((await getBalance(rawDb, "600000")).balance, 15);
 
     const parity = await verifyUserLedgerParity(rawDb, "600000");
     assert.strictEqual(parity.parityOk, true);
@@ -1639,10 +1640,10 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(memberRes.status, 200);
     assert.strictEqual(memberRes.body.joined, true);
     assert.strictEqual(memberRes.body.channel_joined, true);
-    assert.strictEqual((await getBalance(rawDb, "700001")).balance, 50);
+    assert.strictEqual((await getBalance(rawDb, "700001")).balance, 3);
   });
 
-  it("21. [Phase 5G.3-D #D1] Daily check-in integrity: Tehran midnight boundary, spoofed claim_date rejection, 7-day consecutive streak + 40 AB bonus, gap reset, emergency disable, and concurrent/retry idempotency", async () => {
+  it("21. [Phase 5G.3-D #D1] Daily check-in integrity: Tehran midnight boundary, spoofed claim_date rejection, 7-day consecutive streak [1,3,6,10,18,30,50], gap reset, emergency disable, and concurrent/retry idempotency", async () => {
     const sqlite = new DatabaseSync(":memory:");
     const rawDb = createSqliteSdkAdapter(sqlite);
     const { migrateUp } = await import("../tgcloud/lib/migration-runner.js");
@@ -1676,9 +1677,9 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(c1.body.claimed, true);
     assert.strictEqual(c1.body.already_claimed, false);
     assert.strictEqual(c1.body.claim_date, "2026-04-17");
-    assert.strictEqual(c1.body.reward, 10);
+    assert.strictEqual(c1.body.reward, 1);
     assert.strictEqual(c1.body.streak_day, 1);
-    assert.strictEqual(c1.body.balance, 10);
+    assert.strictEqual(c1.body.balance, 1);
 
     // Same Tehran day retry with different spoofed claim_date (past & future): must be idempotent and NOT pay again
     const c1SpoofFuture = await rpcHandler(
@@ -1690,7 +1691,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(c1SpoofFuture.body.already_claimed, true);
     assert.strictEqual(c1SpoofFuture.body.reward, 0);
     assert.strictEqual(c1SpoofFuture.body.claim_date, "2026-04-17");
-    assert.strictEqual(c1SpoofFuture.body.balance, 10);
+    assert.strictEqual(c1SpoofFuture.body.balance, 1);
 
     // 1 second later at 2026-04-17T20:30:00Z (00:00:00 IRST on 2026-04-18, while UTC is still 2026-04-17!):
     // Concurrent requests at Tehran midnight must succeed once for 2026-04-18 and advance streak_day to 2
@@ -1715,10 +1716,12 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(newlyClaimedAtMidnight.length, 1, "Exactly one concurrent request at Tehran midnight must claim");
     assert.strictEqual(c2a.body.claim_date, "2026-04-18");
     assert.strictEqual(c2a.body.streak_day, 2);
-    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 20);
+    assert.strictEqual(newlyClaimedAtMidnight[0].body.reward, 3);
+    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 4);
 
-    // (2) Days 3..7 consecutive claims -> Day 7 grants base 10 + bonus 40 = 50 AB, Day 8 wraps to streak_day 1 & cycle_count 1
+    // (2) Days 3..7 consecutive claims -> [1, 3, 6, 10, 18, 30, 50], Day 8 wraps to streak_day 1 & cycle_count 1
     const baseDayMs = Date.parse("2026-04-18T10:00:00Z"); // Day 2 already claimed (2026-04-18)
+    const streakTable = [1, 3, 6, 10, 18, 30, 50];
     for (let dayNum = 3; dayNum <= 7; dayNum++) {
       const dayMs = baseDayMs + (dayNum - 2) * 86400 * 1000;
       const initDay = {
@@ -1732,17 +1735,13 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
       assert.strictEqual(res.status, 200);
       assert.strictEqual(res.body.claimed, true);
       assert.strictEqual(res.body.streak_day, dayNum);
-      if (dayNum < 7) {
-        assert.strictEqual(res.body.reward, 10);
-        assert.strictEqual(res.body.bonus_reward, 0);
-      } else {
-        assert.strictEqual(res.body.reward, 50);
-        assert.strictEqual(res.body.base_reward, 10);
-        assert.strictEqual(res.body.bonus_reward, 40);
-      }
+      const expected = streakTable[dayNum - 1];
+      assert.strictEqual(res.body.reward, expected);
+      assert.strictEqual(res.body.base_reward, 1);
+      assert.strictEqual(res.body.bonus_reward, expected - 1);
     }
-    // Total after 7 consecutive days: 6 * 10 + 50 = 110 AB
-    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 110);
+    // Total after 7 consecutive days: 1 + 3 + 6 + 10 + 18 + 30 + 50 = 118 AB
+    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 118);
 
     // Day 8 consecutive (2026-04-24): streak wraps to 1 and cycle_count increments to 1
     const day8Ms = baseDayMs + 6 * 86400 * 1000;
@@ -1757,8 +1756,8 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(resDay8.body.claimed, true);
     assert.strictEqual(resDay8.body.streak_day, 1);
     assert.strictEqual(resDay8.body.cycle_count, 1);
-    assert.strictEqual(resDay8.body.reward, 10);
-    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 120);
+    assert.strictEqual(resDay8.body.reward, 1);
+    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 119);
 
     // Day 9 consecutive (2026-04-25): streak becomes 2
     const day9Ms = baseDayMs + 7 * 86400 * 1000;
@@ -1770,6 +1769,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
       }
     );
     assert.strictEqual(resDay9.body.streak_day, 2);
+    assert.strictEqual(resDay9.body.reward, 3);
 
     // Skip Day 10 (2026-04-26) and claim on Day 11 (2026-04-27): non-consecutive gap resets streak_day to 1
     const day11Ms = baseDayMs + 9 * 86400 * 1000;
@@ -1783,7 +1783,8 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(resDay11.status, 200);
     assert.strictEqual(resDay11.body.claimed, true);
     assert.strictEqual(resDay11.body.streak_day, 1);
-    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 140);
+    assert.strictEqual(resDay11.body.reward, 1);
+    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 123);
 
     // (3) Emergency disable (`disable_reward_engine = 1`) blocks daily check-in with 403 DAILY_DISABLED
     await rawDb.run(`UPDATE reward_emergency_controls SET disable_reward_engine = 1 WHERE id = 1`);
@@ -1797,7 +1798,7 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     );
     assert.strictEqual(resDisabled.status, 403);
     assert.strictEqual(resDisabled.body.code, "DAILY_DISABLED");
-    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 140);
+    assert.strictEqual((await getBalance(rawDb, "800001")).balance, 123);
 
     await rawDb.run(`UPDATE reward_emergency_controls SET disable_reward_engine = 0 WHERE id = 1`);
     const parity = await verifyUserLedgerParity(rawDb, "800001");

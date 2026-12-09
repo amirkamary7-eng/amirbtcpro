@@ -291,7 +291,7 @@ async function clearDeletionClaim(db, userId) {
 describe("Phase 5K-A — R33 Implementation & Multi-Statement Recovery Suite", () => {
   it("1. Referral pair-claim retry after a fence interruption between 12C and 12D converges cleanly without duplicate reward", async () => {
     let lockAfter12C = true;
-    const { db, handlers, nowSec } = await setupSeededTestEnv({
+    const { db, publicDb, handlers, nowSec } = await setupSeededTestEnv({
       afterRun: async (sql, _params, _out, sqlite) => {
         if (lockAfter12C && sql.includes("INSERT INTO") && sql.includes("claimed_referral_pairs")) {
           // Simulate ledger_maintenance_lock becoming active right after 12C succeeds and before 12D executes
@@ -313,26 +313,48 @@ describe("Phase 5K-A — R33 Implementation & Multi-Statement Recovery Suite", (
     });
 
     const inviterUser = { id: 700101, first_name: "Inviter", username: "inviter101" };
+    const altInviterUser = { id: 700199, first_name: "AltInviter", username: "inviter199" };
     const inviteeUser = { id: 700102, first_name: "Invitee", username: "invitee102" };
     const inviterInitData = createTestInitData(inviterUser, BOT_TOKEN, nowSec);
+    const altInviterInitData = createTestInitData(altInviterUser, BOT_TOKEN, nowSec);
     const inviteeInitData = createTestInitData(inviteeUser, BOT_TOKEN, nowSec);
 
-    // Bootstrap inviter first
+    // Bootstrap inviters first
     const bootInviter = await handlers.handleUserBootstrap({
       headers: { "x-telegram-init-data": inviterInitData },
       body: {},
       nowSec,
     });
     assert.equal(bootInviter.status, 200);
+    await handlers.handleUserBootstrap({
+      headers: { "x-telegram-init-data": altInviterInitData },
+      body: {},
+      nowSec,
+    });
     const inviterReferralCode = `ref_${inviterUser.id}`;
 
-    // Bootstrap invitee with inviter's referral code
-    const bootInvitee = await handlers.handleUserBootstrap({
-      headers: { "x-telegram-init-data": inviteeInitData },
+    // Reject unsigned body.referrer_id without signed startParam (SEC-07)
+    const spoofedBoot = await handlers.handleUserBootstrap({
+      headers: { "x-telegram-init-data": createTestInitData({ id: 700198, first_name: "Spoof", username: "spoof198" }, BOT_TOKEN, nowSec) },
       body: { referrer_id: inviterReferralCode },
       nowSec,
     });
+    assert.equal(spoofedBoot.status, 200);
+    assert.equal(spoofedBoot.body.referral_attributed, false, "Unsigned body.referrer_id without startParam must be rejected");
+    assert.equal(
+      await db.get(`SELECT id FROM referrals WHERE invitee_id = '700198'`),
+      null
+    );
+
+    // Bootstrap invitee with signed startParam inviter referral code
+    const bootInvitee = await handlers.handleUserBootstrap({
+      headers: { "x-telegram-init-data": inviteeInitData },
+      startParam: inviterReferralCode,
+      body: {},
+      nowSec,
+    });
     assert.equal(bootInvitee.status, 200);
+    assert.equal(bootInvitee.body.referral_attributed, true);
 
     const refBefore = await db.get(
       `SELECT * FROM referrals WHERE invitee_id = :uid AND inviter_id = :inv`,
@@ -353,16 +375,19 @@ describe("Phase 5K-A — R33 Implementation & Multi-Statement Recovery Suite", (
     );
 
     // Verify intermediate partial state:
-    // - token_transactions has the reward row (12B succeeded)
-    // - claimed_referral_pairs has the pair_hash row (12C succeeded)
+    // - token_transactions has the reward row (12B succeeded, 3 AB for Free inviter)
+    // - claimed_referral_pairs has BOTH 'pair' and 'invitee' rows (12C succeeded)
     // - referrals.rewarded is STILL 0 (12D was fenced)
     const txAfterAttempt1 = await db.all(
       `SELECT * FROM token_transactions WHERE ref_id = 'referral:700101:700102'`
     );
     assert.equal(txAfterAttempt1.length, 1, "12B inserted exactly 1 reward transaction");
+    assert.equal(Number(txAfterAttempt1[0].amount), 3, "Free inviter settles canonical 3 AB reward");
 
-    const pairRowsAfterAttempt1 = await db.all(`SELECT * FROM claimed_referral_pairs`);
-    assert.equal(pairRowsAfterAttempt1.length, 1, "12C inserted claimed_referral_pairs row");
+    const pairRowsAfterAttempt1 = await db.all(`SELECT pair_hash, claim_type FROM claimed_referral_pairs`);
+    assert.equal(pairRowsAfterAttempt1.length, 2, "12C inserted both pair and invitee rows into claimed_referral_pairs");
+    const claimTypes = new Set(pairRowsAfterAttempt1.map((r) => r.claim_type));
+    assert.deepEqual([...claimTypes].sort(), ["invitee", "pair"]);
 
     const refAfterAttempt1 = await db.get(
       `SELECT * FROM referrals WHERE invitee_id = '700102'`
@@ -395,14 +420,42 @@ describe("Phase 5K-A — R33 Implementation & Multi-Statement Recovery Suite", (
     assert.equal(txAfterAttempt2.length, 1, "Retry must NOT duplicate reward transaction");
 
     const inviterBal = await db.get(`SELECT balance FROM token_balances WHERE user_id = '700101'`);
-    assert.equal(Number(inviterBal.balance), 50, "Inviter balance must be credited exactly once (+50)");
+    assert.equal(Number(inviterBal.balance), 3, "Inviter balance must be credited exactly once (+3 AB)");
+
+    // Duplicate settlement check-join cannot duplicate reward
+    const check3 = await handlers.handleCheckJoin({
+      headers: { "x-telegram-init-data": inviteeInitData },
+      body: {},
+      nowSec: nowSec + 10,
+    });
+    assert.equal(check3.status, 200);
+    const inviterBalAfterCheck3 = await db.get(`SELECT balance FROM token_balances WHERE user_id = '700101'`);
+    assert.equal(Number(inviterBalAfterCheck3.balance), 3);
+
+    // Inviter-change anti-abuse: after delete + past 15-day cooldown, INVITEE:700102 blocks re-attribution under altInviterUser
+    const delRes = await cascadeDeleteUser(publicDb, "700102", { deletionEpoch: nowSec + 20 });
+    assert.equal(delRes.ok, true);
+    const postCooldownSec = nowSec + 20 + 16 * 86400;
+    const altInviterFreshInit = createTestInitData(altInviterUser, BOT_TOKEN, postCooldownSec);
+    const inviteeRejoinInit = createTestInitData(inviteeUser, BOT_TOKEN, postCooldownSec);
+    // Keep altInviter auth fresh and verify rejoin attribution is blocked by permanent INVITEE:<uid> hash
+    assert.ok(altInviterFreshInit);
+    const rejoinBoot = await handlers.handleUserBootstrap({
+      headers: { "x-telegram-init-data": inviteeRejoinInit },
+      startParam: `ref_${altInviterUser.id}`,
+      body: {},
+      nowSec: postCooldownSec,
+    });
+    assert.equal(rejoinBoot.status, 200);
+    assert.equal(rejoinBoot.body.referral_attributed, false, "Permanent invitee hash must block inviter change past cooldown");
 
     // Verify dual-user fencing: if inviter has an active deletion claim, a new invitee cannot settle referral
     const invitee2User = { id: 700103, first_name: "Invitee2", username: "invitee103" };
     const invitee2InitData = createTestInitData(invitee2User, BOT_TOKEN, nowSec);
     await handlers.handleUserBootstrap({
       headers: { "x-telegram-init-data": invitee2InitData },
-      body: { referrer_id: inviterReferralCode },
+      startParam: inviterReferralCode,
+      body: {},
       nowSec,
     });
     await setDeletionClaim(db, "700101", nowSec + 600, 1);

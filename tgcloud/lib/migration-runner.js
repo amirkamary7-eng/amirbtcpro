@@ -1856,10 +1856,12 @@ export async function seedDefaults(db, options = {}) {
   );
 
   const defaultTiers = [
-    [1, 50, 0, 1],
-    [3, 150, 1, 2],
-    [5, 300, 2, 3],
-    [10, 750, 5, 4],
+    [1, 3, 1, 1],
+    [5, 20, 2, 2],
+    [10, 50, 3, 3],
+    [25, 150, 6, 4],
+    [50, 400, 12, 5],
+    [100, 1200, 30, 6],
   ];
   for (const [invCount, tokAmt, spins, sortOrd] of defaultTiers) {
     await db.run(

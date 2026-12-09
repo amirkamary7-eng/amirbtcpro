@@ -207,9 +207,9 @@ describe("Phase 5L — User Endpoint Parity Suite", () => {
     const d1 = await get1.json();
     assert.equal(d1.status, "success");
     assert.equal(d1.claimed_today, false);
-    assert.equal(d1.daily_reward, 10);
+    assert.equal(d1.daily_reward, 1);
     assert.equal(d1.streak_day, 0);
-    assert.deepEqual(d1.streak_rewards, [10, 10, 10, 10, 10, 10, 50]);
+    assert.deepEqual(d1.streak_rewards, [1, 3, 6, 10, 18, 30, 50]);
     const userRowAfterGet = await t.rawDb.get("SELECT telegram_id FROM users WHERE telegram_id = '2001'");
     assert.equal(userRowAfterGet, null);
 
@@ -222,11 +222,11 @@ describe("Phase 5L — User Endpoint Parity Suite", () => {
     assert.equal(post1.status, 200);
     const p1 = await post1.json();
     assert.equal(p1.claimed, true);
-    assert.equal(p1.reward, 10);
-    assert.equal(p1.amount, 10);
-    assert.equal(p1.balance, 10);
-    assert.equal(p1.newBalance, 10);
-    assert.equal(p1.new_balance, 10);
+    assert.equal(p1.reward, 1);
+    assert.equal(p1.amount, 1);
+    assert.equal(p1.balance, 1);
+    assert.equal(p1.newBalance, 1);
+    assert.equal(p1.new_balance, 1);
     assert.equal(p1.new_tier.current, "Bronze");
     assert.equal(p1.streak_day, 1);
 
@@ -260,8 +260,9 @@ describe("Phase 5L — User Endpoint Parity Suite", () => {
     assert.equal(rpcClaimDay7.status, 200);
     assert.equal(rpcClaimDay7.data.claimed, true);
     assert.equal(rpcClaimDay7.data.reward, 50);
-    assert.equal(rpcClaimDay7.data.bonus_reward, 40);
-    assert.equal(rpcClaimDay7.data.new_balance, 60);
+    assert.equal(rpcClaimDay7.data.base_reward, 1);
+    assert.equal(rpcClaimDay7.data.bonus_reward, 49);
+    assert.equal(rpcClaimDay7.data.new_balance, 51);
 
     const parity = await t.walletLedger.verifyUserLedgerParity(t.rawDb, "2001");
     assert.equal(parity.parityOk, true);
@@ -1325,7 +1326,7 @@ describe("Phase 5L — User Endpoint Parity Suite", () => {
     const claimExpiredLease = await t.callRpc("POST", "/api/wallet/claim", user, {});
     assert.equal(claimExpiredLease.status, 200);
     assert.equal(claimExpiredLease.data.claimed, true);
-    assert.equal(claimExpiredLease.data.new_balance, 10);
+    assert.equal(claimExpiredLease.data.new_balance, 1);
 
     // Advance 1 day with active non-expired lease (expires_at = nextDaySec + 60) -> claim blocked
     const nextDayMs = futureMs + 86400 * 1000;
@@ -1337,6 +1338,6 @@ describe("Phase 5L — User Endpoint Parity Suite", () => {
     );
     const claimBlocked = await t.callRpc("POST", "/api/wallet/claim", user, {});
     assert.equal(claimBlocked.status, 500);
-    assert.equal((await t.walletLedger.getBalance(t.rawDb, "2028")).balance, 10);
+    assert.equal((await t.walletLedger.getBalance(t.rawDb, "2028")).balance, 1);
   });
 });

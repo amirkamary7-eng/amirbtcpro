@@ -401,11 +401,12 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     return Boolean(owned);
   }
 
-  // Step 1: Preserve anti-abuse referral pairs in claimed_referral_pairs using SHA-256 hex digest
+  // Step 1: Preserve anti-abuse referral pairs & invitee lifetime hash in claimed_referral_pairs
   const refRows = await db.all(
     `SELECT inviter_id, invitee_id FROM ${p}referrals WHERE inviter_id = :uid OR invitee_id = :uid`,
     { ":uid": uid }
   );
+  const refAsInvitee = refRows.find((r) => String(r.invitee_id) === uid);
   for (const r of refRows) {
     const pairHash = await computeSha256Hex(`${r.inviter_id}:${r.invitee_id}`);
     const pairRes = await db.run(
@@ -419,6 +420,19 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
       return buildClaimLostResult();
     }
   }
+  if (refAsInvitee) {
+    const inviteeHash = await computeSha256Hex(`INVITEE:${uid}`);
+    const invHashRes = await db.run(
+      `INSERT OR IGNORE INTO ${p}claimed_referral_pairs (pair_hash, claim_type, created_at)
+       SELECT :phInv, 'invitee', :nowSec
+       FROM (SELECT 1)
+       WHERE ${activeClaimOwnershipFenceSql}`,
+      { ":phInv": inviteeHash, ...claimBindParams }
+    );
+    if (Number(invHashRes?.rowsAffected ?? invHashRes?.changes ?? 0) === 0 && !(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
+  }
   if (!(await isClaimStillOwned())) {
     return buildClaimLostResult();
   }
@@ -427,7 +441,6 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
   }
 
   // Step 2: Record resumable tombstone in deleted_users (preserving previous_inviter_id on retries)
-  const refAsInvitee = refRows.find((r) => String(r.invitee_id) === uid);
   const tombRes = await db.run(
     `INSERT INTO ${p}deleted_users (telegram_id, previous_inviter_id, deleted_at, cooldown_until)
      SELECT :uid, :prevInv, :nowSec, :nowSec + 1296000
