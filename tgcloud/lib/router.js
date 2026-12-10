@@ -483,9 +483,6 @@ export function createTelegramServerlessApp({
       if (method === "GET" && pathname === "/api/market/overview") {
         return await handlers.handleMarketOverview(baseCtx);
       }
-      if (method === "GET" && pathname === "/api/market/prices") {
-        return await handlers.handleMarketPrices(baseCtx);
-      }
       if (method === "GET" && pathname === "/api/market/price") {
         return await handlers.handleMarketSinglePrice(baseCtx);
       }
@@ -757,6 +754,11 @@ export function createTelegramServerlessApp({
       }
       if (method === "POST" && pathname === "/api/sessions/end") {
         return await handlers.handleSessionEnd(authedCtx);
+      }
+
+      // ── Authenticated Market Spot Prices (Zone 3 — Batch 4C-B)
+      if (method === "GET" && pathname === "/api/market/prices") {
+        return await handlers.handleMarketPrices(authedCtx);
       }
 
       // ── Watchlist

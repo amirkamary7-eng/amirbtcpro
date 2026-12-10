@@ -17,6 +17,14 @@
 import { assertPublicDbProxyEnforced } from "./security-boundary.js";
 import { normalizeS2sPath } from "./secrets-vault.js";
 import { validateCloudflareBaseUrl as validateStagingCloudflareBaseUrl } from "./staging-config.js";
+import { computeSha256Hex } from "./cascades.js";
+import {
+  CACHE_KEYS,
+  createMarketDataEngine,
+  sanitizeNewsTitle,
+  isValidNewsImageUrl,
+  formatRelativeTimeFa,
+} from "./market-data-engine.js";
 
 export function validateCloudflareBaseUrl(rawUrl) {
   return validateStagingCloudflareBaseUrl(rawUrl);
@@ -28,6 +36,8 @@ export function createCloudflareBridge({
   cloudflareBaseUrl = null,
   fetchImpl = null,
   prefix = "",
+  nowMs = null,
+  nowFn = null,
 }) {
   assertPublicDbProxyEnforced(publicDb, "createCloudflareBridge");
   if (!privilegedGateway || typeof privilegedGateway.signS2sOutboundRequest !== "function") {
@@ -35,8 +45,30 @@ export function createCloudflareBridge({
   }
 
   const p = prefix || "";
+  function resolveDefaultNowMs() {
+    if (typeof nowFn === "function") {
+      const val = Number(nowFn());
+      if (Number.isFinite(val) && val > 0) return Math.floor(val);
+    }
+    if (typeof nowMs === "function") {
+      const val = Number(nowMs());
+      if (Number.isFinite(val) && val > 0) return Math.floor(val);
+    }
+    if (typeof nowMs === "number" && Number.isFinite(nowMs) && nowMs > 0) {
+      return Math.floor(nowMs);
+    }
+    return Date.now();
+  }
+
   const validatedBaseUrl = validateCloudflareBaseUrl(cloudflareBaseUrl);
-  const effectiveFetch = fetchImpl || (typeof fetch !== "undefined" ? fetch : null);
+  const effectiveFetch = fetchImpl !== null ? fetchImpl : typeof fetch !== "undefined" ? fetch : null;
+  const marketEngine = createMarketDataEngine({
+    publicDb,
+    fetchImpl: effectiveFetch,
+    prefix: p,
+    nowFn: resolveDefaultNowMs,
+  });
+  const newsPullInflight = new Map();
 
   async function callCloudflareS2s({ method = "POST", path, action, payload = null, timeoutMs = 8000 }) {
     if (!validatedBaseUrl) {
@@ -113,58 +145,496 @@ export function createCloudflareBridge({
    * Primary source: SQLite `news_articles` table (populated by Cloudflare News AI via S2S ingest
    * or refreshed on demand from Cloudflare News AI worker).
    */
-  async function getFarsiNews({ limit = 20, refreshFromCloudflare = false } = {}) {
-    assertPublicDbProxyEnforced(publicDb, "cloudflareBridge.getFarsiNews");
-    const safeLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+  const NEWS_VALID_CATEGORIES = new Set(["crypto", "forex", "economy"]);
+  const NEWS_VALID_SENTIMENTS = new Set(["bullish", "bearish", "breaking", "macro", "neutral"]);
+  const NEWS_VALID_IMPACTS = new Set(["high", "medium", "low"]);
+  const NEWS_PULL_TTL_MS = 5 * 60 * 1000;
+  const NEWS_PULL_COOLDOWN_MS = 30 * 1000;
 
-    if (refreshFromCloudflare && validatedBaseUrl && typeof effectiveFetch === "function") {
+  function normalizeNewsCategory(rawCategory) {
+    const clean = String(rawCategory || "").trim().toLowerCase();
+    if (NEWS_VALID_CATEGORIES.has(clean)) return clean;
+    return "crypto";
+  }
+
+  function normalizeNewsSentiment(rawSentiment) {
+    const clean = String(rawSentiment || "").trim().toLowerCase();
+    if (NEWS_VALID_SENTIMENTS.has(clean)) return clean;
+    return "neutral";
+  }
+
+  function normalizeNewsImpact(rawImpact, fallback = "low") {
+    const clean = String(rawImpact || "").trim().toLowerCase();
+    if (NEWS_VALID_IMPACTS.has(clean)) return clean;
+    return fallback;
+  }
+
+  function parseNewsCoins(rawCoins) {
+    if (Array.isArray(rawCoins)) {
+      return rawCoins
+        .map((c) => String(c || "").trim().toUpperCase())
+        .filter(Boolean)
+        .slice(0, 12);
+    }
+    if (typeof rawCoins === "string" && rawCoins.trim()) {
+      const trimmed = rawCoins.trim();
+      if (trimmed.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) {
+            return parsed
+              .map((c) => String(c || "").trim().toUpperCase())
+              .filter(Boolean)
+              .slice(0, 12);
+          }
+        } catch {
+          // Fall through to comma-separated parsing
+        }
+      }
+      return trimmed
+        .split(",")
+        .map((c) => c.trim().toUpperCase())
+        .filter(Boolean)
+        .slice(0, 12);
+    }
+    return [];
+  }
+
+  function normalizeNewsImportanceTags(rawTags) {
+    if (Array.isArray(rawTags)) {
+      return rawTags
+        .map((t) => String(t || "").trim())
+        .filter(Boolean)
+        .slice(0, 12);
+    }
+    if (typeof rawTags === "string" && rawTags.trim()) {
+      try {
+        const parsed = JSON.parse(rawTags);
+        if (Array.isArray(parsed)) {
+          return parsed.map((t) => String(t || "").trim()).filter(Boolean).slice(0, 12);
+        }
+      } catch {
+        return rawTags.split(",").map((t) => t.trim()).filter(Boolean).slice(0, 12);
+      }
+    }
+    return [];
+  }
+
+  async function resolveDeterministicNewsId(art) {
+    const rawId = art?.id !== undefined && art?.id !== null ? String(art.id).trim() : "";
+    if (rawId && /^[A-Za-z0-9_.-]{1,120}$/.test(rawId)) {
+      return rawId;
+    }
+    const seed = String(art?.url || art?.title || "").trim();
+    const digest = await computeSha256Hex(seed);
+    return `news_${digest.slice(0, 20)}`;
+  }
+
+  function buildNewsMetaKey(articleId) {
+    return `${CACHE_KEYS.NEWS_META_PREFIX}${String(articleId)}`;
+  }
+
+  async function readNewsMetaById(articleId) {
+    if (!articleId) return { meta: null, error: false };
+    try {
+      const row = await publicDb.get(
+        `SELECT sections FROM ${p}app_content WHERE id = :id LIMIT 1`,
+        { ":id": buildNewsMetaKey(articleId) }
+      );
+      if (!row || typeof row.sections !== "string" || !row.sections) {
+        return { meta: null, error: false };
+      }
+      const parsed = JSON.parse(row.sections);
+      if (!parsed || typeof parsed !== "object") {
+        return { meta: null, error: false };
+      }
+      return { meta: parsed, error: false };
+    } catch {
+      return { meta: null, error: true };
+    }
+  }
+
+  async function readAllNewsMetaMap() {
+    const map = new Map();
+    try {
+      const rows = await publicDb.all(
+        `SELECT id, sections FROM ${p}app_content WHERE id LIKE :pref`,
+        { ":pref": `${CACHE_KEYS.NEWS_META_PREFIX}%` }
+      );
+      for (const r of rows || []) {
+        if (!r || typeof r.id !== "string" || typeof r.sections !== "string") continue;
+        const artId = r.id.slice(CACHE_KEYS.NEWS_META_PREFIX.length);
+        try {
+          const parsed = JSON.parse(r.sections);
+          if (parsed && typeof parsed === "object") {
+            map.set(artId, parsed);
+          }
+        } catch {
+          // Skip malformed metadata row without fabricating data
+        }
+      }
+      return { map, error: false };
+    } catch {
+      return { map, error: true };
+    }
+  }
+
+  async function writeNewsMetaById(articleId, metaPayload, nowMs) {
+    const key = buildNewsMetaKey(articleId);
+    const updatedAtSec = Math.floor(nowMs / 1000);
+    await publicDb.run(
+      `INSERT INTO ${p}app_content (id, title, sections, title_en, sections_en, version, updated_at, updated_by)
+       VALUES (:id, :title, :sections, :title, '[]', '1.0.0', :ts, 'news_meta')
+       ON CONFLICT(id) DO UPDATE SET
+         sections = excluded.sections,
+         updated_at = excluded.updated_at,
+         updated_by = excluded.updated_by`,
+      {
+        ":id": key,
+        ":title": key,
+        ":sections": JSON.stringify(metaPayload),
+        ":ts": updatedAtSec,
+      }
+    );
+  }
+
+  async function upsertNewsArticles(rawArticles, options = {}) {
+    assertPublicDbProxyEnforced(publicDb, "cloudflareBridge.upsertNewsArticles");
+    const nowMs = resolveNowMs(options);
+    const nowSec = Math.floor(nowMs / 1000);
+    const list = Array.isArray(rawArticles) ? rawArticles : [];
+    let upserted = 0;
+    let metaErrors = 0;
+    const articleIds = [];
+
+    for (const art of list) {
+      if (!art || typeof art !== "object") continue;
+      const url = String(art.url || "").trim();
+      const cleanedTitle = sanitizeNewsTitle(art.title || "");
+      if (!url || !cleanedTitle) continue;
+
+      const deterministicId = await resolveDeterministicNewsId({ id: art.id, url, title: cleanedTitle });
+      const titleEn = art.title_en ? String(art.title_en).trim() : null;
+      const source = String(art.source || art.source_name || "CryptoNews").trim() || "CryptoNews";
+      const sourceName = String(art.source_name || art.source || source).trim() || source;
+      const category = normalizeNewsCategory(art.category);
+      const summary = String(art.ai_summary || art.summary || art.description || cleanedTitle).trim();
+      const sentiment = normalizeNewsSentiment(art.sentiment);
+      const impact = normalizeNewsImpact(art.impact, "medium");
+      const impactReason = art.impact_reason ? String(art.impact_reason).trim() : null;
+      const coinsArr = parseNewsCoins(art.coins);
+      const provider = String(art.ai_provider || art.provider || "").trim() || null;
+      const pubSec = parseTimestampSec(art.pub_date ?? art.published_at) ?? nowSec;
+
+      await publicDb.run(
+        `INSERT INTO ${p}news_articles
+         (id, url, title, title_en, source, category, summary, sentiment, impact, impact_reason, coins, provider, pub_date, analyzed_at, created_at)
+         VALUES (:id, :url, :title, :ten, :src, :cat, :sum, :sent, :imp, :impr, :coins, :prov, :pub, :nowSec, :nowSec)
+         ON CONFLICT(url) DO UPDATE SET
+           title = excluded.title,
+           title_en = COALESCE(excluded.title_en, title_en),
+           source = COALESCE(excluded.source, source),
+           category = excluded.category,
+           summary = COALESCE(excluded.summary, summary),
+           sentiment = excluded.sentiment,
+           impact = excluded.impact,
+           impact_reason = COALESCE(excluded.impact_reason, impact_reason),
+           coins = excluded.coins,
+           provider = COALESCE(excluded.provider, provider),
+           pub_date = COALESCE(excluded.pub_date, pub_date),
+           analyzed_at = excluded.analyzed_at`,
+        {
+          ":id": deterministicId,
+          ":url": url,
+          ":title": cleanedTitle,
+          ":ten": titleEn,
+          ":src": source,
+          ":cat": category,
+          ":sum": summary,
+          ":sent": sentiment,
+          ":imp": impact,
+          ":impr": impactReason,
+          ":coins": JSON.stringify(coinsArr),
+          ":prov": provider,
+          ":pub": pubSec,
+          ":nowSec": nowSec,
+        }
+      );
+
+      // Resolve canonical persisted ID (handles ON CONFLICT(url) preserving existing row ID)
+      const persistedRow = await publicDb.get(
+        `SELECT id FROM ${p}news_articles WHERE url = :url LIMIT 1`,
+        { ":url": url }
+      );
+      const canonicalId = persistedRow?.id ? String(persistedRow.id) : deterministicId;
+      articleIds.push(canonicalId);
+
+      const rawAiStatus = String(art.ai_status || "").trim().toLowerCase();
+      const aiStatus =
+        rawAiStatus === "ready" || rawAiStatus === "pending"
+          ? rawAiStatus
+          : art.ai_summary || (art.summary && provider)
+            ? "ready"
+            : "pending";
+      const validImage = isValidNewsImageUrl(art.image) ? String(art.image).trim() : null;
+      const impScoreNum =
+        art.importance_score !== undefined && art.importance_score !== null && art.importance_score !== ""
+          ? Number(art.importance_score)
+          : null;
+      const importanceScore = Number.isFinite(impScoreNum) ? impScoreNum : null;
+      const importanceTags = normalizeNewsImportanceTags(art.importance_tags);
+
+      const metaPayload = {
+        id: canonicalId,
+        url,
+        image: validImage,
+        importance_score: importanceScore,
+        importance_tags: importanceTags,
+        source_name: sourceName,
+        ai_status: aiStatus,
+        ai_provider: provider,
+        updatedAtMs: nowMs,
+      };
+
+      try {
+        await writeNewsMetaById(canonicalId, metaPayload, nowMs);
+      } catch {
+        metaErrors++;
+      }
+
+      upserted++;
+    }
+
+    return {
+      upserted,
+      metaErrors,
+      articleIds,
+    };
+  }
+
+  function formatNewsArticleRow(row, meta = null, nowMs = resolveDefaultNowMs()) {
+    const cleanTitle = sanitizeNewsTitle(row?.title || "");
+    const pubSec = parseTimestampSec(row?.pub_date) ?? parseTimestampSec(row?.created_at);
+    const pubIso = pubSec ? new Date(pubSec * 1000).toISOString() : null;
+    const summaryText = row?.summary ? String(row.summary) : cleanTitle;
+    const providerVal = meta?.ai_provider || row?.provider || null;
+    const aiStatus =
+      meta?.ai_status === "ready" || meta?.ai_status === "pending"
+        ? meta.ai_status
+        : row?.summary && providerVal
+          ? "ready"
+          : "pending";
+    const imageVal = meta && isValidNewsImageUrl(meta.image) ? String(meta.image).trim() : null;
+    const sourceVal = String(row?.source || "CryptoNews");
+    const sourceNameVal = String(meta?.source_name || sourceVal);
+    const importanceScore =
+      typeof meta?.importance_score === "number" && Number.isFinite(meta.importance_score)
+        ? meta.importance_score
+        : null;
+    const importanceTags = Array.isArray(meta?.importance_tags) ? meta.importance_tags : [];
+
+    return {
+      id: String(row?.id ?? ""),
+      title: cleanTitle,
+      title_en: row?.title_en || null,
+      description: summaryText,
+      summary: summaryText,
+      ai_summary: row?.summary || null,
+      ai_status: aiStatus,
+      ai_provider: providerVal,
+      source: sourceVal,
+      source_name: sourceNameVal,
+      category: normalizeNewsCategory(row?.category),
+      image: imageVal,
+      url: row?.url || "",
+      time_ago: formatRelativeTimeFa(pubSec || row?.created_at, nowMs),
+      pub_date: pubIso,
+      published_at: pubIso,
+      sentiment: normalizeNewsSentiment(row?.sentiment),
+      impact: normalizeNewsImpact(row?.impact, "low"),
+      impact_reason: row?.impact_reason || null,
+      coins: parseNewsCoins(row?.coins),
+      importance_score: importanceScore,
+      importance_tags: importanceTags,
+      created_at: row?.created_at ?? null,
+    };
+  }
+
+  async function pullThroughFarsiNewsFromCloudflare({ nowMs = resolveDefaultNowMs(), force = false } = {}) {
+    if (!validatedBaseUrl || typeof effectiveFetch !== "function") {
+      return { attempted: false, ok: false, source: null };
+    }
+
+    const inflightKey = "news:pull_through";
+    if (newsPullInflight.has(inflightKey)) {
+      return newsPullInflight.get(inflightKey);
+    }
+
+    const promise = (async () => {
+      const pullMetaEntry = await marketEngine.readCacheEntry(CACHE_KEYS.NEWS_PULL_META, nowMs);
+      const prevMeta =
+        pullMetaEntry.data && typeof pullMetaEntry.data === "object"
+          ? pullMetaEntry.data
+          : { lastPullAtMs: 0, lastAttemptAtMs: 0, lastStatus: "never", lastSource: null };
+
+      const countRow = await publicDb.get(`SELECT COUNT(*) AS cnt FROM ${p}news_articles`);
+      const articleCount = Number(countRow?.cnt || 0);
+      const ageSinceLastPull = prevMeta.lastPullAtMs > 0 ? nowMs - prevMeta.lastPullAtMs : Infinity;
+      const ageSinceLastAttempt = prevMeta.lastAttemptAtMs > 0 ? nowMs - prevMeta.lastAttemptAtMs : Infinity;
+
+      const needsPull = force || articleCount === 0 || ageSinceLastPull >= NEWS_PULL_TTL_MS;
+      const cooldownOk = ageSinceLastAttempt >= NEWS_PULL_COOLDOWN_MS;
+
+      if (!needsPull || !cooldownOk) {
+        return { attempted: false, ok: false, source: prevMeta.lastSource || null, skippedCooldown: needsPull && !cooldownOk };
+      }
+
       try {
         const remote = await callCloudflareS2s({
           method: "GET",
-          path: "/internal/s2s/farsi-news",
+          path: "/internal/s2s/farsi-news?limit=50",
           action: "fetch_farsi_news",
         });
+
         if (remote.ok && Array.isArray(remote.data?.data) && remote.data.data.length > 0) {
+          const upsertRes = await upsertNewsArticles(remote.data.data, { nowMs });
+          const remoteSource = String(remote.data.source || "cloudflare_s2s_pull");
+          try {
+            await marketEngine.writeCacheEntry(
+              CACHE_KEYS.NEWS_PULL_META,
+              {
+                lastPullAtMs: nowMs,
+                lastAttemptAtMs: nowMs,
+                lastStatus: "ok",
+                lastSource: remoteSource,
+                upsertedCount: upsertRes.upserted,
+                metaErrors: upsertRes.metaErrors,
+              },
+              3600,
+              nowMs
+            );
+          } catch {}
           return {
-            status: "success",
-            source: remote.data.source || "cloudflare_ai_live",
-            data: remote.data.data.slice(0, safeLimit),
+            attempted: true,
+            ok: true,
+            source: remoteSource,
+            upserted: upsertRes.upserted,
+            metaErrors: upsertRes.metaErrors,
           };
         }
+
+        try {
+          await marketEngine.writeCacheEntry(
+            CACHE_KEYS.NEWS_PULL_META,
+            {
+              lastPullAtMs: prevMeta.lastPullAtMs || 0,
+              lastAttemptAtMs: nowMs,
+              lastStatus: "error",
+              lastSource: prevMeta.lastSource || null,
+              lastErrorStatus: remote?.status || 503,
+            },
+            3600,
+            nowMs
+          );
+        } catch {}
+        return { attempted: true, ok: false, source: null };
       } catch {
-        // Fall through to SQLite `news_articles` cache
+        try {
+          await marketEngine.writeCacheEntry(
+            CACHE_KEYS.NEWS_PULL_META,
+            {
+              lastPullAtMs: prevMeta.lastPullAtMs || 0,
+              lastAttemptAtMs: nowMs,
+              lastStatus: "error",
+              lastSource: prevMeta.lastSource || null,
+              lastErrorStatus: 503,
+            },
+            3600,
+            nowMs
+          );
+        } catch {}
+        return { attempted: true, ok: false, source: null };
       }
-    }
+    })().finally(() => {
+      if (newsPullInflight.get(inflightKey) === promise) {
+        newsPullInflight.delete(inflightKey);
+      }
+    });
+
+    newsPullInflight.set(inflightKey, promise);
+    return promise;
+  }
+
+  /**
+   * GET /api/farsi-news
+   * Primary source: SQLite `news_articles` + `__cache_news_meta_v1` metadata,
+   * with automatic single-flight + cooldown S2S pull-through from Cloudflare `/internal/s2s/farsi-news`.
+   */
+  async function getFarsiNews({
+    category = "all",
+    page = 1,
+    limit = 30,
+    refreshFromCloudflare = false,
+    nowMs = null,
+    nowSec = null,
+  } = {}) {
+    assertPublicDbProxyEnforced(publicDb, "cloudflareBridge.getFarsiNews");
+    const effectiveNowMs = resolveNowMs({ nowMs, nowSec });
+    const safePage = Math.max(1, parseInt(String(page || "1"), 10) || 1);
+    const safeLimit = Math.min(50, Math.max(1, parseInt(String(limit || "30"), 10) || 30));
+
+    const rawCat = String(category || "all").trim().toLowerCase();
+    const categoryFilter = NEWS_VALID_CATEGORIES.has(rawCat) ? rawCat : null;
+
+    const pullResult = await pullThroughFarsiNewsFromCloudflare({
+      nowMs: effectiveNowMs,
+      force: Boolean(refreshFromCloudflare),
+    });
 
     const rows = await publicDb.all(
       `SELECT id, url, title, title_en, source, category, summary, sentiment, impact, impact_reason, coins, provider, pub_date, created_at
        FROM ${p}news_articles
-       ORDER BY created_at DESC, id DESC
-       LIMIT :lim`,
-      { ":lim": safeLimit }
+       ORDER BY COALESCE(pub_date, created_at) DESC, created_at DESC, id DESC
+       LIMIT 200`
     );
 
-    const items = (rows || []).map((r) => ({
-      id: r.id,
-      title: r.title,
-      title_en: r.title_en || null,
-      description: r.summary || r.title,
-      summary: r.summary || r.title,
-      source: r.source || "CryptoNews",
-      category: r.category || "market",
-      sentiment: r.sentiment || "neutral",
-      impact: r.impact || "medium",
-      impact_reason: r.impact_reason || null,
-      coins: r.coins ? (() => { try { return JSON.parse(r.coins); } catch { return []; } })() : [],
-      url: r.url,
-      time_ago: r.pub_date || null,
-      created_at: r.created_at,
-    }));
+    const { map: metaMap, error: metaReadError } = await readAllNewsMetaMap();
+
+    const allItems = (rows || [])
+      .map((r) => formatNewsArticleRow(r, metaMap.get(String(r.id)) || null, effectiveNowMs))
+      .filter((item) => Boolean(item.title));
+
+    const categoryCounts = {
+      all: allItems.length,
+      crypto: 0,
+      forex: 0,
+      economy: 0,
+    };
+    for (const item of allItems) {
+      if (item.category === "crypto") categoryCounts.crypto++;
+      else if (item.category === "forex") categoryCounts.forex++;
+      else if (item.category === "economy") categoryCounts.economy++;
+    }
+
+    const filteredItems = categoryFilter
+      ? allItems.filter((item) => item.category === categoryFilter)
+      : allItems;
+
+    const start = (safePage - 1) * safeLimit;
+    const paginatedData = filteredItems.slice(start, start + safeLimit);
 
     return {
       status: "success",
-      source: "sqlite_news_cache",
-      data: items,
+      source: pullResult.ok ? pullResult.source || "cloudflare_s2s_pull" : "sqlite_news_cache",
+      data: paginatedData,
+      category_counts: categoryCounts,
+      pagination: {
+        page: safePage,
+        limit: safeLimit,
+        total: filteredItems.length,
+        hasMore: start + safeLimit < filteredItems.length,
+      },
+      ...(metaReadError ? { metadata_degraded: true } : {}),
     };
   }
 
@@ -211,7 +681,7 @@ export function createCloudflareBridge({
     if (typeof options.nowSec === "number" && Number.isFinite(options.nowSec) && options.nowSec > 0) {
       return Math.floor(options.nowSec * 1000);
     }
-    return Date.now();
+    return resolveDefaultNowMs();
   }
 
   function getTehranDateString(nowMs) {
@@ -591,19 +1061,31 @@ export function createCloudflareBridge({
     if (articleLookup) {
       try {
         const row = await publicDb.get(
-          `SELECT title, summary, sentiment, impact, coins
+          `SELECT id, url, title, summary, sentiment, impact, coins, source, provider
            FROM ${p}news_articles
            WHERE CAST(id AS TEXT) = :tid OR url = :tid
            LIMIT 1`,
           { ":tid": articleLookup.slice(0, 300) }
         );
         if (row) {
+          const { meta } = await readNewsMetaById(row.id);
           articleContext = {
-            title: String(row.title || "").slice(0, 300),
+            id: String(row.id || ""),
+            title: sanitizeNewsTitle(row.title || "").slice(0, 300),
             summary: String(row.summary || "").slice(0, 1000),
             sentiment: String(row.sentiment || "").slice(0, 32),
             impact: String(row.impact || "").slice(0, 32),
             coins: String(row.coins || "").slice(0, 100),
+            source_name: String(meta?.source_name || row.source || "").slice(0, 80),
+            ai_status:
+              meta?.ai_status === "ready" || meta?.ai_status === "pending"
+                ? meta.ai_status
+                : row.summary && row.provider
+                  ? "ready"
+                  : "pending",
+            importance_score: typeof meta?.importance_score === "number" ? meta.importance_score : null,
+            importance_tags: Array.isArray(meta?.importance_tags) ? meta.importance_tags.slice(0, 8) : [],
+            image: meta && isValidNewsImageUrl(meta.image) ? meta.image : null,
           };
         }
       } catch {
@@ -624,30 +1106,45 @@ export function createCloudflareBridge({
         if (kwMatch) {
           const pattern = `%${kwMatch[0].toLowerCase()}%`;
           rows = await publicDb.all(
-            `SELECT title, summary, sentiment, impact, coins, source, created_at
+            `SELECT id, title, summary, sentiment, impact, coins, source, provider, created_at
              FROM ${p}news_articles
              WHERE LOWER(COALESCE(title, '')) LIKE :pat OR LOWER(COALESCE(summary, '')) LIKE :pat
-             ORDER BY created_at DESC
+             ORDER BY COALESCE(pub_date, created_at) DESC, created_at DESC
              LIMIT 3`,
             { ":pat": pattern }
           );
         } else {
           rows = await publicDb.all(
-            `SELECT title, summary, sentiment, impact, coins, source, created_at
+            `SELECT id, title, summary, sentiment, impact, coins, source, provider, created_at
              FROM ${p}news_articles
-             ORDER BY created_at DESC
+             ORDER BY COALESCE(pub_date, created_at) DESC, created_at DESC
              LIMIT 3`
           );
         }
         if (Array.isArray(rows) && rows.length > 0) {
-          newsItems = rows.map((r) => ({
-            title: String(r.title || "").slice(0, 200),
-            summary: String(r.summary || "").slice(0, 500),
-            sentiment: String(r.sentiment || "").slice(0, 32),
-            impact: String(r.impact || "").slice(0, 32),
-            coins: String(r.coins || "").slice(0, 100),
-            source: String(r.source || "").slice(0, 80),
-          }));
+          const { map: metaMap } = await readAllNewsMetaMap();
+          newsItems = rows.map((r) => {
+            const meta = metaMap.get(String(r.id)) || null;
+            return {
+              id: String(r.id || ""),
+              title: sanitizeNewsTitle(r.title || "").slice(0, 200),
+              summary: String(r.summary || "").slice(0, 500),
+              sentiment: String(r.sentiment || "").slice(0, 32),
+              impact: String(r.impact || "").slice(0, 32),
+              coins: String(r.coins || "").slice(0, 100),
+              source: String(r.source || "").slice(0, 80),
+              source_name: String(meta?.source_name || r.source || "").slice(0, 80),
+              ai_status:
+                meta?.ai_status === "ready" || meta?.ai_status === "pending"
+                  ? meta.ai_status
+                  : r.summary && r.provider
+                    ? "ready"
+                    : "pending",
+              importance_score: typeof meta?.importance_score === "number" ? meta.importance_score : null,
+              importance_tags: Array.isArray(meta?.importance_tags) ? meta.importance_tags.slice(0, 8) : [],
+              image: meta && isValidNewsImageUrl(meta.image) ? meta.image : null,
+            };
+          });
         }
       } catch {
         newsItems = null;
@@ -1104,247 +1601,36 @@ export function createCloudflareBridge({
     }
   }
 
-  const FALLBACK_COINS = Object.freeze([
-    { id: "bitcoin", symbol: "BTC", name: "Bitcoin", rank: 1, priceUsd: 78045, changePercent24Hr: 1.84, volumeUsd24Hr: 38500000000, marketCapUsd: 1540000000000, high24h: 78900, low24h: 76400, image: "https://assets.coingecko.com/coins/images/1/large/bitcoin.png" },
-    { id: "ethereum", symbol: "ETH", name: "Ethereum", rank: 2, priceUsd: 2945, changePercent24Hr: 2.15, volumeUsd24Hr: 18200000000, marketCapUsd: 354000000000, high24h: 2990, low24h: 2860, image: "https://assets.coingecko.com/coins/images/279/large/ethereum.png" },
-    { id: "tether", symbol: "USDT", name: "Tether", rank: 3, priceUsd: 1.0, changePercent24Hr: 0.01, volumeUsd24Hr: 54000000000, marketCapUsd: 120000000000, high24h: 1.001, low24h: 0.999, image: "https://assets.coingecko.com/coins/images/325/large/Tether.png" },
-    { id: "binancecoin", symbol: "BNB", name: "BNB", rank: 4, priceUsd: 605, changePercent24Hr: 0.92, volumeUsd24Hr: 1450000000, marketCapUsd: 88000000000, high24h: 612, low24h: 595, image: "https://assets.coingecko.com/coins/images/825/large/bnb-icon2_2x.png" },
-    { id: "solana", symbol: "SOL", name: "Solana", rank: 5, priceUsd: 182.4, changePercent24Hr: 3.45, volumeUsd24Hr: 4200000000, marketCapUsd: 86000000000, high24h: 186.0, low24h: 175.2, image: "https://assets.coingecko.com/coins/images/4128/large/solana.png" },
-    { id: "ripple", symbol: "XRP", name: "XRP", rank: 6, priceUsd: 0.584, changePercent24Hr: -0.65, volumeUsd24Hr: 1320000000, marketCapUsd: 33000000000, high24h: 0.595, low24h: 0.575, image: "https://assets.coingecko.com/coins/images/44/large/xrp-symbol-white-128.png" },
-    { id: "dogecoin", symbol: "DOGE", name: "Dogecoin", rank: 7, priceUsd: 0.168, changePercent24Hr: 4.12, volumeUsd24Hr: 1950000000, marketCapUsd: 24500000000, high24h: 0.173, low24h: 0.159, image: "https://assets.coingecko.com/coins/images/5/large/dogecoin.png" },
-    { id: "the-open-network", symbol: "TON", name: "Toncoin", rank: 8, priceUsd: 5.18, changePercent24Hr: 1.24, volumeUsd24Hr: 320000000, marketCapUsd: 13100000000, high24h: 5.28, low24h: 5.05, image: "https://assets.coingecko.com/coins/images/17980/large/ton_symbol.png" },
-    { id: "cardano", symbol: "ADA", name: "Cardano", rank: 9, priceUsd: 0.392, changePercent24Hr: 0.78, volumeUsd24Hr: 380000000, marketCapUsd: 13900000000, high24h: 0.401, low24h: 0.385, image: "https://assets.coingecko.com/coins/images/975/large/cardano.png" },
-    { id: "tron", symbol: "TRX", name: "TRON", rank: 10, priceUsd: 0.164, changePercent24Hr: 0.45, volumeUsd24Hr: 410000000, marketCapUsd: 14200000000, high24h: 0.166, low24h: 0.162, image: "https://assets.coingecko.com/coins/images/1094/large/tron-logo.png" },
-  ]);
-
-  const FALLBACK_FOREX = Object.freeze([
-    { symbol: "EUR/USD", base: "EUR", quote: "USD", name: "Euro / US Dollar", price: 1.0845, changePercent24Hr: 0.12, high24h: 1.0872, low24h: 1.0815, category: "major" },
-    { symbol: "GBP/USD", base: "GBP", quote: "USD", name: "British Pound / US Dollar", price: 1.2965, changePercent24Hr: 0.18, high24h: 1.2995, low24h: 1.2920, category: "major" },
-    { symbol: "USD/JPY", base: "USD", quote: "JPY", name: "US Dollar / Japanese Yen", price: 152.35, changePercent24Hr: -0.24, high24h: 153.10, low24h: 151.80, category: "major" },
-    { symbol: "USD/CHF", base: "USD", quote: "CHF", name: "US Dollar / Swiss Franc", price: 0.8645, changePercent24Hr: -0.09, high24h: 0.8675, low24h: 0.8620, category: "major" },
-    { symbol: "AUD/USD", base: "AUD", quote: "USD", name: "Australian Dollar / US Dollar", price: 0.6585, changePercent24Hr: 0.31, high24h: 0.6610, low24h: 0.6550, category: "major" },
-    { symbol: "USD/CAD", base: "USD", quote: "CAD", name: "US Dollar / Canadian Dollar", price: 1.3890, changePercent24Hr: -0.14, high24h: 1.3925, low24h: 1.3860, category: "major" },
-    { symbol: "XAU/USD", base: "XAU", quote: "USD", name: "Gold / US Dollar", price: 2742.5, changePercent24Hr: 0.42, high24h: 2755.0, low24h: 2728.0, category: "commodity" },
-  ]);
-
-  let _marketCache = null;
-  let _marketCacheTs = 0;
-  let _overviewCache = null;
-  let _overviewCacheTs = 0;
-
-  async function getMarketList() {
-    if (_marketCache && Date.now() - _marketCacheTs < 45000) {
-      return { ..._marketCache, cached: true };
-    }
-
-    if (typeof effectiveFetch === "function") {
-      try {
-        const cgRes = await effectiveFetch(
-          "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=100&page=1&sparkline=false&price_change_percentage=24h"
-        );
-        if (cgRes && cgRes.ok && typeof cgRes.json === "function") {
-          const raw = await cgRes.json();
-          if (Array.isArray(raw) && raw.length > 0) {
-            const coins = raw.map((c, idx) => ({
-              id: String(c.id || c.symbol || idx),
-              symbol: String(c.symbol || "").toUpperCase(),
-              name: String(c.name || c.symbol || ""),
-              rank: Number(c.market_cap_rank || idx + 1),
-              priceUsd: Number(c.current_price || 0),
-              changePercent24Hr: Number(c.price_change_percentage_24h || 0),
-              volumeUsd24Hr: Number(c.total_volume || 0),
-              marketCapUsd: Number(c.market_cap || 0),
-              high24h: Number(c.high_24h || c.current_price || 0),
-              low24h: Number(c.low_24h || c.current_price || 0),
-              image: c.image || null,
-            }));
-            const totalMcap = coins.reduce((acc, c) => acc + (c.marketCapUsd || 0), 0);
-            const totalVol = coins.reduce((acc, c) => acc + (c.volumeUsd24Hr || 0), 0);
-            const btcCoin = coins.find((c) => c.symbol === "BTC");
-            const btcDom = totalMcap > 0 && btcCoin ? Number(((btcCoin.marketCapUsd / totalMcap) * 100).toFixed(2)) : 54.2;
-            const payload = {
-              status: "success",
-              dataSource: "coingecko",
-              cached: false,
-              data: coins,
-              global: {
-                totalMarketCap: totalMcap,
-                totalVolume: totalVol,
-                btcDominance: btcDom,
-                source: "coingecko",
-              },
-            };
-            _marketCache = payload;
-            _marketCacheTs = Date.now();
-            return payload;
-          }
-        }
-      } catch {
-        // Fall through to deterministic fallback
-      }
-    }
-
-    return {
-      status: "success",
-      dataSource: "cache",
-      cached: true,
-      data: FALLBACK_COINS,
-      global: {
-        totalMarketCap: 2950000000000,
-        totalVolume: 96000000000,
-        btcDominance: 54.2,
-        source: "coingecko",
-      },
-    };
+  async function getMarketList(options = {}) {
+    return marketEngine.getMarketList(options);
   }
 
-  async function getMarketOverview() {
-    if (_overviewCache && Date.now() - _overviewCacheTs < 60000) {
-      return _overviewCache;
-    }
-    const mkt = await getMarketList();
-    const g = mkt.global || {};
-    const overview = {
-      status: "success",
-      totalMarketCap: Number(g.totalMarketCap || 2950000000000),
-      totalVolume: Number(g.totalVolume || 96000000000),
-      btcDominance: Number(g.btcDominance || 54.2),
-      ethDominance: 13.5,
-      fearGreedValue: 64,
-      fearGreedClassification: "Greed",
-      fearGreedSource: "alternative.me",
-      source: g.source || "coingecko",
-      timestamp: Date.now(),
-    };
-    _overviewCache = overview;
-    _overviewCacheTs = Date.now();
-    return overview;
+  async function getMarketOverview(options = {}) {
+    return marketEngine.getMarketOverview(options);
   }
 
-  async function getMarketPrices(symbolsInput = "") {
-    const mkt = await getMarketList();
-    const coins = Array.isArray(mkt.data) ? mkt.data : FALLBACK_COINS;
-    const requested = String(symbolsInput || "")
-      .split(",")
-      .map((s) => s.trim().toUpperCase())
-      .filter(Boolean);
-
-    const prices = {};
-    for (const c of coins) {
-      if (requested.length === 0 || requested.includes(c.symbol)) {
-        prices[c.symbol] = Number(c.priceUsd || 0);
-      }
-    }
-    return {
-      status: "success",
-      prices,
-      data: prices,
-    };
+  async function getMarketPrices(symbolsInput = "", options = {}) {
+    return marketEngine.getMarketPrices(symbolsInput, options);
   }
 
-  async function searchMarketCoins(rawQuery = "") {
-    const q = String(rawQuery || "").trim().toUpperCase();
-    const mkt = await getMarketList();
-    const coins = Array.isArray(mkt.data) ? mkt.data : FALLBACK_COINS;
-    const filtered = !q
-      ? coins.slice(0, 25)
-      : coins.filter(
-          (c) =>
-            String(c.symbol || "").toUpperCase().includes(q) ||
-            String(c.name || "").toUpperCase().includes(q)
-        );
-    return {
-      status: "success",
-      results: filtered.slice(0, 30),
-      data: filtered.slice(0, 30),
-    };
+  async function getSingleMarketPrice(rawSymbol, options = {}) {
+    return marketEngine.getSingleMarketPrice(rawSymbol, options);
   }
 
-  async function getForexPairs() {
-    return {
-      status: "success",
-      data: FALLBACK_FOREX,
-    };
+  async function searchMarketCoins(rawQuery = "", options = {}) {
+    return marketEngine.searchMarketCoins(rawQuery, options);
   }
 
-  /**
-   * GET /api/charts/resolve?symbol=...
-   * Resolves trading pair metadata via Cloudflare market service with deterministic fallback.
-   */
-  async function resolveChartSymbol(rawSymbol) {
-    const rawStr = rawSymbol === undefined || rawSymbol === null ? "BTC" : String(rawSymbol).trim();
-    if (!rawStr || rawStr.length > 20 || !/^[A-Za-z0-9/_-]+$/.test(rawStr)) {
-      return {
-        ok: false,
-        found: false,
-        status: 400,
-        symbol: null,
-        tv_symbol: null,
-        exchange: null,
-        code: "INVALID_SYMBOL",
-        message: "Invalid chart symbol",
-      };
-    }
+  async function getForexPairs(options = {}) {
+    return marketEngine.getForexPairs(options);
+  }
 
-    const cleanSymbol = rawStr.toUpperCase().replace(/[^A-Z0-9]/g, "");
-    if (!cleanSymbol || cleanSymbol.length > 20) {
-      return {
-        ok: false,
-        found: false,
-        status: 400,
-        symbol: null,
-        tv_symbol: null,
-        exchange: null,
-        code: "INVALID_SYMBOL",
-        message: "Invalid chart symbol",
-      };
-    }
+  async function resolveChartSymbol(rawSymbol, options = {}) {
+    return marketEngine.resolveChartSymbol(rawSymbol, options);
+  }
 
-    const UNSUPPORTED_STABLECOINS = new Set(["USDT", "USD", "USDC", "DAI", "BUSD", "TUSD", "FDUSD"]);
-    if (UNSUPPORTED_STABLECOINS.has(cleanSymbol)) {
-      return {
-        ok: false,
-        found: false,
-        status: 404,
-        symbol: cleanSymbol,
-        tv_symbol: null,
-        exchange: null,
-        code: "SYMBOL_NOT_FOUND",
-        message: "No chart available for stablecoin or fiat currency",
-      };
-    }
-
-    if (cleanSymbol !== "BTC" && cleanSymbol.endsWith("BTC") && cleanSymbol.length > 3) {
-      const tvSymbol = `BINANCE:${cleanSymbol}`;
-      return {
-        ok: true,
-        found: true,
-        status: "success",
-        symbol: cleanSymbol,
-        pair: cleanSymbol,
-        tv_symbol: tvSymbol,
-        tradingview_symbol: tvSymbol,
-        exchange: "BINANCE",
-        is_btc_pair: true,
-      };
-    }
-
-    const baseCoin = cleanSymbol.endsWith("USDT") && cleanSymbol.length > 4
-      ? cleanSymbol.slice(0, -4)
-      : cleanSymbol;
-    const pairSymbol = `${baseCoin}USDT`;
-    const tvSymbol = `BINANCE:${pairSymbol}`;
-
-    return {
-      ok: true,
-      found: true,
-      status: "success",
-      symbol: baseCoin,
-      pair: pairSymbol,
-      tv_symbol: tvSymbol,
-      tradingview_symbol: tvSymbol,
-      exchange: "BINANCE",
-    };
+  async function checkMarketRateLimit(bucket, actorKey, options = {}) {
+    return marketEngine.checkAndConsumeRateLimit(bucket, actorKey, options);
   }
 
   /**
@@ -1383,14 +1669,19 @@ export function createCloudflareBridge({
   return Object.freeze({
     callCloudflareS2s,
     getFarsiNews,
+    upsertNewsArticles,
+    readNewsMetaById,
+    formatNewsArticleRow,
     getAssistantLimits,
     forwardAssistantChat,
     getMarketList,
     getMarketOverview,
     getMarketPrices,
+    getSingleMarketPrice,
     searchMarketCoins,
     getForexPairs,
     resolveChartSymbol,
+    checkMarketRateLimit,
     getCalendarEvents,
   });
 }

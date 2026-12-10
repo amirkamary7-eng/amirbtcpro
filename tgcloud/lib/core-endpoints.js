@@ -6170,10 +6170,17 @@ export function createCoreEndpointHandlers({
     // ── 14. Cloudflare Hybrid Endpoints (News, AI Assistant, Charts, Calendar) ─
     async handleFarsiNews(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/farsi-news");
+      const nowMs = resolveCurrentMs(ctx);
+      const rawLimit = ctx.query.get("limit");
+      const rawPage = ctx.query.get("page");
+      const rawCategory = ctx.query.get("category") || "all";
       const result = await cloudflareBridge.getFarsiNews({
-        limit: Number(ctx.query.get("limit") || 20),
+        category: rawCategory,
+        page: rawPage !== null && rawPage !== "" ? Number(rawPage) : 1,
+        limit: rawLimit !== null && rawLimit !== "" ? Number(rawLimit) : 30,
+        nowMs,
       });
-      return ctx.json(result);
+      return ctx.json(result, 200, { "Cache-Control": "no-store" });
     },
 
     async handleGetNewsArticleDetail(ctx, articleIdOrUrl) {
@@ -6189,8 +6196,8 @@ export function createCoreEndpointHandlers({
       if (!row) {
         return ctx.json({ status: "error", code: "NEWS_NOT_FOUND", message: "News article not found" }, 404);
       }
+      const nowMs = resolveCurrentMs(ctx);
       if (ctx.user?.id) {
-        const nowMs = resolveCurrentMs(ctx);
         const nowSec = Math.floor(nowMs / 1000);
         const periodKey = `weekly:${getTehranWeekStart(getTehranDateString(nowMs))}`;
         await privilegedGateway.recordMissionActionEvidence({
@@ -6210,7 +6217,13 @@ export function createCoreEndpointHandlers({
           });
         }
       }
-      return ctx.json({ status: "success", article: row });
+      const { meta, error: metaError } = await cloudflareBridge.readNewsMetaById(row.id);
+      const formatted = cloudflareBridge.formatNewsArticleRow(row, meta, nowMs);
+      return ctx.json({
+        status: "success",
+        article: formatted,
+        ...(metaError ? { metadata_degraded: true } : {}),
+      });
     },
 
     async handleRecordNewsArticleView(ctx, articleIdOrUrl) {
@@ -6220,7 +6233,7 @@ export function createCoreEndpointHandlers({
         return ctx.json({ status: "error", code: "MISSING_NEWS_ID", message: "News article ID or URL is required" }, 400);
       }
       const row = await ctx.db.get(
-        `SELECT id, url, title FROM ${p}news_articles WHERE CAST(id AS TEXT) = :tid OR url = :tid LIMIT 1`,
+        `SELECT id, url, title, source, summary, provider FROM ${p}news_articles WHERE CAST(id AS TEXT) = :tid OR url = :tid LIMIT 1`,
         { ":tid": cleanTarget }
       );
       if (!row) {
@@ -6247,7 +6260,24 @@ export function createCoreEndpointHandlers({
           });
         }
       }
-      return ctx.json({ status: "success", id: String(row.id), url: row.url, viewed: true });
+      const { meta, error: metaError } = await cloudflareBridge.readNewsMetaById(row.id);
+      return ctx.json({
+        status: "success",
+        id: String(row.id),
+        url: row.url,
+        viewed: true,
+        image: meta?.image ?? null,
+        source_name: meta?.source_name ?? row.source ?? "CryptoNews",
+        ai_status:
+          meta?.ai_status === "ready" || meta?.ai_status === "pending"
+            ? meta.ai_status
+            : row.summary && row.provider
+              ? "ready"
+              : "pending",
+        importance_score: typeof meta?.importance_score === "number" ? meta.importance_score : null,
+        importance_tags: Array.isArray(meta?.importance_tags) ? meta.importance_tags : [],
+        ...(metaError ? { metadata_degraded: true } : {}),
+      });
     },
 
     async handleAssistantLimits(ctx) {
@@ -6309,14 +6339,23 @@ export function createCoreEndpointHandlers({
 
     async handleChartsResolve(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/charts/resolve");
-      const symbol = ctx.query.get("symbol") || "BTC";
-      const res = await cloudflareBridge.resolveChartSymbol(symbol);
-      if (!res || !res.ok || res.status === "error") {
-        return ctx.json(res || { status: "error", code: "CHART_RESOLVE_FAILED" }, res?.status || 400);
+      const nowMs = resolveCurrentMs(ctx);
+      const rawSymbol = ctx.query.has("symbol") ? ctx.query.get("symbol") : null;
+      const res = await cloudflareBridge.resolveChartSymbol(rawSymbol, { nowMs });
+      const httpStatus = Number.isInteger(res?.httpStatus)
+        ? res.httpStatus
+        : res?.status === "error"
+          ? 422
+          : 200;
+      const { httpStatus: _omitHttpStatus, ...payload } = res || {
+        status: "error",
+        code: "CHART_RESOLVE_FAILED",
+      };
+      if (httpStatus !== 200 || payload.status === "error") {
+        return ctx.json(payload, httpStatus, { "Cache-Control": "no-store" });
       }
-      const canonical = normalizeMarketTargetSymbol(symbol);
+      const canonical = normalizeMarketTargetSymbol(rawSymbol);
       if (ctx.user?.id && canonical) {
-        const nowMs = resolveCurrentMs(ctx);
         const nowSec = Math.floor(nowMs / 1000);
         const periodKey = `weekly:${getTehranWeekStart(getTehranDateString(nowMs))}`;
         await privilegedGateway.recordMissionActionEvidence({
@@ -6327,7 +6366,7 @@ export function createCoreEndpointHandlers({
           nowSec,
         });
       }
-      return ctx.json(res);
+      return ctx.json(payload, 200, { "Cache-Control": "no-store" });
     },
 
     async handleCalendarEvents(ctx) {
@@ -6579,31 +6618,117 @@ export function createCoreEndpointHandlers({
 
     async handleMarketList(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/market");
-      const res = await cloudflareBridge.getMarketList();
-      return ctx.json(res);
+      const nowMs = resolveCurrentMs(ctx);
+      const res = await cloudflareBridge.getMarketList({ nowMs });
+      const httpStatus = Number.isInteger(res?.httpStatus)
+        ? res.httpStatus
+        : res?.status === "error"
+          ? 503
+          : 200;
+      const { httpStatus: _omitHttpStatus, ...payload } = res || {
+        status: "error",
+        message: "All market data sources failed",
+      };
+      return ctx.json(payload, httpStatus, { "Cache-Control": "no-store" });
     },
 
     async handleMarketOverview(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/market/overview");
-      const res = await cloudflareBridge.getMarketOverview();
-      return ctx.json(res);
+      const nowMs = resolveCurrentMs(ctx);
+      const res = await cloudflareBridge.getMarketOverview({ nowMs });
+      const httpStatus = Number.isInteger(res?.httpStatus)
+        ? res.httpStatus
+        : res?.status === "error"
+          ? 503
+          : 200;
+      const { httpStatus: _omitHttpStatus, ...payload } = res || {
+        status: "error",
+        message: "Market overview unavailable",
+      };
+      return ctx.json(payload, httpStatus, { "Cache-Control": "no-store" });
     },
 
     async handleMarketPrices(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/market/prices");
+      // Defense-in-depth: Zone 3 enforces Telegram auth, verify trusted user identity here too
+      if (!ctx.user || !ctx.user.id) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "TELEGRAM_AUTH_REQUIRED",
+            message: "Valid Telegram authentication is required",
+          },
+          401,
+          { "Cache-Control": "no-store" }
+        );
+      }
+      const nowMs = resolveCurrentMs(ctx);
+      const rl = await cloudflareBridge.checkMarketRateLimit("market-prices", String(ctx.user.id), {
+        maxRequests: 60,
+        windowSec: 60,
+        nowMs,
+      });
+      if (!rl.allowed) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "RATE_LIMITED",
+            message: "Rate limited",
+            retry_after: rl.retryAfterSec,
+          },
+          429,
+          {
+            "Cache-Control": "no-store",
+            "Retry-After": String(rl.retryAfterSec || 1),
+          }
+        );
+      }
       const symbols = ctx.query.get("symbols") || "";
-      const res = await cloudflareBridge.getMarketPrices(symbols);
-      return ctx.json(res);
+      const res = await cloudflareBridge.getMarketPrices(symbols, { nowMs });
+      return ctx.json(res, 200, { "Cache-Control": "no-store" });
     },
 
     async handleMarketSinglePrice(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/market/price");
-      const symbol = String(ctx.query.get("symbol") || "BTC").trim().toUpperCase();
-      const res = await cloudflareBridge.getMarketPrices(symbol);
-      const price = res?.prices?.[symbol] ?? null;
-      const canonical = normalizeMarketTargetSymbol(symbol);
-      if (ctx.user?.id && canonical && res && res.status !== "error" && price !== null) {
-        const nowMs = resolveCurrentMs(ctx);
+      const nowMs = resolveCurrentMs(ctx);
+      if (ctx.user?.id) {
+        const rl = await cloudflareBridge.checkMarketRateLimit("market-price", String(ctx.user.id), {
+          maxRequests: 30,
+          windowSec: 60,
+          nowMs,
+        });
+        if (!rl.allowed) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "RATE_LIMITED",
+              message: "Rate limited",
+              retry_after: rl.retryAfterSec,
+            },
+            429,
+            {
+              "Cache-Control": "no-store",
+              "Retry-After": String(rl.retryAfterSec || 1),
+            }
+          );
+        }
+      }
+      const rawSymbol = ctx.query.has("symbol") ? ctx.query.get("symbol") : "";
+      const res = await cloudflareBridge.getSingleMarketPrice(rawSymbol, { nowMs });
+      const httpStatus = Number.isInteger(res?.httpStatus)
+        ? res.httpStatus
+        : res?.status === "error"
+          ? 404
+          : 200;
+      const { httpStatus: _omitHttpStatus, ...payload } = res || {
+        status: "error",
+        message: "Price not available",
+      };
+      if (httpStatus !== 200 || payload.status === "error") {
+        return ctx.json(payload, httpStatus, { "Cache-Control": "no-store" });
+      }
+      const canonical = normalizeMarketTargetSymbol(payload.symbol);
+      if (ctx.user?.id && canonical && typeof payload.price === "number" && payload.price > 0) {
         const nowSec = Math.floor(nowMs / 1000);
         const periodKey = `weekly:${getTehranWeekStart(getTehranDateString(nowMs))}`;
         await privilegedGateway.recordMissionActionEvidence({
@@ -6614,25 +6739,22 @@ export function createCoreEndpointHandlers({
           nowSec,
         });
       }
-      return ctx.json({
-        status: "success",
-        symbol,
-        price,
-        priceUsd: price,
-      });
+      return ctx.json(payload, 200, { "Cache-Control": "no-store" });
     },
 
     async handleMarketSearch(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/market/search");
+      const nowMs = resolveCurrentMs(ctx);
       const q = ctx.query.get("q") || ctx.query.get("query") || "";
-      const res = await cloudflareBridge.searchMarketCoins(q);
-      return ctx.json(res);
+      const res = await cloudflareBridge.searchMarketCoins(q, { nowMs });
+      return ctx.json(res, 200, { "Cache-Control": "no-store" });
     },
 
     async handleForexList(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "GET /api/forex");
-      const res = await cloudflareBridge.getForexPairs();
-      return ctx.json(res);
+      const nowMs = resolveCurrentMs(ctx);
+      const res = await cloudflareBridge.getForexPairs({ nowMs });
+      return ctx.json(res, 200, { "Cache-Control": "no-store" });
     },
 
     async handleSessionHeartbeat(ctx) {
@@ -9022,38 +9144,15 @@ export function createCoreEndpointHandlers({
     async handleS2sNewsIngest(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/internal/s2s/news/ingest");
       const articles = Array.isArray(ctx.body?.articles) ? ctx.body.articles : [];
-      let ingested = 0;
+      const nowMs = resolveCurrentMs(ctx);
+      const upsertRes = await cloudflareBridge.upsertNewsArticles(articles, { nowMs });
 
-      for (const art of articles) {
-        if (!art.url || !art.title) continue;
-        await ctx.db.run(
-          `INSERT INTO ${p}news_articles (url, title, title_en, source, category, summary, sentiment, impact, impact_reason, coins, provider, pub_date, analyzed_at)
-           VALUES (:url, :title, :ten, :src, :cat, :sum, :sent, :imp, :impr, :coins, :prov, :pub, unixepoch())
-           ON CONFLICT(url) DO UPDATE SET
-             title = excluded.title,
-             summary = excluded.summary,
-             sentiment = excluded.sentiment,
-             impact = excluded.impact,
-             analyzed_at = unixepoch()`,
-          {
-            ":url": String(art.url),
-            ":title": String(art.title),
-            ":ten": art.title_en || null,
-            ":src": art.source || "CloudflareAI",
-            ":cat": art.category || "market",
-            ":sum": art.summary || art.title,
-            ":sent": art.sentiment || "neutral",
-            ":imp": art.impact || "medium",
-            ":impr": art.impact_reason || null,
-            ":coins": JSON.stringify(art.coins || []),
-            ":prov": art.provider || "cloudflare-news-ai",
-            ":pub": art.pub_date || new Date().toISOString(),
-          }
-        );
-        ingested++;
-      }
-
-      return ctx.json({ status: "success", ingested });
+      return ctx.json({
+        status: "success",
+        ingested: upsertRes.upserted,
+        article_ids: upsertRes.articleIds,
+        ...(upsertRes.metaErrors > 0 ? { meta_errors: upsertRes.metaErrors } : {}),
+      });
     },
   });
 }

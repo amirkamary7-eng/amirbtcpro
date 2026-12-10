@@ -807,7 +807,7 @@ describe("P3-H.5 Security Remediation — Phase 1 Suite", () => {
     const privGw = securityBoundary.createPrivilegedGateway(db);
     const pubDb = privGw.getPublicDb();
 
-    // Direct bridge tests (offline fallback + live fetch)
+    // Direct bridge tests — offline without cache must fail closed (no fake data)
     const bridgeOffline = cfBridge.createCloudflareBridge({
       privilegedGateway: privGw,
       publicDb: pubDb,
@@ -815,49 +815,109 @@ describe("P3-H.5 Security Remediation — Phase 1 Suite", () => {
         throw new Error("OFFLINE");
       },
     });
-    const btc = await bridgeOffline.resolveChartSymbol("BTC");
-    assert.equal(btc.ok, true);
-    assert.equal(btc.found, true);
-    assert.equal(btc.tv_symbol, "BINANCE:BTCUSDT");
-    assert.equal(btc.tradingview_symbol, "BINANCE:BTCUSDT");
-
-    const ethBtc = await bridgeOffline.resolveChartSymbol("ETHBTC");
-    assert.equal(ethBtc.ok, true);
-    assert.equal(ethBtc.found, true);
-    assert.equal(ethBtc.is_btc_pair, true);
-    assert.equal(ethBtc.tv_symbol, "BINANCE:ETHBTC");
+    const btcOffline = await bridgeOffline.resolveChartSymbol("BTC");
+    assert.equal(btcOffline.status, "success");
+    assert.equal(btcOffline.found, false);
+    assert.equal(btcOffline.transient, true);
+    assert.equal(btcOffline.tv_symbol, null);
 
     const usdt = await bridgeOffline.resolveChartSymbol("USDT");
-    assert.equal(usdt.ok, false);
+    assert.equal(usdt.status, "success");
     assert.equal(usdt.found, false);
-    assert.equal(usdt.status, 404);
+    assert.equal(usdt.httpStatus ?? 200, 200);
     assert.equal(usdt.tv_symbol, null);
 
     const badSym = await bridgeOffline.resolveChartSymbol("BTC$!");
-    assert.equal(badSym.ok, false);
     assert.equal(badSym.found, false);
-    assert.equal(badSym.status, 400);
+    assert.equal(badSym.httpStatus, 422);
     assert.equal(badSym.tv_symbol, null);
 
     const ovOffline = await bridgeOffline.getMarketOverview();
-    assert.equal(ovOffline.status, "success");
-    assert.ok(typeof ovOffline.totalMarketCap === "number" && ovOffline.totalMarketCap > 0);
-    assert.ok(typeof ovOffline.fearGreedValue === "number");
-    assert.ok(typeof ovOffline.fearGreedClassification === "string");
-    assert.ok(typeof ovOffline.ethDominance === "number");
-    assert.ok(typeof ovOffline.timestamp === "number");
+    assert.equal(ovOffline.status, "error");
+    assert.equal(ovOffline.httpStatus, 503);
 
-    const ovOffline2 = await bridgeOffline.getMarketOverview();
-    assert.equal(ovOffline2.status, "success");
-    assert.equal(ovOffline2.totalMarketCap, ovOffline.totalMarketCap);
-    assert.equal(ovOffline2.btcDominance, ovOffline.btcDominance);
-    assert.equal(ovOffline2.ethDominance, ovOffline.ethDominance);
-    assert.equal(ovOffline2.fearGreedValue, ovOffline.fearGreedValue);
-    assert.equal(ovOffline2.fearGreedClassification, ovOffline.fearGreedClassification);
+    // Direct bridge tests — valid mocked network responses (TradingView Scanner + CoinGecko Global + Alternative.me F&G)
+    const onlineFetch = async (url, init) => {
+      const u = String(url || "");
+      if (u.includes("scanner.tradingview.com/crypto/scan")) {
+        const body = JSON.parse(String(init?.body || "{}"));
+        const tickers = Array.isArray(body?.symbols?.tickers) ? body.symbols.tickers : [];
+        const data = [];
+        if (tickers.includes("BINANCE:BTCUSDT")) data.push({ s: "BINANCE:BTCUSDT", d: [92500] });
+        if (tickers.includes("BYBIT:ETHUSDT")) data.push({ s: "BYBIT:ETHUSDT", d: [3420] });
+        return { ok: true, status: 200, async json() { return { data }; } };
+      }
+      if (u.includes("api.coingecko.com/api/v3/global")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              data: {
+                total_market_cap: { usd: 3150000000000 },
+                total_volume: { usd: 142000000000 },
+                market_cap_percentage: { btc: 56.1, eth: 12.4 },
+                market_cap_change_percentage_24h_usd: 1.35,
+                active_cryptocurrencies: 14000,
+              },
+            };
+          },
+        };
+      }
+      if (u.includes("api.alternative.me/fng")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { data: [{ value: "62", value_classification: "Greed" }] };
+          },
+        };
+      }
+      return { ok: false, status: 503, async json() { return {}; } };
+    };
+
+    const bridgeOnline = cfBridge.createCloudflareBridge({
+      privilegedGateway: privGw,
+      publicDb: pubDb,
+      fetchImpl: onlineFetch,
+    });
+
+    const btc = await bridgeOnline.resolveChartSymbol("BTC");
+    assert.equal(btc.status, "success");
+    assert.equal(btc.found, true);
+    assert.equal(btc.tv_symbol, "BINANCE:BTCUSDT");
+    assert.equal(btc.exchange, "binance");
+
+    const eth = await bridgeOnline.resolveChartSymbol("ETH");
+    assert.equal(eth.status, "success");
+    assert.equal(eth.found, true);
+    assert.equal(eth.tv_symbol, "BYBIT:ETHUSDT");
+    assert.equal(eth.exchange, "bybit");
+
+    const ovLive = await bridgeOnline.getMarketOverview();
+    assert.equal(ovLive.status, "success");
+    assert.ok(typeof ovLive.totalMarketCap === "number" && ovLive.totalMarketCap > 0);
+    assert.equal(ovLive.fearGreedValue, 62);
+    assert.equal(ovLive.fearGreedClassification, "Greed");
+    assert.ok(typeof ovLive.ethDominance === "number");
+    assert.ok(typeof ovLive.timestamp === "number");
+
+    // Second overview call must be served consistently from persistent SQLite cache even offline
+    const ovCached = await bridgeOffline.getMarketOverview();
+    assert.equal(ovCached.status, "success");
+    assert.equal(ovCached.totalMarketCap, ovLive.totalMarketCap);
+    assert.equal(ovCached.btcDominance, ovLive.btcDominance);
+    assert.equal(ovCached.ethDominance, ovLive.ethDominance);
+    assert.equal(ovCached.fearGreedValue, ovLive.fearGreedValue);
+    assert.equal(ovCached.fearGreedClassification, ovLive.fearGreedClassification);
 
     // Router integration for /api/charts/resolve HTTP status codes
     const nowSec = 1700000100;
-    const app = routerMod.createTelegramServerlessApp({ rawDb: db, nowMs: () => nowSec * 1000 });
+    const app = routerMod.createTelegramServerlessApp({
+      rawDb: db,
+      nowMs: () => nowSec * 1000,
+      fetchImpl: onlineFetch,
+    });
     const initData = await securityBoundary.signTelegramWebAppInitData(
       { id: 7001, first_name: "ChartUser" },
       botToken,
@@ -878,15 +938,17 @@ describe("P3-H.5 Security Remediation — Phase 1 Suite", () => {
       url: "/api/charts/resolve?symbol=USDT",
       headers: { "x-telegram-init-data": initData },
     });
-    assert.equal(rUsdt.status, 404);
-    assert.equal((await rUsdt.json()).found, false);
+    assert.equal(rUsdt.status, 200);
+    const rUsdtJson = await rUsdt.json();
+    assert.equal(rUsdtJson.found, false);
+    assert.equal(rUsdtJson.tv_symbol, null);
 
     const rInvalid = await app.handleRequest({
       method: "GET",
       url: "/api/charts/resolve?symbol=BTC$!",
       headers: { "x-telegram-init-data": initData },
     });
-    assert.equal(rInvalid.status, 400);
+    assert.equal(rInvalid.status, 422);
     assert.equal((await rInvalid.json()).found, false);
 
     // Static V8 safety audit across all modified tgcloud/ modules
@@ -897,6 +959,7 @@ describe("P3-H.5 Security Remediation — Phase 1 Suite", () => {
       "tgcloud/lib/core-endpoints.js",
       "tgcloud/lib/bot-dispatcher.js",
       "tgcloud/lib/cloudflare-bridge.js",
+      "tgcloud/lib/market-data-engine.js",
       "tgcloud/endpoints/ledger_snapshot.js",
       "tgcloud/endpoints/bootstrap.js",
       "tgcloud/endpoints/rpc.js",

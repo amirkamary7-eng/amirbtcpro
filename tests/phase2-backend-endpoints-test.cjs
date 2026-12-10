@@ -39,6 +39,7 @@ function loadSources() {
     "security-boundary.js",
     "staging-config.js",
     "sql-adapter.js",
+    "market-data-engine.js",
     "cloudflare-bridge.js",
     "core-endpoints.js",
     "admin-core.js",

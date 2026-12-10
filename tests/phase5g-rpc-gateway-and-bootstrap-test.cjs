@@ -146,11 +146,70 @@ function createSqliteSdkAdapter(sqliteDb) {
 }
 
 describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap & Transport Suite", () => {
-  it("1. Valid RPC calls to GET /api/health, GET /api/system/status, GET /api/market, GET /api/market/overview, and GET /api/forex succeed without auth", async () => {
+  it("1. Valid RPC calls to GET /api/health, GET /api/system/status, GET /api/market, GET /api/market/overview, and GET /api/forex succeed without auth (and fail closed with 503 when providers are down with empty cache)", async () => {
     const sqlite = new DatabaseSync(":memory:");
     const rawDb = createSqliteSdkAdapter(sqlite);
     globalThis.__TEST_SDK_DB__ = rawDb;
-    globalThis.__TEST_SDK_FETCH__ = async () => ({ ok: false, status: 503 });
+
+    const jsonRes = (body, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      async json() {
+        return body;
+      },
+      async text() {
+        return JSON.stringify(body);
+      },
+    });
+
+    globalThis.__TEST_SDK_FETCH__ = async (url) => {
+      const u = String(url || "");
+      if (u.includes("api.coingecko.com/api/v3/coins/markets")) {
+        return jsonRes([
+          { id: "bitcoin", symbol: "btc", name: "Bitcoin", current_price: 92500, market_cap: 1830000000000, total_volume: 42000000000, price_change_percentage_24h: 2.4, circulating_supply: 19800000, market_cap_rank: 1, image: "https://assets.example/btc.png" },
+          { id: "ethereum", symbol: "eth", name: "Ethereum", current_price: 3420, market_cap: 411000000000, total_volume: 19000000000, price_change_percentage_24h: 1.8, circulating_supply: 120000000, market_cap_rank: 2, image: "https://assets.example/eth.png" },
+          { id: "solana", symbol: "sol", name: "Solana", current_price: 215, market_cap: 102000000000, total_volume: 6500000000, price_change_percentage_24h: 4.1, circulating_supply: 474000000, market_cap_rank: 3, image: "https://assets.example/sol.png" },
+          { id: "binancecoin", symbol: "bnb", name: "BNB", current_price: 680, market_cap: 98000000000, total_volume: 2100000000, price_change_percentage_24h: 0.9, circulating_supply: 144000000, market_cap_rank: 4, image: "https://assets.example/bnb.png" },
+          { id: "ripple", symbol: "xrp", name: "XRP", current_price: 2.35, market_cap: 135000000000, total_volume: 7400000000, price_change_percentage_24h: -0.6, circulating_supply: 57400000000, market_cap_rank: 5, image: "https://assets.example/xrp.png" },
+        ]);
+      }
+      if (u.includes("api.coingecko.com/api/v3/global")) {
+        return jsonRes({
+          data: {
+            total_market_cap: { usd: 3280000000000 },
+            total_volume: { usd: 148000000000 },
+            market_cap_percentage: { btc: 55.8, eth: 12.6 },
+            market_cap_change_percentage_24h_usd: 1.92,
+            active_cryptocurrencies: 14200,
+          },
+        });
+      }
+      if (u.includes("api.alternative.me/fng")) {
+        return jsonRes({ data: [{ value: "66", value_classification: "Greed" }] });
+      }
+      if (u.includes("api.frankfurter.app/latest")) {
+        return jsonRes({
+          base: "USD",
+          rates: { EUR: 0.92, GBP: 0.79, JPY: 152.4, CHF: 0.88, CAD: 1.39, AUD: 1.53, NZD: 1.68 },
+        });
+      }
+      if (u.includes("api.frankfurter.app/")) {
+        return jsonRes({
+          base: "USD",
+          rates: {
+            "2026-12-01": { EUR: 0.915, GBP: 0.788, JPY: 151.8, CHF: 0.878, CAD: 1.385, AUD: 1.525, NZD: 1.675 },
+          },
+        });
+      }
+      if (u.includes("query1.finance.yahoo.com/v8/finance/chart/")) {
+        return jsonRes({
+          chart: {
+            result: [{ meta: { regularMarketPrice: 2650.5, chartPreviousClose: 2635.0 } }],
+          },
+        });
+      }
+      return jsonRes({ error: "not_mocked" }, 503);
+    };
 
     const { migrateUp } = await import("../tgcloud/lib/migration-runner.js");
     await migrateUp(rawDb);
@@ -181,11 +240,33 @@ describe("Phase 5G — Telegram Serverless RPC Gateway, Trusted Auth, Bootstrap 
     assert.strictEqual(ovRes.status, 200);
     assert.strictEqual(ovRes.body.status, "success");
     assert.ok(ovRes.body.totalMarketCap > 0);
+    assert.strictEqual(ovRes.body.fearGreedValue, 66);
 
     const fxRes = await rpcHandler({ method: "GET", path: "/api/forex" }, {});
     assert.strictEqual(fxRes.status, 200);
     assert.strictEqual(fxRes.body.status, "success");
-    assert.ok(Array.isArray(fxRes.body.data) && fxRes.body.data.length >= 5);
+    assert.strictEqual(fxRes.body.data.length, 29);
+
+    // Explicit no-cache 503 check when all upstream providers fail
+    const offlineSqlite = new DatabaseSync(":memory:");
+    const offlineRawDb = createSqliteSdkAdapter(offlineSqlite);
+    await migrateUp(offlineRawDb);
+    globalThis.__TEST_SDK_DB__ = offlineRawDb;
+    globalThis.__TEST_SDK_FETCH__ = async () => ({ ok: false, status: 503 });
+    const offlineRpc = createRpcEndpointHandler({ rawDb: offlineRawDb });
+
+    const offlineMkt = await offlineRpc({ method: "GET", path: "/api/market" }, {});
+    assert.strictEqual(offlineMkt.status, 503);
+    assert.strictEqual(offlineMkt.body.status, "error");
+
+    const offlineOv = await offlineRpc({ method: "GET", path: "/api/market/overview" }, {});
+    assert.strictEqual(offlineOv.status, 503);
+    assert.strictEqual(offlineOv.body.status, "error");
+
+    const offlineFx = await offlineRpc({ method: "GET", path: "/api/forex" }, {});
+    assert.strictEqual(offlineFx.status, 200);
+    assert.strictEqual(offlineFx.body.data.length, 29);
+    assert.ok(offlineFx.body.data.every((p) => p.price === 0 && p.change === 0));
   });
 
   it("2 & 3. Valid RPC calls to POST /api/users/bootstrap and GET /api/users/me return complete app.js bootstrap contract", async () => {
