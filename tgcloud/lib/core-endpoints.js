@@ -422,6 +422,90 @@ function mapPlatformNotificationRow(r) {
   };
 }
 
+function serializePriceAlertRow(r) {
+  if (!r || typeof r !== "object") return null;
+  return {
+    id: String(r.id),
+    user_id: String(r.user_id),
+    symbol: String(r.symbol || "").toUpperCase(),
+    price: Number(r.price),
+    direction: String(r.direction || "above").toLowerCase(),
+    status: String(r.status || "active"),
+    created_at: formatEpochIso(r.created_at),
+    triggered_at: formatEpochIso(r.triggered_at),
+  };
+}
+
+function randomHexBytes(byteCount = 8) {
+  const len = Math.max(1, Math.min(32, Math.floor(Number(byteCount) || 8)));
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(len);
+    crypto.getRandomValues(bytes);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+  let hex = "";
+  while (hex.length < len * 2) {
+    hex += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0");
+  }
+  return hex.slice(0, len * 2);
+}
+
+function generateServerAlertId(nowMs) {
+  const ts = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
+  return `alt_${ts}_${randomHexBytes(6)}`;
+}
+
+function buildServerAlertDebitRefId(uid, symbol, price, direction, nowMs) {
+  const specInput = `${symbol}:${price}:${direction}`;
+  let fnv64 = 0xcbf29ce484222325n;
+  for (let i = 0; i < specInput.length; i++) {
+    fnv64 ^= BigInt(specInput.charCodeAt(i));
+    fnv64 = (fnv64 * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  const specDigest = fnv64.toString(16).padStart(16, "0");
+  const ts = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Math.floor(Number(nowMs)) : Date.now();
+  return `alert_${String(uid)}_${specDigest}_${ts}_${randomHexBytes(8)}`;
+}
+
+const ALERT_NON_CRYPTO_UNITS = Object.freeze({
+  XAU: "USD",
+  XAUUSD: "USD",
+  XAGUSD: "USD",
+  USOIL: "USD",
+  UKOIL: "USD",
+  EURUSD: "USD",
+  GBPUSD: "USD",
+  USDJPY: "JPY",
+  USDCHF: "CHF",
+  AUDUSD: "USD",
+  USDCAD: "CAD",
+  NZDUSD: "USD",
+  EURGBP: "GBP",
+  EURJPY: "JPY",
+  GBPJPY: "JPY",
+  SPX: "USD",
+  NDX: "USD",
+  DJI: "USD",
+  DXY: "USD",
+});
+
+function resolveAlertUnitLabel(symbol) {
+  const s = String(symbol || "").trim().toUpperCase();
+  return ALERT_NON_CRYPTO_UNITS[s] || "USDT";
+}
+
+function formatAlertDisplayPrice(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return String(val ?? "");
+  return num >= 1
+    ? num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : num.toFixed(6);
+}
+
 const ALLOWED_USER_ALERT_QUOTA_TYPES = Object.freeze(
   new Set(["price_alert", "price_target", "calendar_alert", "breaking_news"])
 );
@@ -3070,12 +3154,13 @@ export function createCoreEndpointHandlers({
         `SELECT id, user_id, symbol, price, direction, status, created_at, triggered_at
          FROM ${p}price_alerts
          WHERE user_id = :uid
+           AND status = 'active'
          ORDER BY created_at DESC, id DESC`,
         { ":uid": uid }
       );
       return ctx.json({
         status: "success",
-        alerts: rows || [],
+        alerts: (rows || []).map(serializePriceAlertRow).filter(Boolean),
       });
     },
 
@@ -3189,12 +3274,67 @@ export function createCoreEndpointHandlers({
     async handleCreateAlert(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/alerts");
       const uid = String(ctx.user.id);
-      const symbol = String(ctx.body?.symbol || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-      const price = Number(ctx.body?.price);
-      const direction = String(ctx.body?.direction || "above").toLowerCase();
 
-      if (!symbol || !Number.isFinite(price) || price <= 0 || !["above", "below"].includes(direction)) {
-        return ctx.json({ status: "error", code: "VALIDATION_ERROR", message: "Invalid alert parameters" }, 400);
+      const body = ctx.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return ctx.json(
+          { status: "error", code: "VALIDATION_ERROR", message: "Input should be a valid object" },
+          422
+        );
+      }
+
+      const rawSymbol = typeof body.symbol === "string" ? body.symbol.trim().toUpperCase() : "";
+      if (!rawSymbol || rawSymbol.length > 20 || !/^[A-Z0-9]{2,20}$/.test(rawSymbol)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "VALIDATION_ERROR",
+            message: "Invalid symbol. Must be 2-20 alphanumeric characters (A-Z, 0-9).",
+          },
+          422
+        );
+      }
+
+      if (
+        (typeof body.price !== "number" && typeof body.price !== "string") ||
+        (typeof body.price === "string" && body.price.trim() === "")
+      ) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "VALIDATION_ERROR",
+            message: "Invalid price. Must be a positive number between 0 and 1 trillion.",
+          },
+          422
+        );
+      }
+      const price = Number(body.price);
+      if (!Number.isFinite(price) || price <= 0 || price > 1e12) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "VALIDATION_ERROR",
+            message: "Invalid price. Must be a positive number between 0 and 1 trillion.",
+          },
+          422
+        );
+      }
+
+      let direction = "above";
+      if (body.direction !== undefined && body.direction !== null) {
+        if (typeof body.direction !== "string") {
+          return ctx.json(
+            { status: "error", code: "VALIDATION_ERROR", message: 'Invalid direction. Must be "above" or "below".' },
+            422
+          );
+        }
+        direction = body.direction.trim().toLowerCase();
+        if (direction !== "above" && direction !== "below") {
+          return ctx.json(
+            { status: "error", code: "VALIDATION_ERROR", message: 'Invalid direction. Must be "above" or "below".' },
+            422
+          );
+        }
       }
 
       const nowMs = resolveCurrentMs(ctx);
@@ -3224,7 +3364,6 @@ export function createCoreEndpointHandlers({
            AND quota_date = :dt`,
         { ":uid": uid, ":dt": todayStr }
       );
-      const usedToday = (quotaRows || []).reduce((acc, r) => acc + Math.max(0, Number(r?.used_count || 0)), 0);
       const targetQuotaAlertType =
         (quotaRows || []).find((r) => r.alert_type === "price_alert")?.alert_type ||
         (quotaRows || [])[0]?.alert_type ||
@@ -3238,12 +3377,74 @@ export function createCoreEndpointHandlers({
           : 10;
       const effectivePremiumLimit =
         Number.isFinite(rawPremiumLimit) && rawPremiumLimit > 0 ? rawPremiumLimit : baseFreeLimit;
-      const freeLimit = isPremium ? effectivePremiumLimit : baseFreeLimit;
-      const extraCost = Number(cfg?.cost_per_extra ?? 5);
+      const freeLimit = Math.max(0, isPremium ? effectivePremiumLimit : baseFreeLimit);
+      const extraCost = Math.max(0, Number(cfg?.cost_per_extra ?? 5));
+
+      // Step 1: Atomic Free-Slot Claim (M5-A race-condition fix + legacy price_target compatibility)
+      let claimedFree = false;
+      if (freeLimit > 0) {
+        const claimRes = await ctx.db.run(
+          `INSERT INTO ${p}alert_quota (user_id, alert_type, used_count, quota_date, created_at, updated_at)
+           SELECT :uid, :atype, 1, :dt, :nowSec, :nowSec
+           FROM (SELECT 1)
+           WHERE COALESCE((
+             SELECT SUM(used_count) FROM ${p}alert_quota
+             WHERE user_id = :uid AND alert_type IN ('price_alert', 'price_target') AND quota_date = :dt
+           ), 0) < :freeLimit
+             AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+           ON CONFLICT(user_id, alert_type, quota_date) DO UPDATE SET
+             used_count = ${p}alert_quota.used_count + 1,
+             updated_at = :nowSec
+           WHERE COALESCE((
+             SELECT SUM(used_count) FROM ${p}alert_quota
+             WHERE user_id = :uid AND alert_type IN ('price_alert', 'price_target') AND quota_date = :dt
+           ), 0) < :freeLimit
+             AND ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":uid": uid, ":atype": targetQuotaAlertType, ":dt": todayStr, ":freeLimit": freeLimit, ":nowSec": nowSec }
+        );
+        claimedFree = Number(claimRes?.rowsAffected ?? claimRes?.changes ?? 0) > 0;
+      }
+
+      if (!claimedFree) {
+        const fenceRow = await ctx.db.get(
+          `SELECT 1 AS ok FROM (SELECT 1) WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":uid": uid, ":nowSec": nowSec }
+        );
+        if (!fenceRow) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "PRICE_ALERT_CREATE_FENCED",
+              message: "Alert creation blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+      }
+
+      async function releaseClaimedFreeSlot() {
+        await ctx.db
+          .run(
+            `UPDATE ${p}alert_quota
+             SET used_count = used_count - 1, updated_at = :nowSec
+             WHERE user_id = :uid
+               AND alert_type = :atype
+               AND quota_date = :dt
+               AND used_count > 0`,
+            { ":uid": uid, ":atype": targetQuotaAlertType, ":dt": todayStr, ":nowSec": nowSec }
+          )
+          .catch(() => {});
+      }
+
+      // Server-only identifiers (never trust ctx.body.id or ctx.body.ref_id)
+      const alertId = generateServerAlertId(nowMs);
+      const alertRefId = buildServerAlertDebitRefId(uid, rawSymbol, price, direction, nowMs);
 
       let chargedTx = null;
-      if (usedToday >= freeLimit && extraCost > 0) {
-        const clientRef = ctx.body?.ref_id || `alert_fee:${uid}:${todayStr}:${usedToday + 1}:${symbol}:${price}`;
+      let debitedAmount = 0;
+
+      // Step 2: Paid Debit Path BEFORE price_alerts mutation (M5-B exact amount capture)
+      if (!claimedFree && extraCost > 0) {
         try {
           const debitRes = await debitTokens(
             ctx.db,
@@ -3251,61 +3452,165 @@ export function createCoreEndpointHandlers({
               userId: uid,
               amount: extraCost,
               txType: "alert_fee",
-              refId: clientRef,
-              description: `Extra price alert fee for ${symbol} @ ${price}`,
+              refId: alertRefId,
+              description: `Extra price alert: ${rawSymbol} ${direction} ${price}`,
               source: "alert_economy",
+              metadata: { symbol: rawSymbol, price, direction },
               nowSec,
             },
-            { prefix: p, nowSec }
+            { prefix: p, requireActiveUser: true, nowSec }
           );
+          if (!debitRes?.ok || !debitRes?.transaction?.id) {
+            return ctx.json(
+              {
+                status: "error",
+                code: "INSUFFICIENT_BALANCE",
+                message: debitRes?.error === "INSUFFICIENT_BALANCE" ? "Insufficient AB balance for extra alert" : "Payment failed",
+                required_tokens: extraCost,
+                balance: Number(debitRes?.balance ?? 0),
+              },
+              402
+            );
+          }
           chargedTx = debitRes.transaction;
+          debitedAmount = Math.abs(Number(chargedTx.amount || extraCost));
         } catch (err) {
-          if (String(err?.message || "").includes("INSUFFICIENT_BALANCE")) {
+          const errMsg = String(err?.message || "");
+          if (errMsg.includes("INSUFFICIENT_BALANCE")) {
             return ctx.json({ status: "error", code: "INSUFFICIENT_BALANCE", message: "Insufficient AB balance for extra alert" }, 402);
+          }
+          if (errMsg.includes("LEDGER_MAINTENANCE_LOCKED")) {
+            return ctx.json(
+              {
+                status: "error",
+                code: "PRICE_ALERT_CREATE_FENCED",
+                message: "Alert creation blocked by active maintenance or account deletion",
+              },
+              503
+            );
           }
           throw err;
         }
       }
-      let insertedAlert = null;
-      const alertId = String(ctx.body?.id || `alt_${Date.now()}_${Math.floor(Math.random() * 10000)}`);
-      try {
-        const ins = await ctx.db.run(
-          `INSERT INTO ${p}price_alerts (id, user_id, symbol, price, direction, status)
-           SELECT :id, :uid, :sym, :pr, :dir, 'active'
-           FROM (SELECT 1)
-           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
-          { ":id": alertId, ":uid": uid, ":sym": symbol, ":pr": price, ":dir": direction, ":nowSec": nowSec }
-        );
-        if (Number(ins?.rowsAffected ?? ins?.changes ?? 0) === 0) {
-          throw new Error("PRICE_ALERT_CREATE_FENCED: Alert creation blocked by active maintenance or account deletion");
-        }
-        await ctx.db.run(
-          `INSERT INTO ${p}alert_quota (user_id, alert_type, used_count, quota_date)
-           SELECT :uid, :atype, 1, :dt
-           FROM (SELECT 1)
-           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
-           ON CONFLICT(user_id, alert_type, quota_date) DO UPDATE SET
-             used_count = ${p}alert_quota.used_count + 1,
-             updated_at = unixepoch()
-           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
-          { ":uid": uid, ":atype": targetQuotaAlertType, ":dt": todayStr, ":nowSec": nowSec }
-        );
-        insertedAlert = await ctx.db.get(
-          `SELECT id, user_id, symbol, price, direction, status, created_at FROM ${p}price_alerts WHERE id = :id`,
-          { ":id": alertId }
-        );
-      } catch (err) {
-        if (chargedTx?.id) {
+
+      async function refundOrPersistPending(reasonCode, reasonDesc) {
+        if (!chargedTx?.id || debitedAmount <= 0) return { refunded: false, pendingSaved: false };
+        const refundRefId = `${alertRefId}_refund`;
+        try {
           await refundTransaction(
             ctx.db,
             {
               originalTxId: chargedTx.id,
               userId: uid,
-              reason: "Auto-refund on failed price_alerts insert",
+              reason: reasonDesc,
+              refId: refundRefId,
+              source: "alert",
+              metadata: {
+                reason: reasonCode,
+                symbol: rawSymbol,
+                price,
+                direction,
+                debited_amount: debitedAmount,
+              },
               nowSec,
             },
             { prefix: p, nowSec }
           );
+          return { refunded: true, pendingSaved: false };
+        } catch {
+          await persistFailedRefundRecord(ctx.db, {
+            userId: uid,
+            amount: debitedAmount,
+            refundRefId,
+            originalRefId: alertRefId,
+            source: "alert",
+            description: reasonDesc,
+            metadata: {
+              reason: reasonCode,
+              symbol: rawSymbol,
+              price,
+              direction,
+              debited_amount: debitedAmount,
+            },
+          });
+          return { refunded: false, pendingSaved: true };
+        }
+      }
+
+      let finalAlertRow = null;
+      let reactivated = false;
+      try {
+        // Step 3: Atomic Upsert + Reactivation on idx_price_alerts_dedup_unique (WHERE status = 'active')
+        const upsertRes = await ctx.db.run(
+          `INSERT INTO ${p}price_alerts
+             (id, user_id, symbol, price, direction, status, created_at, triggered_at, last_price, last_checked_at, last_trigger_price, trigger_ref, updated_at)
+           SELECT
+             :id, :uid, :sym, :pr, :dir, 'active', :nowSec, NULL, NULL, NULL, NULL, NULL, :nowSec
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+           ON CONFLICT(user_id, symbol, price, direction) WHERE status = 'active' DO UPDATE SET
+             status = 'active',
+             triggered_at = NULL,
+             created_at = :nowSec,
+             last_price = NULL,
+             last_checked_at = NULL,
+             last_trigger_price = NULL,
+             trigger_ref = NULL,
+             updated_at = :nowSec
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":id": alertId, ":uid": uid, ":sym": rawSymbol, ":pr": price, ":dir": direction, ":nowSec": nowSec }
+        );
+        if (Number(upsertRes?.rowsAffected ?? upsertRes?.changes ?? 0) === 0) {
+          throw new Error("PRICE_ALERT_CREATE_FENCED: Alert creation blocked by active maintenance or account deletion");
+        }
+
+        finalAlertRow = await ctx.db.get(
+          `SELECT id, user_id, symbol, price, direction, status, created_at, triggered_at
+           FROM ${p}price_alerts
+           WHERE user_id = :uid AND symbol = :sym AND price = :pr AND direction = :dir AND status = 'active'
+           LIMIT 1`,
+          { ":uid": uid, ":sym": rawSymbol, ":pr": price, ":dir": direction }
+        );
+        if (!finalAlertRow) {
+          throw new Error("PRICE_ALERT_READBACK_FAILED: Active price alert not found after upsert");
+        }
+
+        reactivated = String(finalAlertRow.id) !== String(alertId);
+
+        if (!reactivated && !claimedFree) {
+          // Paid path quota accounting after confirmed creation
+          await ctx.db
+            .run(
+              `INSERT INTO ${p}alert_quota (user_id, alert_type, used_count, quota_date, created_at, updated_at)
+               SELECT :uid, :atype, 1, :dt, :nowSec, :nowSec
+               FROM (SELECT 1)
+               WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+               ON CONFLICT(user_id, alert_type, quota_date) DO UPDATE SET
+                 used_count = ${p}alert_quota.used_count + 1,
+                 updated_at = :nowSec
+               WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+              { ":uid": uid, ":atype": targetQuotaAlertType, ":dt": todayStr, ":nowSec": nowSec }
+            )
+            .catch(() => {});
+        } else if (reactivated && claimedFree) {
+          // Reactivation must not consume quota
+          await releaseClaimedFreeSlot();
+        } else if (reactivated && !claimedFree && debitedAmount > 0 && chargedTx?.id) {
+          // Concurrent paid reactivation -> immediate idempotent refund (with pending_refunds fallback)
+          await refundOrPersistPending(
+            "alert_reactivated_concurrent",
+            `Refund: alert reactivated — concurrent paid request (${rawSymbol} ${direction} ${price})`
+          );
+        }
+      } catch (err) {
+        if (debitedAmount > 0 && chargedTx?.id) {
+          await refundOrPersistPending(
+            "alert_create_failure",
+            `Refund: alert creation failed (${rawSymbol} ${direction} ${price})`
+          );
+        }
+        if (claimedFree) {
+          await releaseClaimedFreeSlot();
         }
         if (String(err?.message || "").includes("PRICE_ALERT_CREATE_FENCED")) {
           return ctx.json(
@@ -3320,10 +3625,15 @@ export function createCoreEndpointHandlers({
         throw err;
       }
 
+      const serialized = serializePriceAlertRow(finalAlertRow);
       return ctx.json({
         status: "success",
-        alert: insertedAlert,
-        charged_tokens: chargedTx ? Math.abs(Number(chargedTx.amount)) : 0,
+        alert: {
+          ...serialized,
+          reactivated,
+        },
+        reactivated,
+        charged_tokens: !reactivated && chargedTx ? debitedAmount : 0,
       });
     },
 
@@ -8972,9 +9282,35 @@ export function createCoreEndpointHandlers({
     // ── 15. Inbound S2S Endpoints (Cloudflare -> Telegram Serverless) ────────
     async handleS2sAlertTrigger(ctx) {
       assertPublicDbProxyEnforced(ctx.db, "POST /api/internal/s2s/alerts/trigger");
-      const body = ctx.body || {};
+      const body = ctx.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return ctx.json(
+          { status: "error", code: "VALIDATION_ERROR", message: "Input should be a valid object" },
+          422
+        );
+      }
+
       const alertId = String(body.alert_id || "").trim();
-      const triggerPrice = Number(body.trigger_price ?? body.observed_price ?? body.current_price ?? 0);
+      const rawTriggerPrice =
+        body.trigger_price !== undefined && body.trigger_price !== null
+          ? body.trigger_price
+          : body.observed_price !== undefined && body.observed_price !== null
+            ? body.observed_price
+            : body.current_price;
+      const hasValidPriceType =
+        typeof rawTriggerPrice === "number" ||
+        (typeof rawTriggerPrice === "string" && rawTriggerPrice.trim() !== "");
+      const triggerPrice = hasValidPriceType ? Number(rawTriggerPrice) : NaN;
+      if (!Number.isFinite(triggerPrice) || triggerPrice <= 0) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "VALIDATION_ERROR",
+            message: "Invalid trigger_price. Must be a finite number greater than zero.",
+          },
+          422
+        );
+      }
       const nowSec = Math.floor(resolveCurrentMs(ctx) / 1000);
 
       // Stable, time-independent trigger reference (never derived from Date.now() or nowSec)
@@ -8994,6 +9330,16 @@ export function createCoreEndpointHandlers({
 
       const alertUid = String(alert.user_id);
       const s2sInterruptStage = ctx.simulateS2sInterrupt || body.__test_interrupt_s2s || null;
+
+      // Resolve user's price-alert notification channel preference (default 'both')
+      const prefRow = await ctx.db.get(
+        `SELECT ch_price_alert FROM ${p}notification_settings WHERE user_id = :uid`,
+        { ":uid": alertUid }
+      );
+      const rawChannelPref = String(prefRow?.ch_price_alert || "both").trim().toLowerCase();
+      const channelPref = VALID_NOTIFICATION_CHANNELS.includes(rawChannelPref) ? rawChannelPref : "both";
+      const needsInAppNotif = channelPref === "mini_app" || channelPref === "both";
+      const needsTelegramQueue = channelPref === "telegram" || channelPref === "both";
 
       // Step 14C-1: Atomic first-trigger claim on price_alerts (WHERE status = 'active' + R33 fences)
       const upd14c1 = await ctx.db.run(
@@ -9056,88 +9402,143 @@ export function createCoreEndpointHandlers({
         }
       }
 
+      if (channelPref === "none" && alreadyTriggeredWithSameRef) {
+        const fenceRow = await ctx.db.get(
+          `SELECT 1 AS ok FROM (SELECT 1) WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}`,
+          { ":uid": alertUid, ":nowSec": nowSec }
+        );
+        if (!fenceRow) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "ALERT_TRIGGER_FENCED",
+              message: "Alert trigger blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+      }
+
       if (s2sInterruptStage === "before_14c2") {
         throw new Error("S2S_INTERRUPTED_BEFORE_14C2");
       }
 
-      // Step 14C-2: Deterministic, idempotent, fenced notification row insertion
-      const notifId = `notif:price_alert:${alertId}:${effectiveTriggerRef}`;
-      const ins14c2 = await ctx.db.run(
-        `INSERT INTO ${p}notifications
-           (id, user_id, type, title, message, priority, category, channel, status, created_at)
-         SELECT
-           :nid, :uid, 'price_alert', :title, :msg, 'high', 'market', 'telegram', 'pending', :nowSec
-         FROM (SELECT 1)
-         WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
-         ON CONFLICT(id) DO NOTHING`,
-        {
-          ":nid": notifId,
-          ":uid": alertUid,
-          ":title": `هشدار قیمت ${alert.symbol}`,
-          ":msg": `${alert.symbol} به قیمت ${triggerPrice} رسید.`,
-          ":nowSec": nowSec,
-        }
-      );
+      const targetPrice = Number(alert.price);
+      const unitLabel = resolveAlertUnitLabel(alert.symbol);
+      const mk02Title = `🔔 هشدار قیمت ${alert.symbol}`;
+      const mk02Message = `🔔 هشدار قیمت فعال شد\nقیمت ${alert.symbol} به سطح هدف ${formatAlertDisplayPrice(targetPrice)} رسید.\nقیمت مشاهده‌شده هنگام فعال‌شدن: ${formatAlertDisplayPrice(triggerPrice)} ${unitLabel}`;
+      const notifMetadataJson = JSON.stringify({
+        symbol: alert.symbol,
+        price: String(triggerPrice),
+        alert_id: alertId,
+        target_price: String(targetPrice),
+        observed_price: String(triggerPrice),
+        direction: alert.direction || "above",
+        trigger_ref: effectiveTriggerRef,
+      });
 
-      const persistedNotif = await ctx.db.get(
-        `SELECT id FROM ${p}notifications WHERE id = :nid AND user_id = :uid`,
-        { ":nid": notifId, ":uid": alertUid }
-      );
-      if (!persistedNotif) {
-        return ctx.json(
+      // Step 14C-2: Deterministic, idempotent, fenced in-app notification row insertion (mini_app / both)
+      let notifId = null;
+      let notifDeduplicated = true;
+      if (needsInAppNotif) {
+        notifId = `notif:price_alert:${alertId}:${effectiveTriggerRef}`;
+        const ins14c2 = await ctx.db.run(
+          `INSERT INTO ${p}notifications
+             (id, user_id, type, title, message, metadata, read_status, priority, category, channel, status, created_at)
+           SELECT
+             :nid, :uid, 'price_alert', :title, :msg, :meta, 0, 'high', 'price_alert', :channel, 'delivered', :nowSec
+           FROM (SELECT 1)
+           WHERE ${buildActiveUserAndTombstoneFenceSql(":uid", ":nowSec")}
+           ON CONFLICT(id) DO NOTHING`,
           {
-            status: "error",
-            code: "ALERT_NOTIFICATION_FENCED",
-            message: "Alert notification blocked by active maintenance or account deletion",
-          },
-          503
+            ":nid": notifId,
+            ":uid": alertUid,
+            ":title": mk02Title,
+            ":msg": mk02Message,
+            ":meta": notifMetadataJson,
+            ":channel": channelPref,
+            ":nowSec": nowSec,
+          }
         );
+
+        const persistedNotif = await ctx.db.get(
+          `SELECT id FROM ${p}notifications WHERE id = :nid AND user_id = :uid`,
+          { ":nid": notifId, ":uid": alertUid }
+        );
+        if (!persistedNotif) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "ALERT_NOTIFICATION_FENCED",
+              message: "Alert notification blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        notifDeduplicated = Number(ins14c2?.rowsAffected ?? ins14c2?.changes ?? 0) === 0;
       }
-      const notifDeduplicated = Number(ins14c2?.rowsAffected ?? ins14c2?.changes ?? 0) === 0;
 
       if (s2sInterruptStage === "before_14c3") {
         throw new Error("S2S_INTERRUPTED_BEFORE_14C3");
       }
 
-      // Step 14C-3: Deterministic, idempotent, fenced notification_queue insertion
-      const queued = await enqueueNotification(
-        ctx.db,
-        {
-          userId: alertUid,
-          dedupKey: `price_alert:${alertId}:${effectiveTriggerRef}`,
-          channel: "telegram",
-          priority: "high",
-          nowSec,
-          payload: {
-            type: "price_alert_triggered",
-            alert_id: alertId,
-            symbol: alert.symbol,
-            target_price: alert.price,
-            trigger_price: triggerPrice,
-            trigger_ref: effectiveTriggerRef,
-          },
-        },
-        { prefix: p }
-      );
-
-      if (!queued || !queued.ok || !queued.item) {
-        return ctx.json(
+      // Step 14C-3: Deterministic, idempotent, fenced notification_queue insertion (telegram / both)
+      let queued = null;
+      let queueDeduplicated = true;
+      if (needsTelegramQueue) {
+        const telegramExtra = { disable_web_page_preview: true };
+        if (targetWebAppUrl) {
+          telegramExtra.reply_markup = {
+            inline_keyboard: [[{ text: "Open Amir BTC Assistant 🚀", web_app: { url: targetWebAppUrl } }]],
+          };
+        }
+        queued = await enqueueNotification(
+          ctx.db,
           {
-            status: "error",
-            code: "ALERT_QUEUE_FENCED",
-            message: "Alert delivery queue blocked by active maintenance or account deletion",
+            userId: alertUid,
+            dedupKey: `price_alert:${alertId}:${effectiveTriggerRef}`,
+            channel: "telegram",
+            priority: "high",
+            nowSec,
+            payload: {
+              type: "price_alert_triggered",
+              alert_id: alertId,
+              symbol: alert.symbol,
+              direction: alert.direction || "above",
+              target_price: targetPrice,
+              trigger_price: triggerPrice,
+              observed_price: triggerPrice,
+              trigger_ref: effectiveTriggerRef,
+              title: mk02Title,
+              message: mk02Message,
+              telegramExtra,
+            },
           },
-          503
+          { prefix: p }
         );
+
+        if (!queued || !queued.ok || !queued.item) {
+          return ctx.json(
+            {
+              status: "error",
+              code: "ALERT_QUEUE_FENCED",
+              message: "Alert delivery queue blocked by active maintenance or account deletion",
+            },
+            503
+          );
+        }
+        queueDeduplicated = Boolean(queued.deduplicated);
       }
 
       return ctx.json({
         status: "success",
-        idempotent: Boolean(alreadyTriggeredWithSameRef && notifDeduplicated && queued.deduplicated),
+        idempotent: Boolean(alreadyTriggeredWithSameRef && notifDeduplicated && queueDeduplicated),
         alert_id: alertId,
         trigger_ref: effectiveTriggerRef,
+        channel_preference: channelPref,
+        skipped_channels: channelPref === "none",
         notification_id: notifId,
-        queued_notification_id: queued.item?.id ?? queued.id ?? null,
+        queued_notification_id: queued?.item?.id ?? queued?.id ?? null,
       });
     },
 
