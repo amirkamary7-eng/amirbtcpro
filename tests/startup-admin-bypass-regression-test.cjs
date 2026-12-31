@@ -378,45 +378,92 @@ test('BOOT-SECURITY-002: /api/system/status IS the maintenance check endpoint (p
 
 test('BOOT-PARALLEL-014: chains fire concurrently (Promise.all timing simulation)', async () => {
   // Simulate the parallel pattern: 5 operations with different latencies.
-  // Sequential would take sum; parallel takes max.
+  // Sequential would take sum (580ms); parallel takes max (200ms).
   //
   // CRITICAL: All 5 chains are FIRED at time 0 (in parallel). The awaits
   // are sequential (Promise.all([A,B]) → await C → Promise.all([D,E])) but
   // the chains themselves run concurrently. By the time Promise.all([A,B])
   // resolves at max(200,150)=200ms, chains C (100ms), D (80ms), E (50ms)
-  // have ALREADY completed. So the awaits after Promise.all([A,B]) are
-  // effectively instant (chains already resolved).
-  // Total elapsed: max(all chains) = ~200ms (NOT 380ms — the partial-sum
-  // reasoning is wrong because chains fire from time 0, not from when awaited).
+  // have ALREADY completed.
+  //
+  // Deterministic verification (avoids CI wall-clock setTimeout jitter while
+  // still failing strictly if chains run sequentially or in partial waves):
+  //   1. All 5 chains MUST start synchronously before any await (maxInFlight === 5).
+  //   2. Shorter chains (E, D, C, B) MUST settle while Promise.all([A,B]) is
+  //      still waiting on A — proving true concurrent overlap, not sequential chaining.
+  //   3. All post-AB awaits MUST observe already-settled promises.
   const latencies = [200, 150, 100, 80, 50]; // chainA, B, C, D, E
 
-  // Sequential time (would be)
   const sequentialTime = latencies.reduce((a, b) => a + b, 0);
+  const parallelLogicalTime = Math.max(...latencies);
   assert.equal(sequentialTime, 580);
+  assert.equal(parallelLogicalTime, 200);
+  assert.ok(parallelLogicalTime < sequentialTime,
+    `parallel logical time (${parallelLogicalTime}ms) must be faster than sequential (${sequentialTime}ms)`);
 
-  // Parallel: all chains fire from time 0, awaits are sequential but chains
-  // complete in parallel. Total elapsed = max(all chain latencies) = 200ms.
-  const t0 = Date.now();
-  const chainA = new Promise(r => setTimeout(() => r('A'), 200));
-  const chainB = new Promise(r => setTimeout(() => r('B'), 150));
-  const chainC = new Promise(r => setTimeout(() => r(null), 100));
-  const chainD = new Promise(r => setTimeout(() => r(true), 80));
-  const chainE = new Promise(r => setTimeout(() => r(false), 50));
+  const startOrder = [];
+  const finishOrder = [];
+  const settled = new Set();
+  const resolvers = new Map();
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  function launchChain(name, value) {
+    startOrder.push(name);
+    inFlight += 1;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    return new Promise(resolve => {
+      resolvers.set(name, () => {
+        inFlight -= 1;
+        settled.add(name);
+        finishOrder.push(name);
+        resolve(value);
+      });
+    });
+  }
+
+  const chainA = launchChain('A', 'A');
+  const chainB = launchChain('B', 'B');
+  const chainC = launchChain('C', null);
+  const chainD = launchChain('D', true);
+  const chainE = launchChain('E', false);
+
+  // All 5 chains MUST be in flight before the first await.
+  // Sequential execution yields maxInFlight === 1; partial waves yield < 5.
+  assert.deepEqual(startOrder, ['A', 'B', 'C', 'D', 'E'],
+    'all 5 chains must fire synchronously before the first await');
+  assert.equal(inFlight, 5, 'all 5 chains must be concurrently in flight');
+  assert.equal(maxInFlight, 5, 'peak concurrency must be 5 (no sequential serialization)');
+
+  // Resolve in ascending latency order (50ms → 80ms → 100ms → 150ms → 200ms).
+  resolvers.get('E')();
+  resolvers.get('D')();
+  resolvers.get('C')();
+  resolvers.get('B')();
+
+  // While chainA is still pending, B/C/D/E must already be settled.
+  assert.deepEqual([...settled], ['E', 'D', 'C', 'B'],
+    'shorter chains must settle concurrently before chainA completes');
+
+  resolvers.get('A')();
 
   const [, watchlist] = await Promise.all([chainA, chainB]);
-  const chainCResult = await chainC; // likely already resolved (took 100ms, we're at 200ms)
-  const [, ] = await Promise.all([chainD, chainE]); // already resolved
-  const elapsed = Date.now() - t0;
+  const cAlreadySettled = settled.has('C');
+  const dAlreadySettled = settled.has('D');
+  const eAlreadySettled = settled.has('E');
+  const chainCResult = await chainC;
+  const [chainDResult, chainEResult] = await Promise.all([chainD, chainE]);
 
-  // Total elapsed should be ~max(200,150,100,80,50) = 200ms (not 380ms)
-  // because all chains fire from time 0 — the awaits just wait for the
-  // slowest chain (chainA at 200ms).
-  assert.ok(elapsed >= 190 && elapsed <= 260,
-    `parallel execution must take ~200ms (max of all chains, not partial sums), took ${elapsed}ms`);
-  assert.ok(elapsed < sequentialTime,
-    `parallel (${elapsed}ms) must be faster than sequential (${sequentialTime}ms)`);
+  assert.equal(cAlreadySettled, true, 'chainC must already be settled when Promise.all([A,B]) resolves');
+  assert.equal(dAlreadySettled, true, 'chainD must already be settled when Promise.all([A,B]) resolves');
+  assert.equal(eAlreadySettled, true, 'chainE must already be settled when Promise.all([A,B]) resolves');
+  assert.equal(inFlight, 0, 'all chains must be completed with zero remaining in flight');
+  assert.deepEqual(finishOrder, ['E', 'D', 'C', 'B', 'A'],
+    'chains must finish in ascending latency order');
   assert.equal(chainCResult, null, 'chainC must return null for fallback simulation');
   assert.equal(watchlist, 'B', 'watchlist must resolve from chainB');
+  assert.equal(chainDResult, true, 'chainD must resolve to true');
+  assert.equal(chainEResult, false, 'chainE must resolve to false');
 });
 
 test('BOOT-PARALLEL-015: null-fallback logic matches old behavior (DB row used when membership fails)', async () => {
