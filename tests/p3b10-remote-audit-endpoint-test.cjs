@@ -12,6 +12,7 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const mod = require("node:module");
 const { DatabaseSync } = require("node:sqlite");
@@ -222,22 +223,43 @@ describe("P3-B.12 — Audit Endpoint Removal & Library Read-Only Verification", 
       "No remote-readonly-audit handler file may reside under tgcloud/handlers/"
     );
 
+    const tasksDir = path.join(ROOT, "tgcloud/tasks");
+    assert.equal(
+      fs.existsSync(tasksDir),
+      false,
+      "tgcloud/tasks/ must not exist in the local deployable source tree"
+    );
+
     // Verify directly via @tgcloud/cli scanner (independent of Git tracking status)
+    // and separate local baseline capabilities from any cached remote .tgcloud/capabilities.json
     const prevCwd = process.cwd();
+    const emptyTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p3b10-layout-"));
     let scanned;
-    let runnable;
+    let baselineRunnable;
+    let effectiveRunnable;
+    let layoutMod;
     try {
-      process.chdir(ROOT);
       const scannerMod = await import(
         "../node_modules/@tgcloud/cli/src/core/scanner.js"
       );
-      const layoutMod = await import(
+      layoutMod = await import(
         "../node_modules/@tgcloud/cli/src/core/project-layout.js"
       );
+
+      // 1) Local baseline layout (no cached remote descriptor present)
+      process.chdir(emptyTmpDir);
+      layoutMod.resetLayout();
+      baselineRunnable = layoutMod.runnableDirs();
+
+      // 2) Actual repo workspace scan & effective layout
+      process.chdir(ROOT);
+      layoutMod.resetLayout();
       scanned = scannerMod.scanFiles();
-      runnable = layoutMod.runnableDirs();
+      effectiveRunnable = layoutMod.runnableDirs();
     } finally {
       process.chdir(prevCwd);
+      if (layoutMod) layoutMod.resetLayout();
+      fs.rmSync(emptyTmpDir, { recursive: true, force: true });
     }
 
     assert.equal(
@@ -250,8 +272,33 @@ describe("P3-B.12 — Audit Endpoint Removal & Library Read-Only Verification", 
       true,
       "Library module lib/remote-readonly-audit.js must remain preserved"
     );
-    assert.equal(runnable.includes("lib"), false);
-    assert.deepEqual(runnable, ["handlers", "endpoints"]);
+    assert.equal(
+      scanned.some((f) => f.startsWith("tasks/")),
+      false,
+      "CLI scanFiles() must not discover any modules under tasks/"
+    );
+    assert.equal(baselineRunnable.includes("lib"), false);
+    assert.deepEqual(baselineRunnable, ["handlers", "endpoints"]);
+
+    assert.equal(effectiveRunnable.includes("lib"), false);
+    assert.equal(effectiveRunnable.includes("handlers"), true);
+    assert.equal(effectiveRunnable.includes("endpoints"), true);
+
+    const cachedCapPath = path.join(ROOT, ".tgcloud/capabilities.json");
+    const cachedRunnable = fs.existsSync(cachedCapPath)
+      ? new Set(
+          (JSON.parse(fs.readFileSync(cachedCapPath, "utf8")).directories || [])
+            .filter((d) => d && d.runnable === true && typeof d.name === "string")
+            .map((d) => d.name)
+        )
+      : new Set();
+    for (const dir of effectiveRunnable) {
+      assert.equal(
+        baselineRunnable.includes(dir) || cachedRunnable.has(dir),
+        true,
+        `Unexpected runnable directory "${dir}" not present in baseline or cached server capabilities`
+      );
+    }
   });
 
   it("preserves runRemoteReadOnlyAudit with strictly SELECT-only execution and zero write exposure", async () => {

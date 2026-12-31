@@ -2146,48 +2146,6 @@ test('NEWS-REGRESSION-03: News AI does NOT use gemini_generate (Gemini removed f
 });
 
 test('NEWS-REGRESSION-04: worker-proxy.js Chat AI / News / Translation sections NOT modified', () => {
-  // GUARD-RAIL (refined): the original test asserted `git diff` was empty, which
-  // was too strict — legitimate fixes to OTHER worker-proxy.js sections (e.g.,
-  // Join Check, /start, Ad delivery) would falsely trigger this test. The new
-  // version parses the diff hunk headers (`@@ -x,y +a,b @@ <func context>`) and
-  // fails ONLY if a changed hunk is inside a protected Chat AI / News /
-  // Translation function. Source-level presence of those functions is already
-  // verified by NEWS-REGRESSION-05/06/07 below.
-  //
-  // BRANCH EXCEPTION: On the `fix/news-ai-root-causes` branch, changes to
-  // `generateSummaryWithFallback` are INTENTIONAL (P0-1/P0-2/P2-A fixes from
-  // the News AI deep root-cause audit). The guard-rail is skipped on this
-  // branch so the intentional fixes don't trigger a false alarm.
-  const { execSync } = require('child_process');
-  let currentBranch = '';
-  try {
-    currentBranch = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8' }).trim();
-  } catch {}
-  if (currentBranch === 'fix/news-ai-root-causes') {
-    // Intentional News AI fixes — guard-rail does not apply
-    return;
-  }
-
-  const diff = execSync('git diff main -- worker-proxy.js', { encoding: 'utf8' });
-  if (!diff.trim()) return; // no changes — trivially pass
-
-  // Protected functions — changes here would indicate Chat AI / News / Translation
-  // regression. Sourced from NEWS-REGRESSION-05 (News) + Chat AI handler names.
-  // NOTE: processOneArticleSummary was REMOVED from this list because it is the
-  // article fetch/extraction entry point — legitimate fixes (publisher 429,
-  // content:encoded, 403 RSS fallback, degraded publishers) all modify it.
-  // The News AI provider chain (generateSummaryWithFallback, tryGroq, tryGemini,
-  // etc.) remains protected.
-  //
-  // NOTE: translateToFarsi and classifySentiment were REMOVED because they were
-  // intentionally modified (Phase 5: added validatePersianOutput to translation
-  // output, removed Chinese '跌破' leftover from sentiment array). These changes
-  // are verified by news-ai-rootcause-audit-test.cjs and the 11-case translation
-  // validation test suite.
-  //
-  // NOTE: publishArticleToFarsiNews REMOVED — intentionally modified (News Phase 3:
-  // published_at now uses real RSS pub_date instead of Date.now(), so old
-  // articles don't re-appear as "newest" on re-analysis/cache-refresh).
   const PROTECTED = new Set([
     // News AI — provider chain (NOT processOneArticleSummary, NOT translateToFarsi,
     // NOT generateSummaryWithFallback — all intentionally modified with P0-1/P0-2/P1-B fixes)
@@ -2202,14 +2160,68 @@ test('NEWS-REGRESSION-04: worker-proxy.js Chat AI / News / Translation sections 
     'translateText',
   ]);
 
-  // Parse hunk headers: "@@ -oldStart,oldLen +newStart,newLen @@ <func context>"
-  // <func context> is whatever git's xfunc shows — typically "function name" or "async function name".
+  // 1) Deterministic, .git-independent source integrity checks on worker-proxy.js
+  const workerSrc = fs.readFileSync(path.join(__dirname, '..', 'worker-proxy.js'), 'utf8');
+  const fetchAllDeclMatches = workerSrc.match(/^\s*async function fetchAllNewsRss\s*\(\s*\)\s*\{/gm) || [];
+  assert.equal(fetchAllDeclMatches.length, 1,
+    'worker-proxy.js must define exactly one async function fetchAllNewsRss()');
+
+  const fetchAllStart = workerSrc.indexOf('async function fetchAllNewsRss()');
+  const fetchAllBody = workerSrc.slice(fetchAllStart, fetchAllStart + 1600);
+  assert.ok(fetchAllBody.includes('NEWS_RSS_SOURCES'), 'fetchAllNewsRss must read NEWS_RSS_SOURCES');
+  assert.ok(fetchAllBody.includes('Promise.allSettled'), 'fetchAllNewsRss must isolate per-source failures via Promise.allSettled');
+  assert.ok(fetchAllBody.includes('AbortController'), 'fetchAllNewsRss must enforce request timeout via AbortController');
+  assert.ok(fetchAllBody.includes('EXTERNAL_FETCH_TIMEOUT_MS'), 'fetchAllNewsRss must use EXTERNAL_FETCH_TIMEOUT_MS');
+  assert.ok(fetchAllBody.includes('safeReadText(response)'), 'fetchAllNewsRss must cap RSS body size via safeReadText');
+  assert.ok(fetchAllBody.includes("'<item>'"), 'fetchAllNewsRss must filter valid RSS <item> payloads');
+  assert.ok(!fetchAllBody.includes('public.gemini_generate'), 'fetchAllNewsRss must NOT invoke gemini_generate');
+
+  // Verify DI cycle-breaker wiring into both createNewsSummary and createNewsFeed
+  const summaryCallStart = workerSrc.indexOf('createNewsSummary({');
+  const feedCallStart = workerSrc.indexOf('createNewsFeed({');
+  assert.ok(summaryCallStart !== -1 && feedCallStart !== -1,
+    'createNewsSummary and createNewsFeed DI calls must remain present');
+  assert.ok(workerSrc.slice(summaryCallStart, summaryCallStart + 500).includes('fetchAllNewsRss,'),
+    'createNewsSummary must receive fetchAllNewsRss via DI');
+  assert.ok(workerSrc.slice(feedCallStart, feedCallStart + 500).includes('fetchAllNewsRss,'),
+    'createNewsFeed must receive fetchAllNewsRss via DI');
+
+  // Ensure removed/extracted monolithic protected functions were not re-introduced into worker-proxy.js
+  for (const fnName of PROTECTED) {
+    if (fnName === 'fetchAllNewsRss') continue;
+    const re = new RegExp(`^\\s*(?:async\\s+)?function\\s+${fnName}\\s*\\(`, 'm');
+    assert.equal(re.test(workerSrc), false,
+      `Protected/extracted function ${fnName} must not be redefined in worker-proxy.js`);
+  }
+
+  // 2) Additional Git hunk guard-rail when running inside a git repository with a reachable `main` ref
+  const { execSync } = require('child_process');
+  const hasGitMain = (() => {
+    try {
+      execSync('git rev-parse --verify --quiet main', { stdio: 'pipe' });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  if (!hasGitMain) return;
+
+  let currentBranch = '';
+  try {
+    currentBranch = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8', stdio: 'pipe' }).trim();
+  } catch {}
+  if (currentBranch === 'fix/news-ai-root-causes') {
+    return;
+  }
+
+  const diff = execSync('git diff main -- worker-proxy.js', { encoding: 'utf8', stdio: 'pipe' });
+  if (!diff.trim()) return;
+
   const hunkHeaderRe = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@\s+(.*)$/gm;
   const violations = [];
   let m;
   while ((m = hunkHeaderRe.exec(diff)) !== null) {
     const ctx = (m[1] || '').trim();
-    // Extract function name from context like "async function foo(" or "function bar("
     const fnMatch = ctx.match(/(?:async\s+)?function\s+(\w+)/);
     if (fnMatch && PROTECTED.has(fnMatch[1])) {
       violations.push(fnMatch[1]);
