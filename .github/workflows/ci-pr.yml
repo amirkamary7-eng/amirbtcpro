@@ -65,6 +65,12 @@ jobs:
       - name: Install dependencies (validates package-lock.json)
         run: npm ci
 
+      # Batch 4E-1: test:worker now also runs batch1-arch-audit, phase7a-entitlement-invalidation,
+      # and phase7c-critical-fixes; test:tgcloud:local now also runs 12 additional hermetic
+      # node:sqlite suites (batch1-user-api-parity, batch2c-phase2a/2b/2c, batch2d-phase1/2/3/4,
+      # batch4a, batch4b, batch4d-a, batch4d-d). Three legacy-assertion suites remain excluded
+      # pending separate reconciliation (batch2-arch-audit, batch3-diag-security,
+      # phase7b-rules-acceptance-ui).
       - name: Run Worker tests (pg-mem / hermetic)
         run: npm run test:worker
 
