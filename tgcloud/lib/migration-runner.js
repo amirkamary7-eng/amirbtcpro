@@ -6,8 +6,8 @@
 
 import { computeSha256Hex } from "./cascades.js";
 
-export const SCHEMA_VERSION = "1.4.0-batch2a-admin-core";
-export const SCHEMA_CHECKSUM = "673b2dd6b43f5a45";
+export const SCHEMA_VERSION = "1.5.0-batch4d-d-recovery-retention";
+export const SCHEMA_CHECKSUM = "ad0816d913d33470";
 
 export const INCREMENTAL_COLUMNS = Object.freeze([
   {
@@ -18,6 +18,26 @@ export const INCREMENTAL_COLUMNS = Object.freeze([
   {
     table: "ticket_replies",
     column: "idempotency_key",
+    typeDef: "TEXT",
+  },
+  {
+    table: "pending_refunds",
+    column: "claim_token",
+    typeDef: "TEXT",
+  },
+  {
+    table: "pending_refunds",
+    column: "claimed_at",
+    typeDef: "INTEGER",
+  },
+  {
+    table: "pending_refunds",
+    column: "next_retry_at",
+    typeDef: "INTEGER",
+  },
+  {
+    table: "pending_refunds",
+    column: "last_error",
     typeDef: "TEXT",
   },
 ]);
@@ -165,7 +185,7 @@ export const TABLE_DEFINITIONS = Object.freeze([
   },
   {
     "table": "pending_refunds",
-    "sql": "CREATE TABLE pending_refunds (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  amount INTEGER NOT NULL,\n  refund_ref_id TEXT NOT NULL,\n  original_ref_id TEXT,\n  source TEXT NOT NULL DEFAULT 'alert',\n  description TEXT,\n  metadata TEXT DEFAULT '{}',\n  status TEXT NOT NULL DEFAULT 'pending',\n  retry_count INTEGER NOT NULL DEFAULT 0,\n  last_retry_at INTEGER,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch())\n)"
+    "sql": "CREATE TABLE pending_refunds (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  amount INTEGER NOT NULL,\n  refund_ref_id TEXT NOT NULL,\n  original_ref_id TEXT,\n  source TEXT NOT NULL DEFAULT 'alert',\n  description TEXT,\n  metadata TEXT DEFAULT '{}',\n  status TEXT NOT NULL DEFAULT 'pending',\n  retry_count INTEGER NOT NULL DEFAULT 0,\n  last_retry_at INTEGER,\n  claim_token TEXT,\n  claimed_at INTEGER,\n  next_retry_at INTEGER,\n  last_error TEXT,\n  created_at INTEGER NOT NULL DEFAULT (unixepoch()),\n  updated_at INTEGER NOT NULL DEFAULT (unixepoch())\n)"
   },
   {
     "table": "price_alerts",
@@ -1889,7 +1909,7 @@ export async function migrateUp(db, options = {}) {
     await safeExecDDL(db, renderCreateTableSQL(migrationsTableDef, p));
     await db.run(
       `INSERT INTO ${p}_schema_migrations (version, name, checksum, status, applied_at, rolled_back_at)
-       VALUES (:ver, 'phase5h_2i_ticket_reply_idempotency', :chk, 'applying', unixepoch(), NULL)
+       VALUES (:ver, 'batch4d_d_pending_refunds_recovery', :chk, 'applying', unixepoch(), NULL)
        ON CONFLICT(version) DO UPDATE SET
          checksum = :chk,
          status = 'applying',

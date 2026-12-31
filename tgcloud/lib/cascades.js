@@ -3,6 +3,7 @@
 // for AmirBTC on Telegram Serverless SQLite.
 
 import { getParentConstraintsForChild } from "./fk-registry.js";
+import { buildRefundMatchPredicate, validateRefundTxRecord } from "./wallet-ledger.js";
 
 /**
  * Computes SHA-256 hex digest using standard WebCrypto (supported in Telegram Serverless & Node.js).
@@ -496,7 +497,419 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     throw new Error("CASCADE_INTERRUPTED_AT_nullify_fks");
   }
 
-  // Step 4: Delete nested grandchildren and non-financial child tables BEFORE touching balances
+  // Step 4A: Settle open `pending_refunds` ('pending' / 'processing') BEFORE delete_children,
+  // burn_balance, and archive_ledger so unsettled refunds are credited -> burned -> archived.
+  // Fail closed on maintenance lock, claim loss, missing/mismatched debit tx, or split-ref conflict.
+  async function checkMaintenanceLockActive() {
+    const activeLock = await db.get(
+      `SELECT id, title FROM ${p}app_content l
+       WHERE l.id = 'ledger_maintenance_lock'
+         AND UPPER(l.title) = 'LOCKED'
+         AND (
+           json_valid(l.sections) = 0
+           OR json_extract(l.sections, '$.expires_at') IS NULL
+           OR CAST(json_extract(l.sections, '$.expires_at') AS INTEGER) > :nowSec
+         )`,
+      { ":nowSec": deletionEpoch }
+    );
+    if (!activeLock) return false;
+    await db.run(
+      `UPDATE ${p}app_content
+       SET title = 'UNLOCKED',
+           sections = json_set(sections, '$.state', 'ABORTED', '$.lease_until', :nowSec),
+           updated_at = :nowSec
+       WHERE id = :claimId
+         AND json_valid(sections) = 1
+         AND json_extract(sections, '$.owner') = :owner
+         AND CAST(json_extract(sections, '$.generation') AS INTEGER) = :gen`,
+      claimBindParams
+    );
+    return true;
+  }
+
+  const openPendingRows =
+    (await db.all(
+      `SELECT * FROM ${p}pending_refunds
+       WHERE user_id = :uid
+         AND status IN ('pending', 'processing')
+       ORDER BY id ASC`,
+      { ":uid": uid }
+    )) || [];
+
+  let settledPendingRefunds = 0;
+  let settledPendingRefundAmount = 0;
+
+  for (const pref of openPendingRows) {
+    if (await checkMaintenanceLockActive()) {
+      return {
+        ok: false,
+        reason: "LEDGER_MAINTENANCE_LOCKED",
+        code: "LEDGER_MAINTENANCE_LOCKED",
+        message: "Financial and account deletion operations are suspended during active maintenance",
+      };
+    }
+    if (!(await isClaimStillOwned())) {
+      return buildClaimLostResult();
+    }
+
+    const refAmount = Number(pref.amount);
+    const canonicalRefId = String(pref.refund_ref_id ?? "").trim();
+    const origRefId = pref.original_ref_id != null ? String(pref.original_ref_id).trim() : "";
+    let prefMeta = {};
+    if (pref.metadata) {
+      if (typeof pref.metadata === "object" && !Array.isArray(pref.metadata)) {
+        prefMeta = pref.metadata;
+      } else if (typeof pref.metadata === "string") {
+        try {
+          const parsed = JSON.parse(pref.metadata);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) prefMeta = parsed;
+        } catch {
+          prefMeta = {};
+        }
+      }
+    }
+
+    if (!Number.isSafeInteger(refAmount) || refAmount <= 0 || canonicalRefId.length < 3) {
+      return {
+        ok: false,
+        reason: "REFUND_SETTLEMENT_INVALID_RECORD",
+        code: "REFUND_SETTLEMENT_INVALID_RECORD",
+        message: `Pending refund id=${pref.id} failed validation invariants`,
+        telegramId: uid,
+        pendingRefundId: pref.id,
+      };
+    }
+
+    // Resolve and validate original debit transaction
+    let candidateDebits = [];
+    const metaTxIdRaw = prefMeta.originalTxId ?? prefMeta.original_tx_id ?? null;
+    if (metaTxIdRaw !== null && metaTxIdRaw !== undefined && String(metaTxIdRaw).trim() !== "") {
+      const parsedId = Number(metaTxIdRaw);
+      if (!Number.isSafeInteger(parsedId) || parsedId <= 0) {
+        return {
+          ok: false,
+          reason: "REFUND_SETTLEMENT_INVALID_DEBIT",
+          code: "REFUND_SETTLEMENT_INVALID_DEBIT",
+          message: `Pending refund id=${pref.id} references invalid originalTxId`,
+          telegramId: uid,
+          pendingRefundId: pref.id,
+        };
+      }
+      const tx = await db.get(
+        `SELECT id, user_id, amount, tx_type, status, ref_id FROM ${p}token_transactions WHERE id = :id`,
+        { ":id": parsedId }
+      );
+      if (tx) candidateDebits = [tx];
+    } else if (origRefId) {
+      candidateDebits =
+        (await db.all(
+          `SELECT id, user_id, amount, tx_type, status, ref_id FROM ${p}token_transactions WHERE ref_id = :ref LIMIT 2`,
+          { ":ref": origRefId }
+        )) || [];
+    } else if (/^refund:tx:(\d+)$/.test(canonicalRefId)) {
+      const parsedId = Number(canonicalRefId.slice("refund:tx:".length));
+      if (Number.isSafeInteger(parsedId) && parsedId > 0) {
+        const tx = await db.get(
+          `SELECT id, user_id, amount, tx_type, status, ref_id FROM ${p}token_transactions WHERE id = :id`,
+          { ":id": parsedId }
+        );
+        if (tx) candidateDebits = [tx];
+      }
+    } else if (canonicalRefId.endsWith("_refund") && canonicalRefId.length > 7) {
+      const derivedOrigRef = canonicalRefId.slice(0, -7);
+      candidateDebits =
+        (await db.all(
+          `SELECT id, user_id, amount, tx_type, status, ref_id FROM ${p}token_transactions WHERE ref_id = :ref LIMIT 2`,
+          { ":ref": derivedOrigRef }
+        )) || [];
+    }
+
+    if (candidateDebits.length !== 1) {
+      return {
+        ok: false,
+        reason: "REFUND_SETTLEMENT_INVALID_DEBIT",
+        code: "REFUND_SETTLEMENT_INVALID_DEBIT",
+        message: `Pending refund id=${pref.id} cannot verify unique original debit transaction`,
+        telegramId: uid,
+        pendingRefundId: pref.id,
+      };
+    }
+
+    const origTx = candidateDebits[0];
+    const origTxAmt = Number(origTx.amount);
+    const origTxRef = origTx.ref_id != null ? String(origTx.ref_id).trim() : "";
+    if (
+      String(origTx.user_id) !== uid ||
+      !Number.isSafeInteger(origTxAmt) ||
+      origTxAmt >= 0 ||
+      Math.abs(origTxAmt) !== refAmount ||
+      String(origTx.status || "completed") !== "completed" ||
+      (origRefId && origTxRef && origTxRef !== origRefId)
+    ) {
+      return {
+        ok: false,
+        reason: "REFUND_SETTLEMENT_INVALID_DEBIT",
+        code: "REFUND_SETTLEMENT_INVALID_DEBIT",
+        message: `Pending refund id=${pref.id} does not match original debit transaction invariants`,
+        telegramId: uid,
+        pendingRefundId: pref.id,
+      };
+    }
+
+    // Split-ref reconciliation across all candidate refund refs + metadata linkage BEFORE crediting,
+    // plus atomic NOT EXISTS fencing inside the INSERT statement itself.
+    const candRefs = [
+      ...new Set(
+        [canonicalRefId, `refund:tx:${origTx.id}`, origTxRef ? `${origTxRef}_refund` : null]
+          .filter(Boolean)
+      ),
+    ];
+    const { predicateSql: selectMatchPredSql, bindParams: selectMatchParams } = buildRefundMatchPredicate(
+      "",
+      candRefs,
+      origTx.id,
+      origTxRef,
+      ":cSel"
+    );
+    const { predicateSql: fenceMatchPredSql, bindParams: fenceMatchParams } = buildRefundMatchPredicate(
+      "prev",
+      candRefs,
+      origTx.id,
+      origTxRef,
+      ":cFence"
+    );
+
+    const existingRefundTxs =
+      (await db.all(
+        `SELECT id, user_id, amount, tx_type, status, ref_id, metadata
+         FROM ${p}token_transactions
+         WHERE ${selectMatchPredSql}
+         ORDER BY id ASC`,
+        selectMatchParams
+      )) || [];
+
+    if (existingRefundTxs.length > 1) {
+      return {
+        ok: false,
+        reason: "REFUND_SETTLEMENT_CONFLICT",
+        code: "REFUND_SETTLEMENT_CONFLICT",
+        message: `Multiple refund transactions found for pending refund id=${pref.id}`,
+        telegramId: uid,
+        pendingRefundId: pref.id,
+      };
+    }
+
+    if (existingRefundTxs.length === 1) {
+      const check = validateRefundTxRecord(existingRefundTxs[0], {
+        userId: uid,
+        refundAmount: refAmount,
+        origTxId: origTx.id,
+        origRefId: origTxRef,
+      });
+      if (!check.ok) {
+        return {
+          ok: false,
+          reason: "REFUND_SETTLEMENT_CONFLICT",
+          code: "REFUND_SETTLEMENT_CONFLICT",
+          message: `Existing refund tx conflict mismatch for pending refund id=${pref.id}`,
+          telegramId: uid,
+          pendingRefundId: pref.id,
+        };
+      }
+    } else {
+      const refundDesc = pref.description || `Account deletion auto-settled refund (Refund of tx #${origTx.id})`;
+      const refundMeta = JSON.stringify({
+        ...prefMeta,
+        refundedTxId: origTx.id,
+        refundedRefId: origTx.ref_id,
+        settledByCascadeDeletion: true,
+        pendingRefundId: pref.id,
+      });
+
+      let insAffected = 0;
+      let racedReconciled = false;
+      try {
+        const insRes = await db.run(
+          `INSERT INTO ${p}token_transactions
+             (user_id, amount, tx_type, description, ref_id, status, source, metadata)
+           SELECT :uid, :amt, 'refund', :desc, :ref, 'completed', :src, :meta
+           FROM (SELECT 1)
+           WHERE NOT ${activeEtlLockExistsSql}
+             AND ${activeClaimOwnershipFenceSql}
+             AND NOT EXISTS (
+               SELECT 1 FROM ${p}token_transactions prev
+               WHERE ${fenceMatchPredSql}
+             )`,
+          {
+            ":uid": uid,
+            ":amt": refAmount,
+            ":desc": refundDesc,
+            ":ref": canonicalRefId,
+            ":src": pref.source || "system_cascade",
+            ":meta": refundMeta,
+            ...claimBindParams,
+            ...fenceMatchParams,
+          }
+        );
+        insAffected = Number(insRes?.rowsAffected ?? insRes?.changes ?? 0);
+      } catch (insErr) {
+        const insMsg = String(insErr?.message || insErr || "");
+        if (insMsg.includes("UNIQUE constraint failed") && insMsg.includes("ref_id")) {
+          if (await checkMaintenanceLockActive()) {
+            return {
+              ok: false,
+              reason: "LEDGER_MAINTENANCE_LOCKED",
+              code: "LEDGER_MAINTENANCE_LOCKED",
+              message: "Financial and account deletion operations are suspended during active maintenance",
+            };
+          }
+          if (!(await isClaimStillOwned())) {
+            return buildClaimLostResult();
+          }
+          const racedRows =
+            (await db.all(
+              `SELECT id, user_id, amount, tx_type, status, ref_id, metadata
+               FROM ${p}token_transactions
+               WHERE ${selectMatchPredSql}
+               ORDER BY id ASC`,
+              selectMatchParams
+            )) || [];
+          if (racedRows.length !== 1) {
+            return {
+              ok: false,
+              reason: "REFUND_SETTLEMENT_CONFLICT",
+              code: "REFUND_SETTLEMENT_CONFLICT",
+              message: `Concurrent refund ref conflict mismatch for pending refund id=${pref.id}`,
+              telegramId: uid,
+              pendingRefundId: pref.id,
+            };
+          }
+          const check = validateRefundTxRecord(racedRows[0], {
+            userId: uid,
+            refundAmount: refAmount,
+            origTxId: origTx.id,
+            origRefId: origTxRef,
+          });
+          if (!check.ok) {
+            return {
+              ok: false,
+              reason: "REFUND_SETTLEMENT_CONFLICT",
+              code: "REFUND_SETTLEMENT_CONFLICT",
+              message: `Concurrent refund ref conflict mismatch for pending refund id=${pref.id}`,
+              telegramId: uid,
+              pendingRefundId: pref.id,
+            };
+          }
+          racedReconciled = true;
+          insAffected = 1;
+        } else {
+          throw insErr;
+        }
+      }
+
+      if (insAffected === 0 && !racedReconciled) {
+        if (await checkMaintenanceLockActive()) {
+          return {
+            ok: false,
+            reason: "LEDGER_MAINTENANCE_LOCKED",
+            code: "LEDGER_MAINTENANCE_LOCKED",
+            message: "Financial and account deletion operations are suspended during active maintenance",
+          };
+        }
+        if (!(await isClaimStillOwned())) {
+          return buildClaimLostResult();
+        }
+        const racedRows =
+          (await db.all(
+            `SELECT id, user_id, amount, tx_type, status, ref_id, metadata
+             FROM ${p}token_transactions
+             WHERE ${selectMatchPredSql}
+             ORDER BY id ASC`,
+            selectMatchParams
+          )) || [];
+        if (racedRows.length !== 1) {
+          return {
+            ok: false,
+            reason: "REFUND_SETTLEMENT_CONFLICT",
+            code: "REFUND_SETTLEMENT_CONFLICT",
+            message: `Concurrent refund split-ref conflict for pending refund id=${pref.id}`,
+            telegramId: uid,
+            pendingRefundId: pref.id,
+          };
+        }
+        const check = validateRefundTxRecord(racedRows[0], {
+          userId: uid,
+          refundAmount: refAmount,
+          origTxId: origTx.id,
+          origRefId: origTxRef,
+        });
+        if (!check.ok) {
+          return {
+            ok: false,
+            reason: "REFUND_SETTLEMENT_CONFLICT",
+            code: "REFUND_SETTLEMENT_CONFLICT",
+            message: `Concurrent refund conflict mismatch for pending refund id=${pref.id}`,
+            telegramId: uid,
+            pendingRefundId: pref.id,
+          };
+        }
+      }
+    }
+
+    const settleRes = await db.run(
+      `UPDATE ${p}pending_refunds
+       SET status = 'settled',
+           claim_token = NULL,
+           claimed_at = NULL,
+           next_retry_at = NULL,
+           last_error = NULL,
+           updated_at = :nowSec
+       WHERE id = :prefId
+         AND user_id = :uid
+         AND status IN ('pending', 'processing')
+         AND NOT ${activeEtlLockExistsSql}
+         AND ${activeClaimOwnershipFenceSql}`,
+      {
+        ":prefId": pref.id,
+        ":uid": uid,
+        ...claimBindParams,
+      }
+    );
+    const settleAffected = Number(settleRes?.rowsAffected ?? settleRes?.changes ?? 0);
+    if (settleAffected === 0) {
+      if (await checkMaintenanceLockActive()) {
+        return {
+          ok: false,
+          reason: "LEDGER_MAINTENANCE_LOCKED",
+          code: "LEDGER_MAINTENANCE_LOCKED",
+          message: "Financial and account deletion operations are suspended during active maintenance",
+        };
+      }
+      if (!(await isClaimStillOwned())) {
+        return buildClaimLostResult();
+      }
+      return {
+        ok: false,
+        reason: "REFUND_SETTLEMENT_CONFLICT",
+        code: "REFUND_SETTLEMENT_CONFLICT",
+        message: `Failed to transition pending_refund id=${pref.id} to settled state`,
+        telegramId: uid,
+        pendingRefundId: pref.id,
+      };
+    }
+
+    settledPendingRefunds++;
+    settledPendingRefundAmount += refAmount;
+  }
+
+  if (!(await isClaimStillOwned())) {
+    return buildClaimLostResult();
+  }
+  if (failAfterStep === "settle_pending_refunds") {
+    throw new Error("CASCADE_INTERRUPTED_AT_settle_pending_refunds");
+  }
+
+  // Step 4B: Delete nested grandchildren and non-financial child tables BEFORE touching balances
   const preChildStatements = [
     `DELETE FROM ${p}ticket_replies
      WHERE ticket_id IN (SELECT id FROM ${p}tickets WHERE user_id = :uid)
@@ -527,7 +940,6 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     ["notification_settings", "user_id"],
     ["notification_queue", "user_id"],
     ["notifications", "user_id"],
-    ["pending_refunds", "user_id"],
     ["price_alerts", "user_id"],
     ["promo_campaign_registrations", "telegram_id"],
     ["reward_purchases", "user_id"],
@@ -729,6 +1141,34 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     throw new Error("CASCADE_INTERRUPTED_AT_delete_balance_row");
   }
 
+  // Step 7B: Verify zero open pending_refunds remain, then delete only settled/non-open rows
+  // AFTER balance burn and ledger archive so FK integrity holds and unsettled refunds can never be lost.
+  const openRemainRow = await db.get(
+    `SELECT COUNT(*) AS cnt FROM ${p}pending_refunds
+     WHERE user_id = :uid AND status IN ('pending', 'processing')`,
+    { ":uid": uid }
+  );
+  if (Number(openRemainRow?.cnt || 0) > 0) {
+    return {
+      ok: false,
+      reason: "REFUND_SETTLEMENT_CONFLICT",
+      code: "REFUND_SETTLEMENT_CONFLICT",
+      message: "Cannot delete account while unsettled pending_refunds rows still exist",
+      telegramId: uid,
+    };
+  }
+  const delPrefRes = await db.run(
+    `DELETE FROM ${p}pending_refunds
+     WHERE user_id = :uid
+       AND status NOT IN ('pending', 'processing')
+       AND ${activeClaimOwnershipFenceSql}`,
+    { ":uid": uid, ...claimBindParams }
+  );
+  deletedChildCounts.pending_refunds = delPrefRes.rowsAffected || 0;
+  if (deletedChildCounts.pending_refunds === 0 && !(await isClaimStillOwned())) {
+    return buildClaimLostResult();
+  }
+
   // Step 8: Delete parent user record (fenced by claim ownership, generation, and lease)
   const userDel = await db.run(
     `DELETE FROM ${p}users
@@ -764,6 +1204,8 @@ export async function cascadeDeleteUser(db, telegramId, options = {}) {
     telegramId: uid,
     claimOwner,
     claimGeneration,
+    settledPendingRefunds,
+    settledPendingRefundAmount,
     burnedBalance,
     archivedTransactions,
     deletedUserRows: userDel.rowsAffected || 0,

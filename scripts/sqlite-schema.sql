@@ -1,5 +1,5 @@
 -- scripts/sqlite-schema.sql
--- AmirBTC Batch 2A Admin Core Hardened SQLite Schema (1.4.0-batch2a-admin-core, checksum: 673b2dd6b43f5a45)
+-- AmirBTC Batch 4D-D Recovery & Retention Hardened SQLite Schema (1.5.0-batch4d-d-recovery-retention, checksum: ad0816d913d33470)
 -- 60 Tables | 125 Explicit Indexes | 18 Triggers | Baseline Seed Data
 
 -- ============================================================================
@@ -549,6 +549,10 @@ CREATE TABLE IF NOT EXISTS pending_refunds (
   status TEXT NOT NULL DEFAULT 'pending',
   retry_count INTEGER NOT NULL DEFAULT 0,
   last_retry_at INTEGER,
+  claim_token TEXT,
+  claimed_at INTEGER,
+  next_retry_at INTEGER,
+  last_error TEXT,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
@@ -1171,4 +1175,4 @@ INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_
 INSERT INTO wheel_rewards (reward_type, reward_amount, reward_label, weight, is_active) SELECT 'tokens', 100, '100 AB Jackpot', 10, 1 WHERE (SELECT COUNT(*) FROM wheel_rewards) = 3;
 INSERT OR IGNORE INTO notification_templates (key, category, title_fa, title_en, body_fa, body_en, priority, channel, is_active) VALUES ('welcome', 'system', 'خوش آمدید', 'Welcome to AmirBTC', 'به دستیار هوشمند AmirBTC خوش آمدید.', 'Welcome to AmirBTC Assistant.', 'medium', 'mini_app', 1), ('price_alert', 'market', 'هشدار قیمت', 'Price Alert Triggered', 'قیمت به هدف تعیین‌شده رسید.', 'Target price reached.', 'high', 'telegram', 1);
 INSERT OR IGNORE INTO referral_reward_tiers (invite_count, token_amount, bonus_spins, is_enabled, sort_order) VALUES (1, 50, 0, 1, 1), (3, 150, 1, 1, 2), (5, 300, 2, 1, 3), (10, 750, 5, 1, 4);
-INSERT INTO _schema_migrations (version, name, checksum, status, applied_at, rolled_back_at) VALUES ('1.4.0-batch2a-admin-core', 'batch2a_admin_core_sqlite_schema', '673b2dd6b43f5a45', 'applied', unixepoch(), NULL) ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum, status = 'applied', applied_at = unixepoch(), rolled_back_at = NULL;
+INSERT INTO _schema_migrations (version, name, checksum, status, applied_at, rolled_back_at) VALUES ('1.5.0-batch4d-d-recovery-retention', 'batch4d_d_pending_refunds_recovery', 'ad0816d913d33470', 'applied', unixepoch(), NULL) ON CONFLICT(version) DO UPDATE SET checksum = excluded.checksum, status = 'applied', applied_at = unixepoch(), rolled_back_at = NULL;

@@ -173,9 +173,9 @@ describe("Batch 2A — Admin Platform Foundation & Core Admin Parity Suite", () 
     const rawDb = createSqliteSdkAdapter(sqlite);
     const runner = await import("../tgcloud/lib/migration-runner.js");
 
-    assert.strictEqual(runner.SCHEMA_VERSION, "1.4.0-batch2a-admin-core");
-    assert.strictEqual(runner.SCHEMA_CHECKSUM, "673b2dd6b43f5a45");
-    assert.strictEqual(await runner.computeCanonicalSchemaChecksum(), "673b2dd6b43f5a45");
+    assert.strictEqual(runner.SCHEMA_VERSION, "1.5.0-batch4d-d-recovery-retention");
+    assert.strictEqual(runner.SCHEMA_CHECKSUM, "ad0816d913d33470");
+    assert.strictEqual(await runner.computeCanonicalSchemaChecksum(), "ad0816d913d33470");
 
     const up1 = await runner.migrateUp(rawDb);
     assert.strictEqual(up1.ok, true);

@@ -33,6 +33,10 @@ import {
   runOpportunisticOutboxDrain,
   shouldTriggerOpportunisticDrainForRpc,
 } from "../lib/outbox-runner.js";
+import {
+  runOpportunisticRecoveryAndRetention,
+  shouldTriggerOpportunisticRecoveryForRpc,
+} from "../lib/recovery-runner.js";
 
 export const MAX_RPC_BODY_BYTES = 262144; // 256 KB
 export const MAX_UPLOAD_IMAGE_RPC_BODY_BYTES = 1048576; // 1 MB (upload-image only)
@@ -826,6 +830,20 @@ export function createRpcEndpointHandler(options = {}) {
         String(platformInitData.user.id ?? "").trim() !== ""
     );
 
+    const effectivePrefix = options.prefix ?? ctx?.prefix ?? "";
+    let effectiveNowSec;
+    if (ctx?.nowSec !== undefined) {
+      effectiveNowSec = Number(ctx.nowSec);
+    } else if (options.nowSec !== undefined) {
+      effectiveNowSec = Number(options.nowSec);
+    } else if (typeof requestInput.nowMs === "function") {
+      effectiveNowSec = Math.floor(Number(requestInput.nowMs()) / 1000);
+    } else if (typeof requestInput.nowMs === "number") {
+      effectiveNowSec = Math.floor(requestInput.nowMs / 1000);
+    } else {
+      effectiveNowSec = Math.floor(Date.now() / 1000);
+    }
+
     if (
       shouldTriggerOpportunisticDrainForRpc({
         method: validated.method,
@@ -838,20 +856,6 @@ export function createRpcEndpointHandler(options = {}) {
       })
     ) {
       const effectiveApi = options.apiClient || ctx?.api || nativeApi || null;
-      const effectivePrefix = options.prefix ?? ctx?.prefix ?? "";
-      let effectiveNowSec;
-      if (ctx?.nowSec !== undefined) {
-        effectiveNowSec = Number(ctx.nowSec);
-      } else if (options.nowSec !== undefined) {
-        effectiveNowSec = Number(options.nowSec);
-      } else if (typeof requestInput.nowMs === "function") {
-        effectiveNowSec = Math.floor(Number(requestInput.nowMs()) / 1000);
-      } else if (typeof requestInput.nowMs === "number") {
-        effectiveNowSec = Math.floor(requestInput.nowMs / 1000);
-      } else {
-        effectiveNowSec = Math.floor(Date.now() / 1000);
-      }
-
       await runOpportunisticOutboxDrain(app.publicDb, {
         apiClient: effectiveApi,
         prefix: effectivePrefix,
@@ -860,6 +864,30 @@ export function createRpcEndpointHandler(options = {}) {
         batchSize: options.opportunisticOutboxBatchSize,
         sendTimeoutMs: options.opportunisticOutboxTimeoutMs,
         InputFileClass: options.InputFileClass,
+      });
+    }
+
+    if (
+      shouldTriggerOpportunisticRecoveryForRpc({
+        method: validated.method,
+        pathname: validated.pathname,
+        status,
+        hasVerifiedPlatformUser,
+        disableOpportunisticRecovery:
+          options.disableOpportunisticRecovery === true ||
+          ctx?.disableOpportunisticRecovery === true,
+      })
+    ) {
+      await runOpportunisticRecoveryAndRetention(app.publicDb, {
+        prefix: effectivePrefix,
+        source: "rpc",
+        nowSec: effectiveNowSec,
+        batchSize: options.opportunisticRecoveryBatchSize,
+        leaseTimeoutSeconds: options.opportunisticRecoveryLeaseTimeoutSeconds,
+        includeRetention: options.opportunisticRecoveryIncludeRetention,
+        retentionLimit: options.opportunisticRecoveryRetentionLimit,
+        maxRetries: options.opportunisticRecoveryMaxRetries,
+        retryBackoffBaseSeconds: options.opportunisticRecoveryBackoffBaseSeconds,
       });
     }
     const respHeaders = {};

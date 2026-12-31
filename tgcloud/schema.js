@@ -762,6 +762,10 @@ export const pendingRefunds = table("pending_refunds", {
   status: text("status").notNull().default("pending"),
   retryCount: integer("retry_count").notNull().default(0),
   lastRetryAt: integer("last_retry_at", { mode: "timestamp" }),
+  claimToken: text("claim_token"),
+  claimedAt: integer("claimed_at", { mode: "timestamp" }),
+  nextRetryAt: integer("next_retry_at", { mode: "timestamp" }),
+  lastError: text("last_error"),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
 }, (t) => ({

@@ -127,14 +127,14 @@ test("3. Column-level parity across all 57 tables between migration-runner and s
 test("4. Schema version and deterministic checksum integrity", async () => {
   const runner = await import(migrationRunnerPath);
 
-  assert.strictEqual(runner.SCHEMA_VERSION, "1.4.0-batch2a-admin-core");
-  assert.strictEqual(runner.SCHEMA_CHECKSUM, "673b2dd6b43f5a45");
+  assert.strictEqual(runner.SCHEMA_VERSION, "1.5.0-batch4d-d-recovery-retention");
+  assert.strictEqual(runner.SCHEMA_CHECKSUM, "ad0816d913d33470");
 
   const computed = await runner.computeCanonicalSchemaChecksum();
   assert.strictEqual(
     computed,
     runner.SCHEMA_CHECKSUM,
-    "computeCanonicalSchemaChecksum() must match deterministic 16-character checksum 673b2dd6b43f5a45"
+    "computeCanonicalSchemaChecksum() must match deterministic 16-character checksum ad0816d913d33470"
   );
 });
 

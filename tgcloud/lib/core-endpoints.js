@@ -1558,25 +1558,81 @@ export function createCoreEndpointHandlers({
     return `VPN-${compactDate}-${suffix}`;
   }
 
-  async function persistFailedRefundRecord(db, { userId, amount, refundRefId, originalRefId, source, description, metadata = {} }) {
+  function sanitizePendingRefundDiagnostic(err) {
+    const raw = err instanceof Error ? err.message : String(err || "Unknown persistence error");
+    return raw
+      .replace(/bot\d+:[A-Za-z0-9_-]+/gi, "bot[REDACTED]")
+      .replace(/app\d+:[A-Za-z0-9_-]+/gi, "app[REDACTED]")
+      .replace(/\bgithub_pat_[A-Za-z0-9_]+\b/g, "[REDACTED_PAT]")
+      .replace(/\bgh[pousr]_[A-Za-z0-9_]+\b/g, "[REDACTED_PAT]")
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+      .replace(/\b\d{6,12}:[A-Za-z0-9_-]{25,}\b/g, "[REDACTED_TOKEN]")
+      .slice(0, 180);
+  }
+
+  async function persistFailedRefundRecord(
+    db,
+    { userId, amount, refundRefId, originalRefId, source, description, metadata = {}, nowSec: payloadNowSec }
+  ) {
+    const cleanUid = String(userId ?? "").trim();
+    const numericAmount = Number(amount);
+    const cleanRefundRefId = String(refundRefId ?? "").trim();
+    const cleanSource = String(source || "system").trim() || "system";
+    const effectiveNowSec =
+      Number.isFinite(Number(payloadNowSec)) && Number(payloadNowSec) > 0
+        ? Math.floor(Number(payloadNowSec))
+        : Math.floor(Date.now() / 1000);
+
+    if (!cleanUid || !Number.isSafeInteger(numericAmount) || numericAmount <= 0 || cleanRefundRefId.length < 3) {
+      const safeError = "Invalid pending_refunds payload invariants";
+      console.warn("[pending_refunds] invalid fallback record rejected", {
+        source: cleanSource,
+        errorCode: "INVALID_PENDING_REFUND_INPUT",
+      });
+      return {
+        ok: false,
+        persisted: false,
+        errorCode: "INVALID_PENDING_REFUND_INPUT",
+        safeError,
+      };
+    }
+
     try {
-      await db.run(
+      const res = await db.run(
         `INSERT INTO ${p}pending_refunds
-           (user_id, amount, refund_ref_id, original_ref_id, source, description, metadata, status)
-         VALUES (:uid, :amt, :rref, :oref, :src, :desc, :meta, 'pending')
+           (user_id, amount, refund_ref_id, original_ref_id, source, description, metadata, status, created_at, updated_at)
+         VALUES (:uid, :amt, :rref, :oref, :src, :desc, :meta, 'pending', :nowSec, :nowSec)
          ON CONFLICT(refund_ref_id) WHERE status = 'pending' DO NOTHING`,
         {
-          ":uid": String(userId),
-          ":amt": Number(amount),
-          ":rref": String(refundRefId),
+          ":uid": cleanUid,
+          ":amt": numericAmount,
+          ":rref": cleanRefundRefId,
           ":oref": originalRefId ? String(originalRefId) : null,
-          ":src": String(source || "system"),
+          ":src": cleanSource,
           ":desc": String(description || "Pending auto-refund"),
           ":meta": JSON.stringify(metadata || {}),
+          ":nowSec": effectiveNowSec,
         }
       );
-    } catch {
-      // Non-fatal fallback
+      const affected = Number(res?.rowsAffected ?? res?.changes ?? 0);
+      return {
+        ok: true,
+        persisted: true,
+        duplicatePending: affected === 0,
+      };
+    } catch (err) {
+      const safeError = sanitizePendingRefundDiagnostic(err);
+      console.warn("[pending_refunds] failed to persist fallback refund record", {
+        source: cleanSource,
+        errorCode: "PENDING_REFUND_PERSIST_FAILED",
+        safeError,
+      });
+      return {
+        ok: false,
+        persisted: false,
+        errorCode: "PENDING_REFUND_PERSIST_FAILED",
+        safeError,
+      };
     }
   }
 
@@ -3518,7 +3574,7 @@ export function createCoreEndpointHandlers({
           );
           return { refunded: true, pendingSaved: false };
         } catch {
-          await persistFailedRefundRecord(ctx.db, {
+          const persistRes = await persistFailedRefundRecord(ctx.db, {
             userId: uid,
             amount: debitedAmount,
             refundRefId,
@@ -3531,9 +3587,15 @@ export function createCoreEndpointHandlers({
               price,
               direction,
               debited_amount: debitedAmount,
+              originalTxId: chargedTx.id,
             },
+            nowSec,
           });
-          return { refunded: false, pendingSaved: true };
+          return {
+            refunded: false,
+            pendingSaved: Boolean(persistRes?.persisted),
+            ...(persistRes?.ok ? {} : { pendingError: persistRes?.errorCode || "PENDING_REFUND_PERSIST_FAILED" }),
+          };
         }
       }
 
@@ -5466,14 +5528,18 @@ export function createCoreEndpointHandlers({
             },
             { prefix: p, nowSec }
           ).catch(async () => {
-            await persistFailedRefundRecord(ctx.db, {
+            return await persistFailedRefundRecord(ctx.db, {
               userId: uid,
               amount: cost,
               refundRefId: `refund:tx:${debitRes.transaction.id}`,
               originalRefId: refId,
               source: "cosmetic",
               description: "Auto-refund on cosmetic ownership failure",
-              metadata: { cosmetic_id: cosmeticId },
+              metadata: {
+                cosmetic_id: cosmeticId,
+                originalTxId: debitRes.transaction.id,
+              },
+              nowSec,
             });
           });
         }
@@ -5604,14 +5670,18 @@ export function createCoreEndpointHandlers({
             },
             { prefix: p, nowSec }
           ).catch(async () => {
-            await persistFailedRefundRecord(ctx.db, {
+            return await persistFailedRefundRecord(ctx.db, {
               userId: uid,
               amount: cost,
               refundRefId: `refund:tx:${debitRes.transaction.id}`,
               originalRefId: refId,
               source: "cosmetic",
               description: `Refund: cosmetic ${cosmeticId} ownership failed`,
-              metadata: { cosmetic_id: cosmeticId },
+              metadata: {
+                cosmetic_id: cosmeticId,
+                originalTxId: debitRes.transaction.id,
+              },
+              nowSec,
             });
           });
         }
@@ -5957,14 +6027,19 @@ export function createCoreEndpointHandlers({
           },
           { prefix: p, nowSec }
         ).catch(async () => {
-          await persistFailedRefundRecord(ctx.db, {
+          return await persistFailedRefundRecord(ctx.db, {
             userId: uid,
             amount: plan.costAb,
             refundRefId: `${refId}_refund`,
             originalRefId: refId,
             source: "vpn",
             description: `Refund: VPN ${plan.gb}GB purchase failed`,
-            metadata: { reason: "purchase_record_failure", plan_id: plan.id },
+            metadata: {
+              reason: "purchase_record_failure",
+              plan_id: plan.id,
+              originalTxId: debitRes.transaction.id,
+            },
+            nowSec,
           });
         });
 

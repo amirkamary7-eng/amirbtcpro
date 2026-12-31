@@ -1006,9 +1006,219 @@ export async function debitTokens(
   }
 }
 
+function parseRefundMetadataSafe(rawMeta) {
+  if (!rawMeta) return {};
+  if (typeof rawMeta === "object" && !Array.isArray(rawMeta)) return rawMeta;
+  if (typeof rawMeta === "string") {
+    try {
+      const parsed = JSON.parse(rawMeta);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function hasPresentRefundMetaValue(val) {
+  return val !== null && val !== undefined && String(val).trim() !== "";
+}
+
+function parseStrictPositiveRefundTxId(val) {
+  if (typeof val === "boolean" || typeof val === "object") return null;
+  const str = String(val).trim();
+  if (!/^\d+$/.test(str)) return null;
+  const num = Number(str);
+  if (!Number.isSafeInteger(num) || num <= 0) return null;
+  return num;
+}
+
+function buildRefundMatchPredicateInternal(
+  tableAlias = "",
+  candidateRefs = [],
+  { origTxId = null, origRefId = "" } = {},
+  paramPrefix = ":rFence"
+) {
+  const prefix = tableAlias ? `${tableAlias}.` : "";
+  const numericTxId = hasPresentRefundMetaValue(origTxId) ? parseStrictPositiveRefundTxId(origTxId) : null;
+  const cleanOrigRef = origRefId != null ? String(origRefId).trim() : "";
+  const uniqueRefs = [...new Set((candidateRefs || []).map((r) => String(r || "").trim()).filter(Boolean))];
+
+  const bindParams = {};
+  const orParts = [];
+
+  if (uniqueRefs.length > 0) {
+    const candPlaceholders = [];
+    for (let i = 0; i < uniqueRefs.length; i++) {
+      const key = `${paramPrefix}Cand${i}`;
+      candPlaceholders.push(key);
+      bindParams[key] = uniqueRefs[i];
+    }
+    orParts.push(`${prefix}ref_id IN (${candPlaceholders.join(", ")})`);
+  }
+
+  const metaParts = [];
+  if (numericTxId !== null) {
+    bindParams[`${paramPrefix}TxIdStr`] = String(numericTxId);
+    metaParts.push(`(
+        json_type(${prefix}metadata, '$.refundedTxId') IN ('integer', 'text')
+        AND CAST(json_extract(${prefix}metadata, '$.refundedTxId') AS TEXT) = ${paramPrefix}TxIdStr
+      )`);
+    metaParts.push(`(
+        json_type(${prefix}metadata, '$.originalTxId') IN ('integer', 'text')
+        AND CAST(json_extract(${prefix}metadata, '$.originalTxId') AS TEXT) = ${paramPrefix}TxIdStr
+      )`);
+  }
+  if (cleanOrigRef !== "") {
+    bindParams[`${paramPrefix}OrigRef`] = cleanOrigRef;
+    metaParts.push(`(
+        json_type(${prefix}metadata, '$.refundedRefId') = 'text'
+        AND json_extract(${prefix}metadata, '$.refundedRefId') = ${paramPrefix}OrigRef
+      )`);
+  }
+
+  if (metaParts.length > 0) {
+    orParts.push(`(
+    ${prefix}tx_type IN ('refund', 'marketplace_refund')
+    AND json_valid(${prefix}metadata) = 1
+    AND (
+      ${metaParts.join("\n      OR ")}
+    )
+  )`);
+  }
+
+  if (orParts.length === 0) {
+    return { predicateSql: "0 = 1", bindParams: {} };
+  }
+
+  return {
+    predicateSql: `(${orParts.join(" OR ")})`,
+    bindParams,
+  };
+}
+
+/**
+ * Builds a SQLite WHERE predicate matching any compensating refund row in `token_transactions`
+ * for an original debit (`origTxId`, `origRefId`) across both candidate `ref_id` values and
+ * structured refund metadata (`refundedTxId`, `originalTxId`, `refundedRefId`).
+ */
+export function buildRefundMatchPredicate(
+  tableAlias = "",
+  candidateRefs = [],
+  origTxId,
+  origRefId = "",
+  paramPrefix = ":rFence"
+) {
+  const numericTxId = Number(origTxId);
+  if (!Number.isSafeInteger(numericTxId) || numericTxId <= 0) {
+    throw new Error(`WALLET_REFUND_INVALID_TARGET: Invalid originalTxId (${origTxId})`);
+  }
+  return buildRefundMatchPredicateInternal(
+    tableAlias,
+    candidateRefs,
+    { origTxId: numericTxId, origRefId },
+    paramPrefix
+  );
+}
+
+/**
+ * Builds a SQLite WHERE predicate matching archived refund rows in `token_transactions_archive`
+ * using the same shared `ref_id` and metadata-link rules as live ledger lookups, while tolerating
+ * missing `origTxId` or `origRefId` when the original debit row has already been archived.
+ */
+export function buildArchivedRefundMatchPredicate(
+  tableAlias = "",
+  candidateRefs = [],
+  { origTxId = null, origRefId = "" } = {},
+  paramPrefix = ":aFence"
+) {
+  return buildRefundMatchPredicateInternal(
+    tableAlias,
+    candidateRefs,
+    { origTxId, origRefId },
+    paramPrefix
+  );
+}
+
+/**
+ * Validates that an existing refund row matches the target original debit without conflicts.
+ * Fails closed on user, amount, tx_type, status, or contradictory target metadata (including
+ * simultaneous `refundedTxId` and `originalTxId` with differing or malformed values).
+ */
+export function validateRefundTxRecord(existingTx, { userId, refundAmount, origTxId = null, origRefId = "" }) {
+  if (!existingTx) {
+    return { ok: false, reason: "Missing existing refund transaction" };
+  }
+  const sameUser = String(existingTx.user_id) === String(userId);
+  const sameAmount = Number(existingTx.amount) === Number(refundAmount);
+  const validType = ["refund", "marketplace_refund"].includes(String(existingTx.tx_type));
+  const isCompleted = String(existingTx.status) === "completed";
+  if (!sameUser || !sameAmount || !validType || !isCompleted) {
+    return {
+      ok: false,
+      reason: `Existing row bound to (user_id=${existingTx.user_id}, amount=${existingTx.amount}, tx_type=${existingTx.tx_type}, status=${existingTx.status})`,
+    };
+  }
+
+  const meta = parseRefundMetadataSafe(existingTx.metadata);
+  const hasRefundedTxId = hasPresentRefundMetaValue(meta.refundedTxId);
+  const hasOriginalTxId = hasPresentRefundMetaValue(meta.originalTxId);
+  const parsedRefundedTxId = hasRefundedTxId ? parseStrictPositiveRefundTxId(meta.refundedTxId) : null;
+  const parsedOriginalTxId = hasOriginalTxId ? parseStrictPositiveRefundTxId(meta.originalTxId) : null;
+
+  if (hasRefundedTxId && parsedRefundedTxId === null) {
+    return {
+      ok: false,
+      reason: `Existing refund metadata contains invalid refundedTxId "${String(meta.refundedTxId)}"`,
+    };
+  }
+  if (hasOriginalTxId && parsedOriginalTxId === null) {
+    return {
+      ok: false,
+      reason: `Existing refund metadata contains invalid originalTxId "${String(meta.originalTxId)}"`,
+    };
+  }
+  if (hasRefundedTxId && hasOriginalTxId && parsedRefundedTxId !== parsedOriginalTxId) {
+    return {
+      ok: false,
+      reason: `Existing refund metadata has conflicting refundedTxId #${parsedRefundedTxId} and originalTxId #${parsedOriginalTxId}`,
+    };
+  }
+
+  const hasTargetOrigTxId = hasPresentRefundMetaValue(origTxId);
+  const targetOrigTxId = hasTargetOrigTxId ? Number(origTxId) : null;
+  if (hasTargetOrigTxId) {
+    if (hasRefundedTxId && parsedRefundedTxId !== targetOrigTxId) {
+      return {
+        ok: false,
+        reason: `Existing refund metadata targets different tx #${parsedRefundedTxId} instead of #${origTxId}`,
+      };
+    }
+    if (hasOriginalTxId && parsedOriginalTxId !== targetOrigTxId) {
+      return {
+        ok: false,
+        reason: `Existing refund metadata targets different tx #${parsedOriginalTxId} instead of #${origTxId}`,
+      };
+    }
+  }
+
+  const cleanOrigRef = origRefId != null ? String(origRefId).trim() : "";
+  const metaOrigRef = meta.refundedRefId != null ? String(meta.refundedRefId).trim() : "";
+  if (cleanOrigRef && metaOrigRef && metaOrigRef !== cleanOrigRef) {
+    return {
+      ok: false,
+      reason: `Existing refund metadata targets different ref "${metaOrigRef}" instead of "${cleanOrigRef}"`,
+    };
+  }
+
+  return { ok: true };
+}
+
 /**
  * Refunds a previous debit transaction by appending a compensating credit entry to `token_transactions`.
- * Never mutates or deletes the original debit row. Guaranteed idempotent via `refund:tx:${originalTx.id}`.
+ * Never mutates or deletes the original debit row. Enforces single-refund uniqueness at the SQLite
+ * write-lock boundary (`INSERT ... SELECT ... WHERE NOT EXISTS (...)`) across canonical (`refund:tx:${id}`),
+ * legacy (`${origRef}_refund`), and metadata-linked variants.
  */
 export async function refundTransaction(
   db,
@@ -1040,103 +1250,288 @@ export async function refundTransaction(
     );
   }
 
-  const refundAmount = Math.abs(Number(origTx.amount));
+  const refundAmount = assertPositiveInteger(Math.abs(Number(origTx.amount)), "refundTransaction");
+  const canonicalRefId = `refund:tx:${origTx.id}`;
   const explicitRefId = refId != null ? String(refId).trim() : "";
-  const deterministicRefId = explicitRefId || `refund:tx:${origTx.id}`;
+  const deterministicRefId = assertValidRefId(explicitRefId || canonicalRefId, "refundTransaction");
   const origRefId = origTx.ref_id != null ? String(origTx.ref_id).trim() : "";
+  const skipPendingSettlement = Boolean(options.skipPendingSettlement);
 
-  const creditRes = await creditTokens(
-    db,
-    {
-      userId: origTx.user_id,
-      amount: refundAmount,
-      txType: "refund",
-      description: `${reason} (Refund of tx #${origTx.id})`,
-      refId: deterministicRefId,
-      source,
-      metadata: {
-        ...metadata,
-        refundedTxId: origTx.id,
-        refundedRefId: origTx.ref_id,
-        reason,
-      },
-      nowSec,
-    },
-    { ...options, nowSec }
+  // Split-ref reconciliation across all candidate refund refs + metadata linkage:
+  // Handles callers using `${origRefId}_refund` vs `refund:tx:${origTx.id}` vs custom refs cleanly.
+  const rawCandidateRefs = [
+    deterministicRefId,
+    canonicalRefId,
+    origRefId ? `${origRefId}_refund` : null,
+    ...(Array.isArray(options.extraCandidateRefs) ? options.extraCandidateRefs : []),
+  ];
+  const candidateRefs = [...new Set(rawCandidateRefs.map((r) => String(r || "").trim()).filter(Boolean))];
+  const { predicateSql: selectMatchPredSql, bindParams: selectMatchParams } = buildRefundMatchPredicate(
+    "",
+    candidateRefs,
+    origTx.id,
+    origRefId,
+    ":rSel"
+  );
+  const { predicateSql: fenceMatchPredSql, bindParams: fenceMatchParams } = buildRefundMatchPredicate(
+    "prev",
+    candidateRefs,
+    origTx.id,
+    origRefId,
+    ":rFence"
   );
 
-  // Priority 1: settle ONLY the exact matching pending_refunds row by unique refund_ref_id
-  // (guaranteed <= 1 pending row by idx_pending_refunds_ref_id), rejecting any row whose
-  // non-empty original_ref_id conflicts with origTx.ref_id.
-  const origCompatClause = origRefId
-    ? "AND (original_ref_id IS NULL OR TRIM(original_ref_id) = '' OR original_ref_id = :origRefId)"
-    : "";
-  const primaryParams = {
-    ":uid": origTx.user_id,
-    ":amt": refundAmount,
-    ":refundRefId": deterministicRefId,
-    ":nowSec": nowSec,
-  };
-  if (origRefId) {
-    primaryParams[":origRefId"] = origRefId;
+  async function findRefundMatches() {
+    return (
+      (await db.all(
+        `SELECT * FROM ${p}token_transactions
+         WHERE ${selectMatchPredSql}
+         ORDER BY id ASC`,
+        selectMatchParams
+      )) || []
+    );
   }
 
-  const primarySettle = await db.run(
-    `UPDATE ${p}pending_refunds
-     SET status = 'completed', updated_at = :nowSec
-     WHERE user_id = :uid
-       AND status = 'pending'
-       AND amount = :amt
-       AND refund_ref_id = :refundRefId
-       ${origCompatClause}
-       AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
-    primaryParams
-  );
-  const primaryAffected = Number(primarySettle?.rowsAffected ?? primarySettle?.changes ?? 0);
+  async function settleMatchingPendingRefund(matchedReconciledRef = null) {
+    if (skipPendingSettlement) return;
+    // Priority 1: settle ONLY the exact matching pending_refunds row by unique refund_ref_id
+    // (or matched split-ref when reconciled), rejecting any row whose non-empty original_ref_id
+    // conflicts with origTx.ref_id.
+    const origCompatClause = origRefId
+      ? "AND (original_ref_id IS NULL OR TRIM(original_ref_id) = '' OR original_ref_id = :origRefId)"
+      : "";
+    const settleRefTargets = [deterministicRefId];
+    if (matchedReconciledRef && matchedReconciledRef !== deterministicRefId) {
+      settleRefTargets.push(matchedReconciledRef);
+    }
+    const primaryParams = {
+      ":uid": origTx.user_id,
+      ":amt": refundAmount,
+      ":refundRefId0": settleRefTargets[0],
+      ":nowSec": nowSec,
+    };
+    let refundRefClause = "AND refund_ref_id = :refundRefId0";
+    if (settleRefTargets.length > 1) {
+      primaryParams[":refundRefId1"] = settleRefTargets[1];
+      refundRefClause = "AND refund_ref_id IN (:refundRefId0, :refundRefId1)";
+    }
+    if (origRefId) {
+      primaryParams[":origRefId"] = origRefId;
+    }
 
-  // Priority 2 (Fail-Closed fallback): only if Priority 1 affected 0 rows, caller did NOT pass
-  // an explicit custom refund refId, origTx.ref_id is non-empty, AND there is EXACTLY ONE
-  // pending row matching original_ref_id. Zero or >1 ambiguous rows settle 0 rows.
-  if (primaryAffected === 0 && !explicitRefId && origRefId) {
-    const candidates = await db.all(
-      `SELECT id FROM ${p}pending_refunds
+    const primarySettle = await db.run(
+      `UPDATE ${p}pending_refunds
+       SET status = 'completed',
+           claim_token = NULL,
+           claimed_at = NULL,
+           next_retry_at = NULL,
+           last_error = NULL,
+           updated_at = :nowSec
        WHERE user_id = :uid
          AND status = 'pending'
          AND amount = :amt
-         AND original_ref_id = :origRefId
-       LIMIT 2`,
-      {
-        ":uid": origTx.user_id,
-        ":amt": refundAmount,
-        ":origRefId": origRefId,
-      }
+         ${refundRefClause}
+         ${origCompatClause}
+         AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+      primaryParams
     );
-    if (Array.isArray(candidates) && candidates.length === 1 && candidates[0]?.id != null) {
-      await db.run(
-        `UPDATE ${p}pending_refunds
-         SET status = 'completed', updated_at = :nowSec
-         WHERE id = :targetId
-           AND user_id = :uid
+    const primaryAffected = Number(primarySettle?.rowsAffected ?? primarySettle?.changes ?? 0);
+
+    // Priority 2 (Fail-Closed fallback): only if Priority 1 affected 0 rows, caller did NOT pass
+    // an explicit custom refund refId, origTx.ref_id is non-empty, AND there is EXACTLY ONE
+    // pending row matching original_ref_id. Zero or >1 ambiguous rows settle 0 rows.
+    if (primaryAffected === 0 && !explicitRefId && origRefId) {
+      const candidates = await db.all(
+        `SELECT id FROM ${p}pending_refunds
+         WHERE user_id = :uid
            AND status = 'pending'
            AND amount = :amt
            AND original_ref_id = :origRefId
-           AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+         LIMIT 2`,
         {
-          ":targetId": candidates[0].id,
           ":uid": origTx.user_id,
           ":amt": refundAmount,
           ":origRefId": origRefId,
-          ":nowSec": nowSec,
         }
       );
+      if (Array.isArray(candidates) && candidates.length === 1 && candidates[0]?.id != null) {
+        await db.run(
+          `UPDATE ${p}pending_refunds
+           SET status = 'completed',
+               claim_token = NULL,
+               claimed_at = NULL,
+               next_retry_at = NULL,
+               last_error = NULL,
+               updated_at = :nowSec
+           WHERE id = :targetId
+             AND user_id = :uid
+             AND status = 'pending'
+             AND amount = :amt
+             AND original_ref_id = :origRefId
+             AND ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+          {
+            ":targetId": candidates[0].id,
+            ":uid": origTx.user_id,
+            ":amt": refundAmount,
+            ":origRefId": origRefId,
+            ":nowSec": nowSec,
+          }
+        );
+      }
     }
   }
 
-  return {
-    ...creditRes,
+  async function reconcileMatchedRefunds(matches, { checkFenceFirst = false } = {}) {
+    if (matches.length > 1) {
+      throw new Error(
+        `REFUND_SPLIT_REF_CONFLICT [refundTransaction]: Multiple compensating refund transactions found for debit tx #${origTx.id}`
+      );
+    }
+    if (matches.length === 1) {
+      if (checkFenceFirst) {
+        const fenceOk = await db.get(
+          `SELECT 1 AS ok FROM (SELECT 1) WHERE ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+          { ":uid": origTx.user_id, ":nowSec": nowSec }
+        );
+        if (!fenceOk) {
+          throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+        }
+      }
+      const existingTx = matches[0];
+      const check = validateRefundTxRecord(existingTx, {
+        userId: origTx.user_id,
+        refundAmount,
+        origTxId: origTx.id,
+        origRefId,
+      });
+      if (!check.ok) {
+        throw new Error(
+          `IDEMPOTENCY_CONFLICT_MISMATCH [refundTransaction]: ref_id "${existingTx.ref_id}" conflict (${check.reason}), cannot reuse for (user_id=${origTx.user_id}, amount=${refundAmount}, tx_type=refund)`
+        );
+      }
+      await settleMatchingPendingRefund(String(existingTx.ref_id || ""));
+      const bal = await getBalance(db, origTx.user_id, options);
+      return {
+        ok: true,
+        idempotent: true,
+        reconciled: String(existingTx.ref_id || "") !== deterministicRefId,
+        transaction: existingTx,
+        balance: bal.balance,
+        seq: bal.seq,
+        refundedTxId: origTx.id,
+        refundAmount,
+      };
+    }
+    return null;
+  }
+
+  // Fast-path pre-check before write
+  const existingRefundMatches = await findRefundMatches();
+  const preMatched = await reconcileMatchedRefunds(existingRefundMatches, { checkFenceFirst: true });
+  if (preMatched) {
+    return preMatched;
+  }
+
+  // Atomic SQLite write-lock guarded INSERT:
+  // Enforces wallet fence + single-refund NOT EXISTS atomically inside the DB statement so
+  // concurrent split-ref callers can never double-credit even if both passed the JS pre-check.
+  const metaPayload =
+    metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata : {};
+  const metaStr = JSON.stringify({
+    ...metaPayload,
     refundedTxId: origTx.id,
-    refundAmount,
+    refundedRefId: origTx.ref_id,
+    reason,
+  });
+  const userExistsPred = options.requireActiveUser
+    ? `EXISTS (SELECT 1 FROM ${p}users u WHERE u.telegram_id = :uid) AND `
+    : "";
+
+  const insertSql = `INSERT INTO ${p}token_transactions
+     (user_id, amount, tx_type, description, ref_id, status, source, metadata)
+     SELECT :uid, :amt, 'refund', :desc, :ref, 'completed', :src, :meta
+     FROM (SELECT 1)
+     WHERE ${userExistsPred}${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}
+       AND NOT EXISTS (
+         SELECT 1 FROM ${p}token_transactions prev
+         WHERE ${fenceMatchPredSql}
+       )`;
+
+  const bindParams = {
+    ":uid": String(origTx.user_id),
+    ":amt": refundAmount,
+    ":desc": `${reason} (Refund of tx #${origTx.id})`,
+    ":ref": deterministicRefId,
+    ":src": String(source || "refund_engine"),
+    ":meta": metaStr,
+    ":nowSec": nowSec,
+    ...fenceMatchParams,
   };
+
+  try {
+    const res = await db.run(insertSql, bindParams);
+    const affected = Number(res?.rowsAffected ?? res?.changes ?? (res?.rows ? res.rows.length : 0));
+
+    if (affected === 0) {
+      const postFenceOk = await db.get(
+        `SELECT 1 AS ok FROM (SELECT 1) WHERE ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+        { ":uid": origTx.user_id, ":nowSec": nowSec }
+      );
+      if (!postFenceOk) {
+        throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+      }
+
+      const racedMatches = await findRefundMatches();
+      const racedResult = await reconcileMatchedRefunds(racedMatches, { checkFenceFirst: false });
+      if (racedResult) {
+        return racedResult;
+      }
+
+      throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+    }
+
+    const tx =
+      (res?.rows && res.rows[0]) ||
+      (await db.get(
+        `SELECT * FROM ${p}token_transactions WHERE ref_id = :ref`,
+        { ":ref": deterministicRefId }
+      ));
+    if (!tx) {
+      throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+    }
+
+    await settleMatchingPendingRefund(null);
+    const bal = await getBalance(db, origTx.user_id, options);
+    return {
+      ok: true,
+      idempotent: false,
+      transaction: tx,
+      balance: bal.balance,
+      seq: bal.seq,
+      refundedTxId: origTx.id,
+      refundAmount,
+    };
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (msg.includes("UNIQUE constraint failed") && msg.includes("ref_id")) {
+      const postFenceOk = await db.get(
+        `SELECT 1 AS ok FROM (SELECT 1) WHERE ${buildWalletFenceWhereClause(p, ":uid", ":nowSec")}`,
+        { ":uid": origTx.user_id, ":nowSec": nowSec }
+      );
+      if (!postFenceOk) {
+        throw new Error("LEDGER_MAINTENANCE_LOCKED: Financial operations are suspended during active maintenance");
+      }
+      const racedMatches = await findRefundMatches();
+      const racedResult = await reconcileMatchedRefunds(racedMatches, { checkFenceFirst: false });
+      if (racedResult) {
+        return racedResult;
+      }
+      throw new Error(
+        `IDEMPOTENCY_CONFLICT_MISMATCH [refundTransaction]: ref_id "${deterministicRefId}" triggered UNIQUE conflict but row was not found`
+      );
+    }
+    throw err;
+  }
 }
 
 function getPreviousCalendarDateStr(dateStr) {

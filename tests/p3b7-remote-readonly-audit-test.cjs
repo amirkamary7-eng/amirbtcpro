@@ -248,8 +248,8 @@ describe("P3-B.7 — Remote Read-Only Database Inspection", () => {
     assert.equal(result.schema.actualCounts.tables, 60);
     assert.equal(result.schema.expectedCounts.indexes, 125);
     assert.equal(result.schema.actualCounts.indexes, 125);
-    assert.equal(result.schema.expectedCounts.incrementalColumns, 2);
-    assert.equal(result.schema.actualCounts.incrementalColumns, 2);
+    assert.equal(result.schema.expectedCounts.incrementalColumns, 6);
+    assert.equal(result.schema.actualCounts.incrementalColumns, 6);
     assert.equal(result.schema.legacyIdempotencyIndexNeedsUpgrade, false);
     assert.equal(result.schema.ok, true);
 
