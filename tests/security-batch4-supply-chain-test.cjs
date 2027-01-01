@@ -29,11 +29,22 @@ const PKG = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
 const WF_FILES = ['.github/workflows/deploy-production.yml', '.github/workflows/deploy-staging.yml']
   .map((f) => ({ file: f, src: fs.readFileSync(path.join(__dirname, '..', f), 'utf8') }));
 const HEADERS_FILE = (() => {
-  const out = path.join(__dirname, '..', 'webapp', 'pages-dist', '_headers');
-  if (!fs.existsSync(out)) {
-    require('node:child_process').execSync('node scripts/prepare-pages.mjs', { cwd: path.join(__dirname, '..'), stdio: 'pipe' });
+  // Build into an isolated temp directory (same PAGES_OUTPUT_DIR pattern as
+  // tests/h1-pages-api-routing-test.cjs) so parallel test runs never race on
+  // shared webapp/pages-dist/.
+  const { execFileSync } = require('node:child_process');
+  const os = require('node:os');
+  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amirbtc-b4-headers-'));
+  try {
+    execFileSync('node', ['scripts/prepare-pages.mjs'], {
+      cwd: path.join(__dirname, '..'),
+      env: { ...process.env, PAGES_OUTPUT_DIR: distDir },
+      stdio: 'pipe',
+    });
+    return fs.readFileSync(path.join(distDir, '_headers'), 'utf8');
+  } finally {
+    fs.rmSync(distDir, { recursive: true, force: true });
   }
-  return fs.readFileSync(out, 'utf8');
 })();
 
 const CHECKOUT_SHA = '11d5960a326750d5838078e36cf38b85af677262';   // actions/checkout v4.4.0

@@ -740,21 +740,59 @@ export function createRpcEndpointHandler(options = {}) {
 
     const platformInitData = ctx && typeof ctx === "object" ? ctx.initData || null : null;
 
+    const rawNowMs = ctx?.nowMs ?? options.nowMs ?? undefined;
+    let nowMsEvaluated = false;
+    let nowMsThrew = false;
+    let nowMsValue = undefined;
+
+    const readNowMsOnce = () => {
+      if (nowMsEvaluated) {
+        return nowMsThrew ? NaN : nowMsValue;
+      }
+      nowMsEvaluated = true;
+      if (typeof rawNowMs === "function") {
+        try {
+          nowMsValue = rawNowMs();
+          return nowMsValue;
+        } catch {
+          nowMsThrew = true;
+          return NaN;
+        }
+      }
+      nowMsValue = rawNowMs;
+      return nowMsValue;
+    };
+
+    const resolveEffectiveNowEpoch = () => {
+      let candidateSec = NaN;
+      if (ctx?.nowSec !== undefined) {
+        candidateSec =
+          typeof ctx.nowSec === "number" || (typeof ctx.nowSec === "string" && ctx.nowSec.trim() !== "")
+            ? Number(ctx.nowSec)
+            : NaN;
+      } else if (options.nowSec !== undefined) {
+        candidateSec =
+          typeof options.nowSec === "number" || (typeof options.nowSec === "string" && options.nowSec.trim() !== "")
+            ? Number(options.nowSec)
+            : NaN;
+      } else if (rawNowMs !== undefined && rawNowMs !== null) {
+        const msVal = readNowMsOnce();
+        const msNum =
+          typeof msVal === "number" || (typeof msVal === "string" && msVal.trim() !== "")
+            ? Number(msVal)
+            : NaN;
+        if (Number.isFinite(msNum) && msNum > 0) {
+          candidateSec = Math.floor(msNum / 1000);
+        }
+      } else {
+        candidateSec = Math.floor(Date.now() / 1000);
+      }
+      return Number.isFinite(candidateSec) && candidateSec > 0 ? candidateSec : NaN;
+    };
+
     // Enforce authenticated Telegram Mini App context on `/api/advertisements/image/:id` over RPC
     if (validated.pathname.startsWith("/api/advertisements/image/")) {
-      const rawNowMs = ctx?.nowMs ?? options.nowMs;
-      let effectiveNowEpoch;
-      if (ctx?.nowSec !== undefined) {
-        effectiveNowEpoch = Number(ctx.nowSec);
-      } else if (options.nowSec !== undefined) {
-        effectiveNowEpoch = Number(options.nowSec);
-      } else if (typeof rawNowMs === "function") {
-        effectiveNowEpoch = Math.floor(Number(rawNowMs()) / 1000);
-      } else if (typeof rawNowMs === "number") {
-        effectiveNowEpoch = Math.floor(rawNowMs / 1000);
-      } else {
-        effectiveNowEpoch = Math.floor(Date.now() / 1000);
-      }
+      const effectiveNowEpoch = resolveEffectiveNowEpoch();
 
       const adImgAuth = validatePlatformInitDataContext(platformInitData, {
         requireAuthDate: true,
@@ -812,7 +850,7 @@ export function createRpcEndpointHandler(options = {}) {
       url: validated.url,
       headers: validated.headers,
       body: safeBody,
-      nowMs: ctx?.nowMs ?? options.nowMs ?? undefined,
+      nowMs: typeof rawNowMs === "function" ? readNowMsOnce : rawNowMs,
       simulateReferralInterruption: ctx?.simulateReferralInterruption ?? options.simulateReferralInterruption ?? undefined,
       [TRUSTED_PLATFORM_AUTH_SYMBOL]: platformInitData,
     };
@@ -821,9 +859,11 @@ export function createRpcEndpointHandler(options = {}) {
     const response = await app.handleRequest(requestInput);
 
     const status = Number(response?.status || 200);
+    const isAuthRejected = status === 401;
 
     const hasVerifiedPlatformUser = Boolean(
-      platformInitData &&
+      !isAuthRejected &&
+        platformInitData &&
         typeof platformInitData === "object" &&
         platformInitData.user &&
         typeof platformInitData.user === "object" &&
@@ -831,20 +871,8 @@ export function createRpcEndpointHandler(options = {}) {
     );
 
     const effectivePrefix = options.prefix ?? ctx?.prefix ?? "";
-    let effectiveNowSec;
-    if (ctx?.nowSec !== undefined) {
-      effectiveNowSec = Number(ctx.nowSec);
-    } else if (options.nowSec !== undefined) {
-      effectiveNowSec = Number(options.nowSec);
-    } else if (typeof requestInput.nowMs === "function") {
-      effectiveNowSec = Math.floor(Number(requestInput.nowMs()) / 1000);
-    } else if (typeof requestInput.nowMs === "number") {
-      effectiveNowSec = Math.floor(requestInput.nowMs / 1000);
-    } else {
-      effectiveNowSec = Math.floor(Date.now() / 1000);
-    }
-
-    if (
+    const shouldDrain =
+      !isAuthRejected &&
       shouldTriggerOpportunisticDrainForRpc({
         method: validated.method,
         pathname: validated.pathname,
@@ -853,8 +881,29 @@ export function createRpcEndpointHandler(options = {}) {
         disableOpportunisticDrain:
           options.disableOpportunisticOutboxDrain === true ||
           ctx?.disableOpportunisticOutboxDrain === true,
-      })
-    ) {
+      });
+
+    const shouldRecover =
+      !isAuthRejected &&
+      shouldTriggerOpportunisticRecoveryForRpc({
+        method: validated.method,
+        pathname: validated.pathname,
+        status,
+        hasVerifiedPlatformUser,
+        disableOpportunisticRecovery:
+          options.disableOpportunisticRecovery === true ||
+          ctx?.disableOpportunisticRecovery === true,
+      });
+
+    let effectiveNowSec = null;
+    if (shouldDrain || shouldRecover) {
+      const resolvedSec = resolveEffectiveNowEpoch();
+      if (Number.isFinite(resolvedSec) && resolvedSec > 0) {
+        effectiveNowSec = resolvedSec;
+      }
+    }
+
+    if (shouldDrain && effectiveNowSec !== null) {
       const effectiveApi = options.apiClient || ctx?.api || nativeApi || null;
       await runOpportunisticOutboxDrain(app.publicDb, {
         apiClient: effectiveApi,
@@ -867,17 +916,7 @@ export function createRpcEndpointHandler(options = {}) {
       });
     }
 
-    if (
-      shouldTriggerOpportunisticRecoveryForRpc({
-        method: validated.method,
-        pathname: validated.pathname,
-        status,
-        hasVerifiedPlatformUser,
-        disableOpportunisticRecovery:
-          options.disableOpportunisticRecovery === true ||
-          ctx?.disableOpportunisticRecovery === true,
-      })
-    ) {
+    if (shouldRecover && effectiveNowSec !== null) {
       await runOpportunisticRecoveryAndRetention(app.publicDb, {
         prefix: effectivePrefix,
         source: "rpc",

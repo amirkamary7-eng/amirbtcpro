@@ -567,7 +567,7 @@ describe("P3-H.5 Security Remediation — Phase 1 Suite", () => {
       },
       {
         db,
-        initData: { auth_date: Math.floor(Date.now() / 1000) - 10, user: { id: 999001, first_name: "Attacker" } },
+        initData: { auth_date: nowSec - 10, user: { id: 999001, first_name: "Attacker" } },
       }
     );
     assert.equal(rpcSpoofRes.status, 403);

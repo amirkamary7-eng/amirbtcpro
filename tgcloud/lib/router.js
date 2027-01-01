@@ -40,6 +40,40 @@ const CORS_HEADERS = Object.freeze({
 
 export const TRUSTED_PLATFORM_AUTH_SYMBOL = Symbol.for("amirbtc.trusted.platform.auth");
 
+function toStrictFiniteNumber(rawValue) {
+  if (typeof rawValue === "number") {
+    return Number.isFinite(rawValue) ? rawValue : NaN;
+  }
+  if (typeof rawValue === "string" && rawValue.trim() !== "") {
+    const parsed = Number(rawValue);
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }
+  return NaN;
+}
+
+function resolveValidationNowEpoch(rawNowMs) {
+  if (rawNowMs === undefined || rawNowMs === null) {
+    return { ok: true, nowEpoch: undefined };
+  }
+  let evaluated = rawNowMs;
+  if (typeof rawNowMs === "function") {
+    try {
+      evaluated = rawNowMs();
+    } catch {
+      return { ok: false, nowEpoch: NaN };
+    }
+  }
+  const ms = toStrictFiniteNumber(evaluated);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return { ok: false, nowEpoch: NaN };
+  }
+  const epoch = Math.floor(ms / 1000);
+  if (!Number.isFinite(epoch) || epoch <= 0) {
+    return { ok: false, nowEpoch: NaN };
+  }
+  return { ok: true, nowEpoch: epoch };
+}
+
 /**
  * Fail-closed validation of platform-verified `ctx.initData` from Telegram Serverless (`endpoints/rpc.js`).
  */
@@ -100,8 +134,37 @@ export function validatePlatformInitDataContext(platformInitData, options = {}) 
     }
 
     if (options.enforceFreshness !== false) {
-      const nowSec = Number(options.nowSec ?? options.nowEpoch ?? Math.floor(Date.now() / 1000));
-      const maxAgeSeconds = Number(options.maxAgeSeconds ?? 86400);
+      const hasNowSec =
+        Object.prototype.hasOwnProperty.call(options, "nowSec") &&
+        options.nowSec !== undefined;
+      const hasNowEpoch =
+        Object.prototype.hasOwnProperty.call(options, "nowEpoch") &&
+        options.nowEpoch !== undefined;
+      const rawNow = hasNowSec
+        ? options.nowSec
+        : hasNowEpoch
+          ? options.nowEpoch
+          : Math.floor(Date.now() / 1000);
+      const nowSec = toStrictFiniteNumber(rawNow);
+      const hasMaxAge =
+        Object.prototype.hasOwnProperty.call(options, "maxAgeSeconds") &&
+        options.maxAgeSeconds !== undefined;
+      const maxAgeSeconds = hasMaxAge
+        ? toStrictFiniteNumber(options.maxAgeSeconds)
+        : 86400;
+      if (
+        !Number.isFinite(nowSec) ||
+        nowSec <= 0 ||
+        !Number.isFinite(maxAgeSeconds) ||
+        maxAgeSeconds < 0
+      ) {
+        return {
+          ok: false,
+          status: 401,
+          code: "INVALID_AUTH_CLOCK",
+          message: "Authentication time validation failed",
+        };
+      }
       if (authDate > nowSec + 300) {
         return {
           ok: false,
@@ -395,9 +458,8 @@ export function createTelegramServerlessApp({
     );
 
     // Optionally resolve verified user identity for hybrid routes (such as analysis/news detail view or chart resolve)
-    const effectiveNowEpoch = requestInput.nowMs
-      ? Math.floor(Number(requestInput.nowMs) / 1000)
-      : undefined;
+    const resolvedNowClock = resolveValidationNowEpoch(requestInput.nowMs);
+    const effectiveNowEpoch = resolvedNowClock.nowEpoch;
     let optionalVerifiedUser = null;
     if (hasTrustedPlatformEnvelope) {
       const optAuth = validatePlatformInitDataContext(requestInput[TRUSTED_PLATFORM_AUTH_SYMBOL], {

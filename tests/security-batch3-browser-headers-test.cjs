@@ -265,13 +265,22 @@ test('B3-SRC-05: withCors injected into createMembershipHandlers DI (HD-6 wiring
 // ════════════════════════════════════════════════════════════════════════════
 
 function buildHeadersFile() {
-  // Re-run the REAL build script logic to obtain the _headers content.
-  const { execSync } = require('node:child_process');
-  const out = path.join(__dirname, '..', 'webapp', 'pages-dist', '_headers');
-  if (!fs.existsSync(out)) {
-    execSync('node scripts/prepare-pages.mjs', { cwd: path.join(__dirname, '..'), stdio: 'pipe' });
+  // Re-run the REAL build script logic into an isolated temp directory
+  // (same PAGES_OUTPUT_DIR pattern as tests/h1-pages-api-routing-test.cjs)
+  // so parallel test runs never race on shared webapp/pages-dist/.
+  const { execFileSync } = require('node:child_process');
+  const os = require('node:os');
+  const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amirbtc-b3-headers-'));
+  try {
+    execFileSync('node', ['scripts/prepare-pages.mjs'], {
+      cwd: path.join(__dirname, '..'),
+      env: { ...process.env, PAGES_OUTPUT_DIR: distDir },
+      stdio: 'pipe',
+    });
+    return fs.readFileSync(path.join(distDir, '_headers'), 'utf8');
+  } finally {
+    fs.rmSync(distDir, { recursive: true, force: true });
   }
-  return fs.readFileSync(out, 'utf8');
 }
 const HEADERS_FILE = buildHeadersFile();
 

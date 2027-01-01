@@ -173,9 +173,42 @@ export async function verifyTelegramWebAppInitDataWithToken(initDataRaw, botToke
     return { ok: false, status: 401, code: "INVALID_AUTH_DATE", message: "Missing or invalid initData auth_date" };
   }
 
-  const nowEpoch = options.nowEpoch !== undefined ? Number(options.nowEpoch) : Math.floor(Date.now() / 1000);
-  const maxAgeSeconds = options.maxAgeSeconds !== undefined ? Number(options.maxAgeSeconds) : 86400;
+  const hasNowEpoch =
+    Object.prototype.hasOwnProperty.call(options, "nowEpoch") &&
+    options.nowEpoch !== undefined;
+  const rawNowEpoch = hasNowEpoch ? options.nowEpoch : Math.floor(Date.now() / 1000);
+  const nowEpoch =
+    typeof rawNowEpoch === "number"
+      ? (Number.isFinite(rawNowEpoch) ? rawNowEpoch : NaN)
+      : typeof rawNowEpoch === "string" && rawNowEpoch.trim() !== ""
+        ? Number(rawNowEpoch)
+        : NaN;
+
+  const hasMaxAge =
+    Object.prototype.hasOwnProperty.call(options, "maxAgeSeconds") &&
+    options.maxAgeSeconds !== undefined;
+  const rawMaxAge = hasMaxAge ? options.maxAgeSeconds : 86400;
+  const maxAgeSeconds =
+    typeof rawMaxAge === "number"
+      ? (Number.isFinite(rawMaxAge) ? rawMaxAge : NaN)
+      : typeof rawMaxAge === "string" && rawMaxAge.trim() !== ""
+        ? Number(rawMaxAge)
+        : NaN;
   const maxFutureSkewSeconds = 300;
+
+  if (
+    !Number.isFinite(nowEpoch) ||
+    nowEpoch <= 0 ||
+    !Number.isFinite(maxAgeSeconds) ||
+    maxAgeSeconds < 0
+  ) {
+    return {
+      ok: false,
+      status: 401,
+      code: "INVALID_AUTH_CLOCK",
+      message: "Authentication time validation failed",
+    };
+  }
 
   if (authDate > nowEpoch + maxFutureSkewSeconds) {
     return { ok: false, status: 401, code: "FUTURE_AUTH_DATE", message: "initData auth_date is in the future" };
