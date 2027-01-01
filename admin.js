@@ -1425,6 +1425,10 @@ async function loadAdminUsers(page) {
 
             // Avatar gold gradient only for APP Premium (the real entitlement),
             // NOT for Telegram messenger Premium.
+            const walletAdjustBtn = _adminHasPerm('wallet.manage') && /^\d{1,20}$/.test(tgId)
+                ? '<button type="button" class="adm-btn-sm adm-wallet-adjust-btn" data-user-id="' + adminEscapeAttr(tgId) + '" data-user-name="' + adminEscapeAttr(displayName) + '" data-user-balance="' + adminEscapeAttr(String(tokens)) + '">± AB</button>'
+                : '';
+
             html += '<div class="admin-list-item adm-user-card">' +
                 // Row 1: avatar + name + badges
                 '<div class="adm-card-top">' +
@@ -1437,7 +1441,7 @@ async function loadAdminUsers(page) {
                         '</div>' +
                     '</div>' +
                     '<div class="adm-card-badges">' +
-                        statusBadge + channelBadge + tgPremiumBadge + appPremiumBadge +
+                        statusBadge + channelBadge + tgPremiumBadge + appPremiumBadge + walletAdjustBtn +
                     '</div>' +
                 '</div>' +
                 // Row 2: meta grid — uniform columns
@@ -1449,11 +1453,324 @@ async function loadAdminUsers(page) {
                 '</div>';
         });
         container.innerHTML = html;
+        if (!container.dataset.walletAdjustBound) {
+            container.dataset.walletAdjustBound = '1';
+            container.addEventListener('click', function (ev) {
+                const btn = ev.target && ev.target.closest ? ev.target.closest('.adm-wallet-adjust-btn') : null;
+                if (!btn) return;
+                openWalletAdjustModal(
+                    btn.getAttribute('data-user-id') || '',
+                    btn.getAttribute('data-user-name') || '',
+                    btn.getAttribute('data-user-balance') || '0'
+                );
+            });
+        }
         adminPagination('admin-users-pagination', _adminUsersPage, totalPages, 'loadAdminUsers');
     } catch (e) {
         if (_isLoadTokenStale(token) || seq !== _adminUsersSeq) return;
         container.innerHTML = adminErrorState(t('adm_users_load_error'), 'loadAdminUsers');
         console.error('loadAdminUsers:', e);
+    }
+}
+
+// ─── Manual Wallet Adjustment (Credit / Debit) ──────────────
+const _ADMIN_WALLET_MAX_AMOUNT = 100000;
+const _ADMIN_WALLET_MIN_REASON = 3;
+const _ADMIN_WALLET_MAX_REASON = 500;
+let _walletAdjDraft = {
+    userId: '',
+    userName: '',
+    currentBalance: '0',
+    key: null,
+    payloadSig: '',
+    inFlight: false,
+    needsMirrorRepair: false,
+};
+
+function _genWalletAdjIdemKey() {
+    try {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+            return 'ui_' + crypto.randomUUID();
+        }
+        if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+            const bytes = new Uint8Array(12);
+            crypto.getRandomValues(bytes);
+            let hex = '';
+            for (let i = 0; i < bytes.length; i++) {
+                hex += bytes[i].toString(16).padStart(2, '0');
+            }
+            return 'ui_' + Date.now().toString(36) + '_' + hex;
+        }
+    } catch (_) {}
+    return 'ui_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 12);
+}
+
+function _invalidateWalletAdjIdemKeyOnChange() {
+    if (_walletAdjDraft.inFlight) return;
+    const dirEl = document.getElementById('adm-wa-direction');
+    const amtEl = document.getElementById('adm-wa-amount');
+    const rsnEl = document.getElementById('adm-wa-reason');
+    const nextSig = [
+        _walletAdjDraft.userId,
+        dirEl ? dirEl.value : '',
+        amtEl ? amtEl.value.trim() : '',
+        rsnEl ? rsnEl.value.trim() : '',
+    ].join('|');
+    if (_walletAdjDraft.payloadSig && nextSig !== _walletAdjDraft.payloadSig) {
+        _walletAdjDraft.key = null;
+        _walletAdjDraft.payloadSig = '';
+        _walletAdjDraft.needsMirrorRepair = false;
+        const submitBtn = document.getElementById('adm-wa-submit');
+        if (submitBtn && !_walletAdjDraft.inFlight) {
+            submitBtn.textContent = 'ثبت عملیات';
+        }
+        const fbEl = document.getElementById('adm-wa-feedback');
+        if (fbEl) {
+            fbEl.innerHTML = '';
+        }
+    }
+}
+
+function _ensureWalletAdjustModalEl() {
+    let overlay = document.getElementById('adm-wallet-adjust-modal');
+    if (overlay) return overlay;
+    overlay = document.createElement('div');
+    overlay.id = 'adm-wallet-adjust-modal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.65);display:none;align-items:center;justify-content:center;padding:16px;';
+    overlay.innerHTML =
+        '<div style="background:#141821;border:1px solid rgba(255,255,255,0.12);border-radius:14px;max-width:420px;width:100%;padding:18px;color:#fff;box-shadow:0 20px 60px rgba(0,0,0,0.5);">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">' +
+                '<strong style="font-size:15px;">تغییر دستی موجودی کیف پول (AB)</strong>' +
+                '<button type="button" id="adm-wa-close" class="adm-btn-sm" aria-label="بستن">×</button>' +
+            '</div>' +
+            '<div id="adm-wa-target" style="font-size:12px;opacity:0.85;margin-bottom:12px;line-height:1.6;"></div>' +
+            '<div style="display:flex;flex-direction:column;gap:10px;">' +
+                '<label style="font-size:12px;display:flex;flex-direction:column;gap:4px;">' +
+                    '<span>نوع عملیات</span>' +
+                    '<select id="adm-wa-direction" class="adm-input">' +
+                        '<option value="credit">افزایش اعتبار (Credit)</option>' +
+                        '<option value="debit">کسر اعتبار (Debit)</option>' +
+                    '</select>' +
+                '</label>' +
+                '<label style="font-size:12px;display:flex;flex-direction:column;gap:4px;">' +
+                    '<span>مقدار (عدد صحیح بین ۱ تا ۱۰۰,۰۰۰ AB)</span>' +
+                    '<input id="adm-wa-amount" class="adm-input" type="number" inputmode="numeric" min="1" max="100000" step="1" placeholder="مثال: 250" />' +
+                '</label>' +
+                '<label style="font-size:12px;display:flex;flex-direction:column;gap:4px;">' +
+                    '<span>دلیل عملیات (۳ تا ۵۰۰ کاراکتر)</span>' +
+                    '<textarea id="adm-wa-reason" class="adm-input" rows="3" maxlength="500" placeholder="دلیل دقیق تغییر موجودی..."></textarea>' +
+                '</label>' +
+                '<div id="adm-wa-feedback" style="font-size:12px;line-height:1.6;min-height:18px;"></div>' +
+                '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px;">' +
+                    '<button type="button" id="adm-wa-cancel" class="adm-btn-sm">انصراف</button>' +
+                    '<button type="button" id="adm-wa-submit" class="adm-btn adm-btn-primary">ثبت عملیات</button>' +
+                '</div>' +
+            '</div>' +
+        '</div>';
+    document.body.appendChild(overlay);
+
+    overlay.addEventListener('click', function (ev) {
+        if (ev.target === overlay && !_walletAdjDraft.inFlight) {
+            closeWalletAdjustModal();
+        }
+    });
+    const closeBtn = overlay.querySelector('#adm-wa-close');
+    const cancelBtn = overlay.querySelector('#adm-wa-cancel');
+    const submitBtn = overlay.querySelector('#adm-wa-submit');
+    if (closeBtn) closeBtn.addEventListener('click', closeWalletAdjustModal);
+    if (cancelBtn) cancelBtn.addEventListener('click', closeWalletAdjustModal);
+    if (submitBtn) submitBtn.addEventListener('click', submitWalletAdjust);
+    ['#adm-wa-direction', '#adm-wa-amount', '#adm-wa-reason'].forEach(function (sel) {
+        const el = overlay.querySelector(sel);
+        if (el) {
+            el.addEventListener('input', _invalidateWalletAdjIdemKeyOnChange);
+            el.addEventListener('change', _invalidateWalletAdjIdemKeyOnChange);
+        }
+    });
+    return overlay;
+}
+
+function openWalletAdjustModal(userId, userName, currentBalance) {
+    if (!_adminHasPerm('wallet.manage')) {
+        showAdminToast('دسترسی مدیریت کیف پول ندارید', 'error');
+        return;
+    }
+    const cleanUid = String(userId || '').trim();
+    if (!/^\d{1,20}$/.test(cleanUid)) {
+        showAdminToast('شناسه کاربر نامعتبر است', 'error');
+        return;
+    }
+    const overlay = _ensureWalletAdjustModalEl();
+    _walletAdjDraft = {
+        userId: cleanUid,
+        userName: String(userName || ''),
+        currentBalance: String(currentBalance ?? '0'),
+        key: _genWalletAdjIdemKey(),
+        payloadSig: '',
+        inFlight: false,
+        needsMirrorRepair: false,
+    };
+    const targetEl = overlay.querySelector('#adm-wa-target');
+    const dirEl = overlay.querySelector('#adm-wa-direction');
+    const amtEl = overlay.querySelector('#adm-wa-amount');
+    const rsnEl = overlay.querySelector('#adm-wa-reason');
+    const fbEl = overlay.querySelector('#adm-wa-feedback');
+    const submitBtn = overlay.querySelector('#adm-wa-submit');
+
+    if (targetEl) {
+        targetEl.innerHTML =
+            'کاربر: <strong>' + adminEscapeHtml(_walletAdjDraft.userName || cleanUid) + '</strong>' +
+            ' (ID: <code>' + adminEscapeHtml(cleanUid) + '</code>)<br>' +
+            'موجودی فعلی: <strong>' + adminEscapeHtml(_walletAdjDraft.currentBalance) + ' AB</strong>';
+    }
+    if (dirEl) { dirEl.value = 'credit'; dirEl.disabled = false; }
+    if (amtEl) { amtEl.value = ''; amtEl.disabled = false; }
+    if (rsnEl) { rsnEl.value = ''; rsnEl.disabled = false; }
+    if (fbEl) fbEl.innerHTML = '';
+    if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'ثبت عملیات';
+    }
+    overlay.style.display = 'flex';
+}
+
+function closeWalletAdjustModal() {
+    if (_walletAdjDraft.inFlight) return;
+    const overlay = document.getElementById('adm-wallet-adjust-modal');
+    if (overlay) overlay.style.display = 'none';
+    _walletAdjDraft = {
+        userId: '',
+        userName: '',
+        currentBalance: '0',
+        key: null,
+        payloadSig: '',
+        inFlight: false,
+        needsMirrorRepair: false,
+    };
+}
+
+async function submitWalletAdjust() {
+    if (_walletAdjDraft.inFlight) return;
+    if (!_adminHasPerm('wallet.manage')) {
+        showAdminToast('دسترسی مدیریت کیف پول ندارید', 'error');
+        return;
+    }
+    const overlay = document.getElementById('adm-wallet-adjust-modal');
+    if (!overlay) return;
+    const dirEl = overlay.querySelector('#adm-wa-direction');
+    const amtEl = overlay.querySelector('#adm-wa-amount');
+    const rsnEl = overlay.querySelector('#adm-wa-reason');
+    const fbEl = overlay.querySelector('#adm-wa-feedback');
+    const submitBtn = overlay.querySelector('#adm-wa-submit');
+
+    const direction = dirEl ? String(dirEl.value || '').trim() : '';
+    const amountRaw = amtEl ? String(amtEl.value || '').trim() : '';
+    const reason = rsnEl ? String(rsnEl.value || '').trim() : '';
+
+    if (direction !== 'credit' && direction !== 'debit') {
+        if (fbEl) fbEl.innerHTML = '<span style="color:#f87171;">نوع عملیات نامعتبر است.</span>';
+        return;
+    }
+    if (!/^\d+$/.test(amountRaw)) {
+        if (fbEl) fbEl.innerHTML = '<span style="color:#f87171;">مقدار باید عدد صحیح مثبت باشد.</span>';
+        return;
+    }
+    const amount = Number(amountRaw);
+    if (!Number.isSafeInteger(amount) || amount < 1 || amount > _ADMIN_WALLET_MAX_AMOUNT) {
+        if (fbEl) fbEl.innerHTML = '<span style="color:#f87171;">مقدار باید بین ۱ تا ۱۰۰,۰۰۰ AB باشد.</span>';
+        return;
+    }
+    if (reason.length < _ADMIN_WALLET_MIN_REASON || reason.length > _ADMIN_WALLET_MAX_REASON) {
+        if (fbEl) fbEl.innerHTML = '<span style="color:#f87171;">دلیل باید بین ۳ تا ۵۰۰ کاراکتر باشد.</span>';
+        return;
+    }
+
+    const nextSig = [_walletAdjDraft.userId, direction, String(amount), reason].join('|');
+    if (!_walletAdjDraft.key || (_walletAdjDraft.payloadSig && _walletAdjDraft.payloadSig !== nextSig)) {
+        _walletAdjDraft.key = _genWalletAdjIdemKey();
+    }
+    _walletAdjDraft.payloadSig = nextSig;
+    const draftKey = _walletAdjDraft.key;
+
+    _walletAdjDraft.inFlight = true;
+    if (dirEl) dirEl.disabled = true;
+    if (amtEl) amtEl.disabled = true;
+    if (rsnEl) rsnEl.disabled = true;
+    if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'در حال ثبت...';
+    }
+    if (fbEl) fbEl.innerHTML = '';
+
+    try {
+        const res = await adminApiFetch('/api/admin/wallet/adjust', {
+            method: 'POST',
+            headers: { 'X-Idempotency-Key': draftKey },
+            body: JSON.stringify({
+                user_id: _walletAdjDraft.userId,
+                direction,
+                amount,
+                reason,
+                idempotency_key: draftKey,
+            }),
+        });
+        const adj = (res && res.adjustment) ? res.adjustment : {};
+        const mirrorStatus = res && res.audit_mirror_status ? String(res.audit_mirror_status) : 'synced';
+        const refText = adminEscapeHtml(String(adj.ref_id || ('adm_adj_' + draftKey)));
+        const beforeText = adminEscapeHtml(String(adj.before_balance ?? '—'));
+        const afterText = adminEscapeHtml(String(adj.after_balance ?? res?.balance ?? '—'));
+        const idemBadge = res && res.idempotent ? ' (تکرار امن / Idempotent)' : '';
+
+        if (mirrorStatus === 'pending_repair') {
+            _walletAdjDraft.needsMirrorRepair = true;
+            if (fbEl) {
+                fbEl.innerHTML =
+                    '<div style="color:#fbbf24;">تراکنش مالی با موفقیت ثبت شد: ' +
+                    beforeText + ' → ' + afterText + ' AB' + idemBadge +
+                    '<br>شناسه پیگیری: <code>' + refText + '</code>' +
+                    '<br>ثبت آینه ممیزی در admin_logs ناموفق ماند. برای ترمیم بدون تغییر دوباره موجودی، دکمه زیر را بزنید.</div>';
+            }
+            if (submitBtn) submitBtn.textContent = 'ترمیم ثبت ممیزی (Retry امن)';
+            showAdminToast('موجودی ثبت شد؛ ثبت ممیزی نیاز به Retry امن دارد', 'info');
+        } else {
+            _walletAdjDraft.key = null;
+            _walletAdjDraft.payloadSig = '';
+            _walletAdjDraft.needsMirrorRepair = false;
+            const repairNote = mirrorStatus === 'repaired' ? '<br>آینه ممیزی admin_logs ترمیم شد.' : '';
+            if (fbEl) {
+                fbEl.innerHTML =
+                    '<div style="color:#4ade80;">عملیات با موفقیت انجام شد: ' +
+                    beforeText + ' → ' + afterText + ' AB' + idemBadge +
+                    '<br>شناسه پیگیری: <code>' + refText + '</code>' + repairNote + '</div>';
+            }
+            if (submitBtn) submitBtn.textContent = 'ثبت مجدد با کلید جدید';
+            showAdminToast('موجودی با موفقیت به‌روزرسانی شد', 'success');
+        }
+        if (typeof loadAdminUsers === 'function') {
+            try { await loadAdminUsers(); } catch (_) {}
+        }
+    } catch (e) {
+        const status = e && e.status ? e.status : 0;
+        const msg = (e && e.message) ? e.message : 'خطا در ثبت عملیات';
+        if (fbEl) {
+            fbEl.innerHTML =
+                '<span style="color:#f87171;">خطا' + (status ? ' (' + adminEscapeHtml(String(status)) + ')' : '') + ': ' +
+                adminEscapeHtml(msg) + '</span>';
+        }
+        if (submitBtn) submitBtn.textContent = 'تلاش مجدد امن';
+    } finally {
+        if (_walletAdjDraft.key && _walletAdjDraft.payloadSig === nextSig) {
+            if (dirEl) dirEl.value = direction;
+            if (amtEl) amtEl.value = String(amount);
+            if (rsnEl) rsnEl.value = reason;
+        }
+        _walletAdjDraft.inFlight = false;
+        if (dirEl) dirEl.disabled = false;
+        if (amtEl) amtEl.disabled = false;
+        if (rsnEl) rsnEl.disabled = false;
+        if (submitBtn) submitBtn.disabled = false;
     }
 }
 
@@ -2767,6 +3084,9 @@ window.sendBroadcast = sendBroadcast;
 window.filterAdminRewards = filterAdminRewards;
 window.debounceAdminReferralSearch = debounceAdminReferralSearch;
 window.loadAdminUsers = loadAdminUsers;
+window.openWalletAdjustModal = openWalletAdjustModal;
+window.closeWalletAdjustModal = closeWalletAdjustModal;
+window.submitWalletAdjust = submitWalletAdjust;
 window.loadAdminTickets = loadAdminTickets;
 window.loadAdminTransactions = loadAdminTransactions;
 window.loadAdminLogs = loadAdminLogs;

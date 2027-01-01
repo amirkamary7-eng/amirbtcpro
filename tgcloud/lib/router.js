@@ -1372,6 +1372,11 @@ export function createTelegramServerlessApp({
         if (adminCheck) return adminCheck;
         return await adminCoreHandlers.handleAdminListTransactions(authedCtx);
       }
+      if (method === "POST" && pathname === "/api/admin/wallet/adjust") {
+        const adminCheck = requirePermissionGate("wallet.manage");
+        if (adminCheck) return adminCheck;
+        return await adminCoreHandlers.handleAdminWalletAdjust(authedCtx);
+      }
       if (method === "GET" && pathname === "/api/admin/referrals") {
         const adminCheck = requirePermissionGate("view_referrals");
         if (adminCheck) return adminCheck;

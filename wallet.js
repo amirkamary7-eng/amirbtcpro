@@ -77,6 +77,7 @@ const WalletApp = (() => {
     purchase: 'خرید',
     airdrop: 'ایردراپ',
     admin_credit: 'افزایش اعتبار',
+    admin_debit: 'کسر اعتبار',
     reversed: 'برگشت خورده',
     completed: 'تکمیل شد',
     pending: 'در انتظار',
@@ -232,6 +233,7 @@ const WalletApp = (() => {
     purchase: 'Purchase',
     airdrop: 'Airdrop',
     admin_credit: 'Admin Credit',
+    admin_debit: 'Admin Debit',
     reversed: 'Reversed',
     completed: 'Completed',
     pending: 'Pending',
@@ -502,6 +504,7 @@ const WalletApp = (() => {
       redeem: 'redeem',
       airdrop: 'airdrop',
       admin_credit: 'admin',
+      admin_debit: 'admin',
     };
     return map[type] || 'other';
   }
@@ -531,6 +534,7 @@ const WalletApp = (() => {
       redeem: WT('purchase'),
       airdrop: WT('airdrop'),
       admin_credit: WT('admin_credit'),
+      admin_debit: WT('admin_debit'),
       wheel_reward: WT('wheel_reward'),
       bonus_reward: WT('bonus_reward'),
       cosmetic_purchase: WT('cosmetic_purchase'),
@@ -991,7 +995,7 @@ const WalletApp = (() => {
     // NT-010: economy default description is the raw reward/debit type string
     // (description || rewardType) — map exactly-known types, never guess.
     if (/^[a-z_]+$/.test(desc)) {
-      const known = ['daily_claim','referral_reward','mission_reward','purchase','redeem','airdrop','admin_credit','wheel_reward','bonus_reward','cosmetic_purchase','alert_debit','vpn_purchase','marketplace_refund','campaign_reward','event_reward'];
+      const known = ['daily_claim','referral_reward','mission_reward','purchase','redeem','airdrop','admin_credit','admin_debit','wheel_reward','bonus_reward','cosmetic_purchase','alert_debit','vpn_purchase','marketplace_refund','campaign_reward','event_reward'];
       if (known.includes(desc)) return getTxLabel(desc);
     }
     return desc;

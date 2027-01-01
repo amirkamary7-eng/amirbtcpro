@@ -60,6 +60,7 @@ export const ALLOWED_ADMIN_RPC_ROUTES = Object.freeze([
   Object.freeze({ pattern: /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+\/status$/, methods: Object.freeze(new Set(["PUT"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/tickets\/[A-Za-z0-9_-]+$/, methods: Object.freeze(new Set(["DELETE"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/transactions$/, methods: Object.freeze(new Set(["GET"])) }),
+  Object.freeze({ pattern: /^\/api\/admin\/wallet\/adjust$/, methods: Object.freeze(new Set(["POST"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/referrals$/, methods: Object.freeze(new Set(["GET"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/system-health$/, methods: Object.freeze(new Set(["GET"])) }),
   Object.freeze({ pattern: /^\/api\/admin\/broadcasts$/, methods: Object.freeze(new Set(["GET", "POST"])) }),

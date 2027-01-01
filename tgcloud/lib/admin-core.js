@@ -38,6 +38,20 @@ import {
   normalizeAdminRole,
   parseAdminPermissions,
 } from "./security-boundary.js";
+import {
+  creditTokens,
+  debitTokens,
+  isLedgerMaintenanceLocked,
+} from "./wallet-ledger.js";
+
+export const ADMIN_WALLET_MAX_AMOUNT = 100000;
+export const ADMIN_WALLET_MIN_REASON_LEN = 3;
+export const ADMIN_WALLET_MAX_REASON_LEN = 500;
+export const ADMIN_WALLET_REF_PREFIX = "adm_adj_";
+const ADMIN_WALLET_AUDIT_TARGET_TYPE = "wallet_adjustment";
+const ADMIN_WALLET_SOURCE = "admin_manual";
+const ADMIN_WALLET_IDEM_RE = /^[A-Za-z0-9_.:-]{3,96}$/;
+const ADMIN_WALLET_UID_RE = /^\d{1,20}$/;
 
 export const VALID_TICKET_STATUSES = Object.freeze([
   "open",
@@ -2042,6 +2056,513 @@ export function createAdminCoreHandlers({
     });
   }
 
+  // ── 20. POST /api/admin/wallet/adjust (RBAC: wallet.manage) ─────────────────
+  // Single source of immutable audit truth: `token_transactions.metadata` (written
+  // atomically with balance update via creditTokens/debitTokens + trg_token_tx_after_insert).
+  // `admin_logs` is maintained as a repairable secondary mirror; retries with the exact
+  // same idempotency key never re-mutate the ledger and repair any missing mirror row.
+  function parseStrictPositiveWalletAmount(rawAmount) {
+    if (typeof rawAmount === "boolean" || rawAmount === null || rawAmount === undefined) {
+      return null;
+    }
+    if (typeof rawAmount === "number") {
+      if (!Number.isSafeInteger(rawAmount) || rawAmount <= 0) return null;
+      return rawAmount;
+    }
+    if (typeof rawAmount === "string") {
+      const trimmed = rawAmount.trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      const num = Number(trimmed);
+      if (!Number.isSafeInteger(num) || num <= 0) return null;
+      return num;
+    }
+    return null;
+  }
+
+  function parseWalletAdjustmentMetadata(rawMeta) {
+    if (!rawMeta) return {};
+    if (typeof rawMeta === "object" && !Array.isArray(rawMeta)) return rawMeta;
+    if (typeof rawMeta === "string") {
+      try {
+        const parsed = JSON.parse(rawMeta);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+    return {};
+  }
+
+  async function computeImmutablePrefixBalances(db, userId, txId, signedAmount) {
+    const row = await db.get(
+      `SELECT COALESCE(SUM(amount), 0) AS bal
+       FROM ${p}token_transactions
+       WHERE user_id = :uid AND status = 'completed' AND id <= :txId`,
+      { ":uid": String(userId), ":txId": Number(txId) }
+    );
+    const afterBalance = Number(row?.bal ?? 0);
+    const beforeBalance = afterBalance - Number(signedAmount);
+    return { beforeBalance, afterBalance };
+  }
+
+  async function ensureWalletAuditMirror(db, {
+    adminId,
+    action,
+    refId,
+    details,
+    ip,
+    nowSec,
+    isRetry,
+  }) {
+    try {
+      const existing = await db.get(
+        `SELECT id FROM ${p}admin_logs
+         WHERE action = :action AND target_type = :target_type AND target_id = :target_id
+         LIMIT 1`,
+        {
+          ":action": action,
+          ":target_type": ADMIN_WALLET_AUDIT_TARGET_TYPE,
+          ":target_id": refId,
+        }
+      );
+      if (existing && existing.id !== undefined) {
+        return "synced";
+      }
+      await recordAdminAuditLog(db, p, {
+        adminId,
+        action,
+        targetType: ADMIN_WALLET_AUDIT_TARGET_TYPE,
+        targetId: refId,
+        details: isRetry ? { ...details, repaired_on_retry: true } : details,
+        ip,
+        nowSec,
+      });
+      return isRetry ? "repaired" : "synced";
+    } catch {
+      return "pending_repair";
+    }
+  }
+
+  async function handleAdminWalletAdjust(ctx) {
+    assertPublicDbProxyEnforced(ctx.db, "POST /api/admin/wallet/adjust");
+    const nowSec = resolveNowSec(ctx);
+    const body = ctx.body && typeof ctx.body === "object" && !Array.isArray(ctx.body) ? ctx.body : null;
+    if (!body) {
+      return ctx.json(
+        { status: "error", code: "INVALID_JSON_BODY", message: "Request body must be a JSON object" },
+        400
+      );
+    }
+
+    // 1. Validate target user ID
+    const rawUserId = body.user_id ?? body.telegram_id;
+    if (typeof rawUserId !== "string" && typeof rawUserId !== "number") {
+      return ctx.json(
+        { status: "error", code: "VALIDATION_ERROR", message: "Valid numeric user_id is required" },
+        400
+      );
+    }
+    const targetUserId = String(rawUserId).trim();
+    if (!ADMIN_WALLET_UID_RE.test(targetUserId) || Number(targetUserId) <= 0) {
+      return ctx.json(
+        { status: "error", code: "VALIDATION_ERROR", message: "Valid numeric user_id is required" },
+        400
+      );
+    }
+
+    // 2. Validate direction strictly
+    const direction = typeof body.direction === "string" ? body.direction.trim().toLowerCase() : "";
+    if (direction !== "credit" && direction !== "debit") {
+      return ctx.json(
+        { status: "error", code: "VALIDATION_ERROR", message: "direction must be 'credit' or 'debit'" },
+        400
+      );
+    }
+    const txType = direction === "credit" ? "admin_credit" : "admin_debit";
+    const auditAction = direction === "credit" ? "admin_wallet_credit" : "admin_wallet_debit";
+
+    // 3. Validate amount strictly (1..100000 integer)
+    const amount = parseStrictPositiveWalletAmount(body.amount);
+    if (amount === null) {
+      return ctx.json(
+        { status: "error", code: "INVALID_AMOUNT", message: "amount must be a positive integer" },
+        400
+      );
+    }
+    if (amount > ADMIN_WALLET_MAX_AMOUNT) {
+      return ctx.json(
+        {
+          status: "error",
+          code: "AMOUNT_EXCEEDS_LIMIT",
+          message: `amount cannot exceed ${ADMIN_WALLET_MAX_AMOUNT} AB per operation`,
+        },
+        400
+      );
+    }
+    const signedAmount = direction === "credit" ? amount : -amount;
+
+    // 4. Validate reason strictly (3..500 chars after control-char stripping, no silent truncation)
+    if (typeof body.reason !== "string") {
+      return ctx.json(
+        { status: "error", code: "VALIDATION_ERROR", message: "reason is required" },
+        400
+      );
+    }
+    const cleanReason = sanitizeSec08Text(body.reason, { allowNewlines: false, maxLength: 5000 });
+    if (cleanReason.length < ADMIN_WALLET_MIN_REASON_LEN) {
+      return ctx.json(
+        {
+          status: "error",
+          code: "VALIDATION_ERROR",
+          message: `reason must be at least ${ADMIN_WALLET_MIN_REASON_LEN} characters`,
+        },
+        400
+      );
+    }
+    if (cleanReason.length > ADMIN_WALLET_MAX_REASON_LEN) {
+      return ctx.json(
+        {
+          status: "error",
+          code: "VALIDATION_ERROR",
+          message: `reason cannot exceed ${ADMIN_WALLET_MAX_REASON_LEN} characters`,
+        },
+        400
+      );
+    }
+
+    // 5. Validate idempotency key from header and/or body (fail closed if conflicting)
+    let headerKeyRaw = null;
+    if (ctx.headers && typeof ctx.headers.get === "function") {
+      headerKeyRaw = ctx.headers.get("x-idempotency-key");
+    } else if (ctx.headers && typeof ctx.headers === "object") {
+      for (const [k, v] of Object.entries(ctx.headers)) {
+        if (String(k).toLowerCase() === "x-idempotency-key") {
+          headerKeyRaw = v;
+          break;
+        }
+      }
+    }
+    const bodyKeyRaw = body.idempotency_key;
+    const bodyRefRaw = body.ref_id;
+
+    const candidates = [];
+    for (const [sourceName, rawVal] of [
+      ["x-idempotency-key", headerKeyRaw],
+      ["idempotency_key", bodyKeyRaw],
+      ["ref_id", bodyRefRaw],
+    ]) {
+      if (rawVal === undefined || rawVal === null) continue;
+      if (typeof rawVal !== "string" && typeof rawVal !== "number") {
+        return ctx.json(
+          { status: "error", code: "INVALID_IDEMPOTENCY_KEY", message: `${sourceName} must be a string` },
+          400
+        );
+      }
+      const trimmed = String(rawVal).trim();
+      if (!trimmed) continue;
+      if (!ADMIN_WALLET_IDEM_RE.test(trimmed)) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INVALID_IDEMPOTENCY_KEY",
+            message: `${sourceName} must be 3-96 safe characters [A-Za-z0-9_.:-]`,
+          },
+          400
+        );
+      }
+      candidates.push(trimmed);
+    }
+    if (candidates.length === 0) {
+      return ctx.json(
+        {
+          status: "error",
+          code: "MISSING_IDEMPOTENCY_KEY",
+          message: "X-Idempotency-Key header or idempotency_key body field is required",
+        },
+        400
+      );
+    }
+    for (let i = 1; i < candidates.length; i++) {
+      if (candidates[i] !== candidates[0]) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "IDEMPOTENCY_KEY_MISMATCH",
+            message: "Conflicting idempotency key values across header and body",
+          },
+          400
+        );
+      }
+    }
+    const cleanIdemKey = candidates[0];
+    const cleanRefId = `${ADMIN_WALLET_REF_PREFIX}${cleanIdemKey}`;
+    const adminId = String(ctx.user?.id || "");
+    const clientIp = extractClientIp(ctx.headers);
+
+    function checkExistingRowStrict(existingTx) {
+      if (!existingTx) return { ok: false };
+      const existingMeta = parseWalletAdjustmentMetadata(existingTx.metadata);
+      const sameUser = String(existingTx.user_id) === targetUserId;
+      const sameAmount = Number(existingTx.amount) === signedAmount;
+      const sameType = String(existingTx.tx_type) === txType;
+      const sameStatus = String(existingTx.status) === "completed";
+      const sameSource = String(existingTx.source || "") === ADMIN_WALLET_SOURCE;
+      const existingDirection =
+        typeof existingMeta.direction === "string"
+          ? existingMeta.direction.trim().toLowerCase()
+          : Number(existingTx.amount) > 0
+            ? "credit"
+            : "debit";
+      const sameDirection = existingDirection === direction;
+      const existingReasonRaw =
+        typeof existingMeta.reason === "string" ? existingMeta.reason : String(existingTx.description || "");
+      const existingReason = sanitizeSec08Text(existingReasonRaw, { allowNewlines: false, maxLength: 5000 });
+      const sameReason = existingReason === cleanReason;
+      const sameIdemKey =
+        existingMeta.idempotency_key === undefined ||
+        existingMeta.idempotency_key === null ||
+        String(existingMeta.idempotency_key) === cleanIdemKey;
+
+      return {
+        ok: sameUser && sameAmount && sameType && sameStatus && sameSource && sameDirection && sameReason && sameIdemKey,
+        meta: existingMeta,
+      };
+    }
+
+    async function buildAdjustmentResponse(tx, { isIdempotent, seqHint = null }) {
+      const txId = Number(tx.id);
+      const { beforeBalance, afterBalance } = await computeImmutablePrefixBalances(
+        ctx.db,
+        targetUserId,
+        txId,
+        signedAmount
+      );
+      const txMeta = parseWalletAdjustmentMetadata(tx.metadata);
+      const recordedAdminId = String(txMeta.admin_id || adminId);
+      const balRow = await ctx.db.get(
+        `SELECT balance, seq FROM ${p}token_balances WHERE user_id = :uid`,
+        { ":uid": targetUserId }
+      );
+      const currentBalance = Number(balRow?.balance ?? afterBalance);
+      const currentSeq = seqHint !== null ? Number(seqHint) : Number(balRow?.seq ?? 0);
+
+      const auditDetails = {
+        admin_id: recordedAdminId,
+        user_id: targetUserId,
+        direction,
+        tx_type: txType,
+        tx_id: txId,
+        ref_id: cleanRefId,
+        idempotency_key: cleanIdemKey,
+        amount,
+        signed_amount: signedAmount,
+        reason: cleanReason,
+        before_balance: beforeBalance,
+        after_balance: afterBalance,
+        audit_source: "token_transactions.metadata",
+      };
+      const auditMirrorStatus = await ensureWalletAuditMirror(ctx.db, {
+        adminId: recordedAdminId,
+        action: auditAction,
+        refId: cleanRefId,
+        details: auditDetails,
+        ip: clientIp,
+        nowSec,
+        isRetry: isIdempotent,
+      });
+
+      return ctx.json(
+        {
+          status: "success",
+          idempotent: isIdempotent,
+          audit_source: "token_transactions.metadata",
+          audit_mirror_status: auditMirrorStatus,
+          adjustment: {
+            tx_id: txId,
+            user_id: targetUserId,
+            admin_id: recordedAdminId,
+            direction,
+            tx_type: txType,
+            amount,
+            signed_amount: signedAmount,
+            reason: cleanReason,
+            ref_id: cleanRefId,
+            idempotency_key: cleanIdemKey,
+            before_balance: beforeBalance,
+            after_balance: afterBalance,
+            created_at: Number(tx.created_at || nowSec),
+          },
+          balance: currentBalance,
+          seq: currentSeq,
+        },
+        isIdempotent ? 200 : 201
+      );
+    }
+
+    // 6. Retry-first lookup: identify existing ledger entry before mutating or checking locks.
+    // Guarantees identical retries NEVER re-mutate the ledger and ALWAYS repair a missing admin_logs mirror.
+    const existingPreCheck = await ctx.db.get(
+      `SELECT * FROM ${p}token_transactions WHERE ref_id = :ref LIMIT 1`,
+      { ":ref": cleanRefId }
+    );
+    if (existingPreCheck) {
+      const check = checkExistingRowStrict(existingPreCheck);
+      if (!check.ok) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "IDEMPOTENCY_CONFLICT_MISMATCH",
+            message: "Idempotency key is already bound to a different adjustment payload",
+          },
+          409
+        );
+      }
+      return await buildAdjustmentResponse(existingPreCheck, { isIdempotent: true });
+    }
+
+    // 7. Reject tombstoned or missing target users before calling ledger primitive
+    if (await isUserTombstoned(ctx.db, p, targetUserId)) {
+      return ctx.json(
+        { status: "error", code: "USER_DELETED", message: "Cannot adjust wallet for a deleted user" },
+        409
+      );
+    }
+    const targetUser = await ctx.db.get(
+      `SELECT telegram_id FROM ${p}users WHERE telegram_id = :uid LIMIT 1`,
+      { ":uid": targetUserId }
+    );
+    if (!targetUser || !targetUser.telegram_id) {
+      return ctx.json(
+        { status: "error", code: "USER_NOT_FOUND", message: "Target user not found" },
+        404
+      );
+    }
+
+    // 8. Check maintenance lock (also enforced atomically inside creditTokens/debitTokens WHERE fence)
+    const lockState = await isLedgerMaintenanceLocked(ctx.db, { prefix: p, nowMs: nowSec * 1000 });
+    if (lockState && lockState.locked) {
+      return ctx.json(
+        {
+          status: "error",
+          code: "LEDGER_MAINTENANCE_LOCKED",
+          message: "Financial operations are suspended during active maintenance",
+        },
+        503
+      );
+    }
+
+    // 9. Execute strictly through wallet-ledger.js primitives with immutable audit provenance in metadata
+    const ledgerMetadata = {
+      admin_id: adminId,
+      direction,
+      tx_type: txType,
+      reason: cleanReason,
+      idempotency_key: cleanIdemKey,
+      ref_id: cleanRefId,
+      ip: clientIp,
+      recorded_at: nowSec,
+      balance_derivation: "immutable_ledger_prefix_sum",
+    };
+
+    const ledgerOp = direction === "credit" ? creditTokens : debitTokens;
+    let ledgerResult;
+    try {
+      ledgerResult = await ledgerOp(
+        ctx.db,
+        {
+          userId: targetUserId,
+          amount,
+          txType,
+          description: cleanReason,
+          refId: cleanRefId,
+          status: "completed",
+          source: ADMIN_WALLET_SOURCE,
+          metadata: ledgerMetadata,
+          nowSec,
+        },
+        {
+          prefix: p,
+          requireActiveUser: true,
+          nowMs: nowSec * 1000,
+        }
+      );
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (msg.includes("IDEMPOTENCY_CONFLICT_MISMATCH")) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "IDEMPOTENCY_CONFLICT_MISMATCH",
+            message: "Idempotency key is already bound to a different adjustment payload",
+          },
+          409
+        );
+      }
+      if (msg.includes("LEDGER_MAINTENANCE_LOCKED")) {
+        if (await isUserTombstoned(ctx.db, p, targetUserId)) {
+          return ctx.json(
+            { status: "error", code: "USER_DELETED", message: "Cannot adjust wallet for a deleted user" },
+            409
+          );
+        }
+        return ctx.json(
+          {
+            status: "error",
+            code: "LEDGER_MAINTENANCE_LOCKED",
+            message: "Financial operations are suspended during active maintenance",
+          },
+          503
+        );
+      }
+      if (msg.includes("WALLET_INVALID_AMOUNT")) {
+        return ctx.json(
+          { status: "error", code: "INVALID_AMOUNT", message: "amount must be a positive integer" },
+          400
+        );
+      }
+      throw err;
+    }
+
+    if (!ledgerResult || ledgerResult.ok === false) {
+      if (ledgerResult && ledgerResult.error === "INSUFFICIENT_BALANCE") {
+        return ctx.json(
+          {
+            status: "error",
+            code: "INSUFFICIENT_BALANCE",
+            message: "Insufficient balance for requested debit",
+            balance: Number(ledgerResult.balance ?? 0),
+            requested_debit: amount,
+          },
+          409
+        );
+      }
+      return ctx.json(
+        { status: "error", code: "WALLET_ADJUSTMENT_FAILED", message: "Wallet adjustment failed" },
+        500
+      );
+    }
+
+    // Re-verify strict payload match if a concurrent race triggered idempotent return inside ledgerOp
+    if (ledgerResult.idempotent) {
+      const check = checkExistingRowStrict(ledgerResult.transaction);
+      if (!check.ok) {
+        return ctx.json(
+          {
+            status: "error",
+            code: "IDEMPOTENCY_CONFLICT_MISMATCH",
+            message: "Idempotency key is already bound to a different adjustment payload",
+          },
+          409
+        );
+      }
+    }
+
+    return await buildAdjustmentResponse(ledgerResult.transaction, {
+      isIdempotent: Boolean(ledgerResult.idempotent),
+      seqHint: ledgerResult.seq ?? null,
+    });
+  }
+
   return Object.freeze({
     handleAdminDashboard,
     handleAdminListAdmins,
@@ -2055,6 +2576,7 @@ export function createAdminCoreHandlers({
     handleAdminUpdateTicketStatus,
     handleAdminDeleteTicket,
     handleAdminListTransactions,
+    handleAdminWalletAdjust,
     handleAdminListReferrals,
     handleAdminSystemHealth,
     handleAdminListBroadcasts,
